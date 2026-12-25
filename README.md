@@ -10,6 +10,22 @@ lookout --json      # Both snapshots with freshness flags
 lookout scan        # Take the next disk sample now, using the usual inventory rules
 ```
 
+## Menu bar
+
+Click the binoculars to see when Lookout last scanned, when Nace Drex last answered and how many workers Lookout is watching. The icon reads the worker report every five seconds. It makes no network requests and shows no task names.
+
+| Binoculars | Meaning |
+| --- | --- |
+| Filled | At least one worker is using a Drex answer. Lookout can reuse an answer for up to 315 seconds. |
+| Outline | The scan is fresh, but no worker is using a Drex answer. Open the menu to see why. |
+| Warning triangle | At least one worker is using local rules because a Drex request failed. The warning stays until those decisions expire or the workers finish. |
+| Clock | The report is stale. Lookout expects a new scan within a minute. |
+| X | The report is missing or unreadable. |
+
+The last answer time reflects the most recent Drex decision the menu has seen since it opened. It stays visible when no workers are active.
+
+With the Xcode command line tools installed, run `./menu-bar/service.sh start` once to build the icon and start it at login. **Quit Lookout Menu** hides it until the next login or start. Use `./menu-bar/service.sh stop` to disable it, then start again to install a new build. The worker and disk jobs run independently. Run `./menu-bar/verify.sh` to check the menu without changing the installed jobs.
+
 ## Disk
 
 The disk job samples the Data volume every five minutes while the Mac is awake. It runs an inventory on the first sample, after 24 hours, on a sudden drop or on entry into a worse pressure level. A scan resets the 24-hour timer. The first inventory establishes a baseline.
