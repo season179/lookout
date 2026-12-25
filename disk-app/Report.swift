@@ -58,8 +58,12 @@ struct DiskEvent: Decodable, Equatable {
         } else {
             previous = nil
         }
-        items = optional(.items)
-        recent = optional(.recent)
+        items = optional(.items).flatMap { (items: [Item]) in
+            items.allSatisfy { $0.bytes >= 0 && $0.growth >= 0 } ? items : nil
+        }
+        recent = optional(.recent).flatMap { (recent: Recent) in
+            recent.groups.allSatisfy { $0.bytes > 0 } ? recent : nil
+        }
         docker = optional(.docker).flatMap { (docker: Docker) in
             docker.start >= 0 && docker.start <= docker.end && docker.end < 253_402_300_800 ? docker : nil
         }
@@ -192,8 +196,8 @@ extension DiskEvent {
         guard let recent else { return nil }
         return (recent.partial && !recent.groups.isEmpty ? "This list is incomplete. " : "")
             + (recent.groups.isEmpty ? "Lookout" : "Lookout lists up to 10 folders. It")
-            + " skips protected folders such as Desktop, Documents and Downloads. It does not count deleted files, "
-            + "growth of older files, swap or snapshots. Files can share storage, so these sizes may not match the drop."
+            + " skips protected folders such as Desktop, Documents and Downloads. It excludes deleted files, files changed "
+            + "after the sample, growth of older files, swap and snapshots. Shared storage can affect these sizes."
     }
 
     // Inventory

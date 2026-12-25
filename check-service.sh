@@ -180,6 +180,8 @@ check 'start: a refusal without the app installs nothing' absent "$bin"
 check 'start: a refusal without the app loads no job' absent "$HOME/loaded"
 touch "$HOME/loaded"
 check 'stop: it works without the app' service stop
+mkdir "$app"
+check 'start: a directory cannot stand in for the app executable' refused "$HOME/src/service.sh" start
 
 # Upgrade of an installed command.
 upgrade() { box "$HOME/src/disk-app/upgrade-command.sh" "$@"; }
@@ -203,7 +205,9 @@ cp "$root/lookout" "$HOME/before"
 check 'upgrade: only the command changes' unchanged
 check 'upgrade: the command is 0700' mode 700 "$bin/lookout"
 inode=$(stat -f %i "$bin/lookout")
+chmod 600 "$bin/lookout"
 check 'upgrade: a second run succeeds' upgrade
+check 'upgrade: an unchanged command becomes executable' mode 700 "$bin/lookout"
 check 'upgrade: a second run replaces nothing' test "$(stat -f %i "$bin/lookout")" = "$inode"
 for problem in argument no-app modified hard-link busy; do
   upgrade_home "upgrade-$problem"
@@ -453,7 +457,11 @@ check 'docker: a reading after a failure is saved' good 500
 check 'docker: a reading after a failure has no comparison' event '.docker==null'
 check 'docker: the next reading is saved' good 600
 check 'docker: the next reading compares again' event '.docker.groups==[{name:"old",bytes:100}]'
-for damage in '.docker.end=99999999999' '.docker="text"' '.docker.containers=[1]' '.docker=null' 'del(.docker)' '.now=99999999999'; do
+containers b:future:99999999999:100
+check 'docker: a future creation time leaves the comparison unavailable' alert
+check 'docker: clock skew cannot look like no growth' event '.docker==null'
+for damage in '.docker.end=99999999999' '.docker.start=.docker.end+1' '.docker.containers[0].bytes=0.5' \
+  '.docker="text"' '.docker.containers=[1]' '.docker=null' 'del(.docker)' '.now=99999999999'; do
   check 'docker: a baseline is saved' good 1
   jq "$damage" "$file" > "$HOME/damaged"; cp "$HOME/damaged" "$file"
   check "docker: a scan survives a prior $damage" good 2

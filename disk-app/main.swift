@@ -54,7 +54,9 @@ final class Lookout: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in self?.endSetup() }
         } else if launch[NSApplication.launchIsDefaultUserInfoKey] as? Bool == false {
             // Something else started the app, perhaps a click that has not arrived. Do not flash the wrong alert.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.openLatest() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                if let self, !self.opened { self.openLatest() }
+            }
         } else {
             openLatest()
         }

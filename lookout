@@ -42,14 +42,16 @@ sample() {
     def time_ok: type=="number" and .>=0 and .<253402300800;
     def previous($now): if length == 1 then (.[0] | select(type=="object" and (.now|time_ok) and .now <= $now and
       (.free|type=="number" and .>=0) and (.scanned|time_ok))) // null else null end;
-    def usage: select(type=="object" and (.start|time_ok) and (.end|time_ok) and (.containers|type=="array" and
-      all(.[]; type=="object" and (.id|type=="string") and (.bytes|type=="number" and .>=0)))) // null;
+    def usage: select(type=="object" and (.start|time_ok) and (.end|time_ok) and .start <= .end and
+      (.containers|type=="array" and all(.[]; type=="object" and (.id|type=="string") and
+        (.bytes|type=="number" and .>=0 and .<=9007199254740991 and .==floor)))) // null;
     # A container missing from the old list counts only if it was created since then.
-    def docker_growth($old; $new): if $old == null or $new == null or $old.end > $new.start then null else
+    def docker_growth($old; $new): if $old == null or $new == null or $old.end > $new.start or
+      any($new.containers[]; .created > $new.end) then null else
       ($old.containers | map({key:.id,value:.bytes}) | from_entries) as $was |
       {start:$old.start, end:$new.end, groups:([$new.containers[] | .id as $id |
         {name, bytes:(if $was|has($id) then .bytes - $was[$id]
-          elif .created >= $old.start and .created <= $new.end then .bytes else 0 end)} |
+          elif .created >= $old.start then .bytes else 0 end)} |
         select(.bytes > 0)] | sort_by(-.bytes)[:10])} end;'
   # Prints the sample window only for a new alert during a spike.
   window=$(jq -rs --slurpfile prior "$past" "$defs"'
