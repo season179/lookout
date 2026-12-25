@@ -8,14 +8,20 @@ private func check(_ name: String, _ ok: Bool) {
     if ok { passed += 1 } else { failed += 1; print("FAIL: \(name)") }
 }
 
+/// The delays, in seconds, that Drex can choose.
+private let choices = [15, 30, 45, 75, 120, 195, 315]
+
 /// One report row. `seen` and `asked` are ages in seconds. `with` replaces fields.
-private func row(_ source: String, _ provider: String = "drex", seen: Int = 5, asked: Int = 5,
+/// As in the monitor, the due time is the answer time plus the chosen delay. A deferred row is due at once.
+private func row(_ source: String, _ provider: String = "drex", seen: Int = 5, asked: Int = 5, every: Int? = nil,
                  progress: String = "unknown", with changes: [String: Any] = [:]) -> [String: Any] {
-    let t = Int(now.timeIntervalSince1970)
+    let t = Int(now.timeIntervalSince1970), checked = t - asked
+    let planned = (changes["due"] as? Int).map { source == "deferred" ? 195 : $0 - checked }
+    let seconds = every ?? planned ?? choices.first { $0 >= max(195, asked - seen) } ?? 315
     return ["id": "t", "parent": "", "run": "r", "name": "审查 \"x\"", "code": "", "advice": "", "quiet": 1, "pending": 0,
             "process_matches": 0, "provider": provider, "model": "m", "source": source, "signal": "",
-            "judgment": ["progress": progress, "seconds": 195, "confidence": 0.5],
-            "observed": t - seen, "checked": t - asked, "due": t - asked + 195].merging(changes) { $1 }
+            "judgment": ["progress": progress, "seconds": seconds, "confidence": 0.5],
+            "observed": t - seen, "checked": checked, "due": source == "deferred" ? checked : checked + seconds].merging(changes) { $1 }
 }
 private func json(_ rows: [[String: Any]]) -> Data { try! JSONSerialization.data(withJSONObject: rows) }
 private func ago(_ seconds: Double) -> Date { now.addingTimeInterval(-seconds) }
@@ -51,6 +57,9 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
             ("other adapter", [row(adapter, adapter)], .local),
             ("other adapter failed", [row("fallback", adapter)], .local),
             ("unknown source", [row("magic")], .unavailable),
+            ("rule with a bad provider", [row("rule", "magic")], .unavailable),
+            ("fallback with a bad provider", [row("fallback", "magic")], .unavailable),
+            ("deferred with a bad provider", [row("deferred", "")], .unavailable),
             ("Drex source with another provider", [row("drex", "local")], .unavailable),
             ("one bad row beside a good row", [row("drex"), ["source": "drex"]], .unavailable),
             ("answer newer than its scan", [row("drex", seen: 20, asked: 5)], .unavailable),
@@ -106,6 +115,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         checkDecisions()
         checkTasks()
         checkNextCheck()
+        checkFrequency()
 
         // Any mix and order of valid rows: fallback wins, then Drex, then waiting.
         var seed: UInt64 = 20_261_225
@@ -134,23 +144,34 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         ])
         checkMenu("busy scan", decisions(busy), [
             "Drex model: drex-max-v2.5", "Last Drex answer: 07:59:55 (5 sec ago)",
-            "Last Drex failure: 07:59:25 (35 sec ago)", "Next decision: 08:00:10 (in 10 sec)",
+            "Last Drex failure: 07:59:25 (35 sec ago)", "Next Drex check: 08:00:10 (in 10 sec)",
+            "Drex intervals: 1 at 75s · 1 at 195s",
         ])
         check("summary", busy.summary(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))
             == "4 tasks, last scan: 07:59:57 (3 sec ago)")
         check("an open menu moves a passed due time to due now",
-              decisions(busy, at: now.addingTimeInterval(10)).contains("Next decision: Due now"))
+              decisions(busy, at: now.addingTimeInterval(10)).contains("Next Drex check: Due now"))
         checkMenu("fallback only", decisions(look([row("fallback")])), [
-            "Drex model: m", none, "Last Drex failure: 07:59:55 (5 sec ago)", "Next decision: 08:03:10 (in 3 min)",
+            "Drex model: m", none, "Last Drex failure: 07:59:55 (5 sec ago)", "Next Drex check: 08:03:10 (in 3 min)",
         ])
         checkMenu("idle", decisions(look([], lastDrex: ago(900))), [
             "Drex model: Unknown while idle", "Last Drex answer: 07:45:00 (15 min ago)",
         ])
         check("local rules show no Drex model", !decisions(look([row("local", "local")])).contains { $0.hasPrefix("Drex model") })
-        check("a deferred task is due now", decisions(look([row("deferred"), row("drex")])).contains("Next decision: Due now"))
+        check("a deferred task is due now", decisions(look([row("deferred"), row("drex")])).contains("Next Drex check: Due now"))
+        // The summary shows the earliest real Drex check. Rules and other models are due sooner here, but ask no Drex.
+        let others = [row("rule", every: 15), row("rule", "local", every: 15)]
+        for (name, sooner) in [("answer", row("drex", every: 45)), ("retry", row("fallback", every: 45))] {
+            check("the next check is the Drex \(name)", decisions(look(others + [row("drex", every: 120), sooner]))
+                .contains("Next Drex check: 08:00:40 (in 40 sec)"))
+        }
+        for source in ["rule", "local", "/opt/adapter"] {
+            let lines = decisions(look([row(source, source == "rule" ? "drex" : source, every: 15)])).filter { $0.hasPrefix("Next Drex check") }
+            check("\(source) alone gives no next check: \(lines)", !lines.joined().contains("08:0") && !lines.joined().contains("ue now"))
+        }
         for due in [t - 6, t + 311] {
             check("an impossible due time is not shown",
-                  !decisions(look([row("drex", with: ["due": due])])).contains { $0.hasPrefix("Next decision") })
+                  !decisions(look([row("drex", with: ["due": due])])).contains { $0.hasPrefix("Next Drex check") })
         }
         let longest = String(repeating: "a", count: 40)
         for (model, want) in [(longest, longest), (longest + "a", "unrecognized name"), ("", "unrecognized name"),
@@ -240,6 +261,15 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         for blank in ["", " \n\t", "\u{202E}\u{200D}"] { check("a blank title gets a name", look([task(blank)]).tasks.first?.title == "Untitled task") }
         check("140 characters fit", look([task(String(repeating: "x", count: 140))]).tasks.first?.title == String(repeating: "x", count: 140))
         check("a longer title is cut", look([task(String(repeating: "x", count: 141))]).tasks.first?.title == String(repeating: "x", count: 140) + "…")
+        // A cut never splits a character that has several parts.
+        let xs = String(repeating: "x", count: 139)
+        for whole in ["e\u{301}", "👩\u{200D}💻"] {
+            check("a cut drops all of \(whole)", look([task(xs + whole + "yy")]).tasks.first?.title == xs + "…")
+        }
+        let exact = String(xs.dropLast()) + "e\u{301}"
+        check("a character that just fits stays", look([task(exact)]).tasks.first?.title == exact)
+        let tower = look([task("e" + String(repeating: "\u{301}", count: 500))]).tasks.first?.title ?? ""
+        check("one endless character is still cut", !tower.isEmpty && tower.unicodeScalars.count <= 141)
         var bare = task("T")
         for field in ["name", "parent", "run"] { bare[field] = nil }
         checkMenu("a row without name, parent and run", tasks(look([bare])), ["Untitled task | Main | Making progress · active 10 sec ago"])
@@ -262,7 +292,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         }
 
         // Reused answers with different ages keep their own due times, in any report order.
-        let rows = [task("A", asked: 65, due: 10), task("B", asked: 200, due: 25), task("C", due: 135), task("D", "fallback", due: 40)]
+        let rows = [task("A", asked: 65, due: 10), task("B", asked: 170, due: 25), task("C", asked: 60, due: 135), task("D", "fallback", due: 40)]
         for shift in 0..<rows.count {
             checkMenu("own due times, shift \(shift)", next(Array(rows[shift...] + rows[..<shift])),
                       ["A: Drex in 10s", "B: Drex in 25s", "C: Drex in 2m 15s", "D: Drex retry in 40s"])
@@ -307,5 +337,52 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
             check("\(name) explains no time: \(line)", line.count == 1 && line[0].rangeOfCharacter(from: .decimalDigits) == nil)
         }
         checkMenu("the longest interval", next([task("T", due: 310)]), ["T: Drex in 5m 10s"])
+    }
+
+    /// The spread of delays that Drex chose, for example "3 at 45s · 4 at 75s".
+    static func checkFrequency() {
+        func spread(_ rows: [[String: Any]], after wait: Double = 0) -> [String] {
+            decisions(look(rows), at: now.addingTimeInterval(wait))
+                .filter { $0.hasPrefix("Drex intervals") || $0.range(of: "[0-9] at [0-9]+s", options: .regularExpression) != nil }
+        }
+        let some = ["Drex intervals: 3 at 45s · 4 at 75s"]
+        let t = Int(now.timeIntervalSince1970)
+        func judged(_ seconds: Any, due: Int) -> [String: Any] {
+            row("drex", with: ["due": t - 5 + due, "judgment": ["progress": "advancing", "seconds": seconds, "confidence": 0.5]])
+        }
+        // Four answers are reused. Their age does not change what Drex chose.
+        let chosen = [row("drex", every: 75), row("drex", asked: 40, every: 45), row("drex", asked: 70, every: 75), row("drex", every: 45),
+                      row("drex", asked: 30, every: 75), row("drex", every: 45), row("drex", asked: 12, every: 75)]
+        for shift in 0..<chosen.count { checkMenu("spread, shift \(shift)", spread(Array(chosen[shift...] + chosen[..<shift])), some) }
+        for wait in [1.0, 20, 50] { checkMenu("spread after \(wait) s", spread(chosen, after: wait), some) }
+        checkMenu("every choice, shortest first", spread(choices.reversed().map { row("drex", every: $0) }),
+                  ["Drex intervals: 1 at 15s · 1 at 30s · 1 at 45s · 1 at 75s", ": 1 at 120s · 1 at 195s · 1 at 315s"])
+        checkMenu("tasks beyond the list limit count too", spread((0..<201).map { _ in row("drex", every: 15) }), ["Drex intervals: 201 at 15s"])
+
+        // Each task shows its own choice beside the countdown. The choice stays while the countdown falls.
+        func column(_ rows: [[String: Any]], after wait: Double = 0) -> [String] {
+            look(rows).tasks.map { $0.checkSummary(now: now.addingTimeInterval(wait)) }
+        }
+        let pair = [row("drex", asked: 33, every: 75, with: ["run": "a"]), row("drex", every: 315, with: ["run": "b"])]
+        checkMenu("own choices", column(pair), ["Drex chose 75s · in 42s", "Drex chose 315s · in 5m 10s"])
+        checkMenu("own choices later", column(pair, after: 42), ["Drex chose 75s · due now", "Drex chose 315s · in 4m 28s"])
+        let detail = look(pair).tasks.first?.explanation(now: now) ?? ""
+        check("explanation has the choice: \(detail)", detail.contains("Interval Drex chose: 75 sec."))
+
+        // Local rules chose these delays, or the row contradicts itself. None is a Drex choice.
+        let adapter = "/opt/adapter"
+        let never = [row("fallback", every: 45), row("rule", every: 15), row("deferred"), row("local", "local", every: 45),
+                     row(adapter, adapter, every: 45), judged(45, due: 75), judged(75, due: 45), judged(50, due: 50), judged(0, due: 0)]
+        for (index, row) in never.enumerated() {
+            checkMenu("row \(index) is not a Drex choice", spread([row]), [])
+            let task = look([row]).tasks.first
+            check("row \(index) shows no choice", task != nil && task?.interval == nil && task?.checkSummary(now: now) == task?.nextCheck(now: now)
+                && task?.explanation(now: now).contains("chose") == false)
+            checkMenu("row \(index) beside Drex choices", spread(chosen + [row]), some)
+        }
+        for damaged: Any in [-45, Int.max, Int.min, 45.5, "45", NSNull()] {
+            checkMenu("seconds \(damaged) is not counted", spread([judged(damaged, due: 45)]), [])
+        }
+        checkMenu("a stale report has no spread", spread([row("drex", seen: 100, asked: 100)]) + spread([]), [])
     }
 }

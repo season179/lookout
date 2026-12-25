@@ -60,6 +60,8 @@ struct MonitoredTask: Equatable {
     let lastActive: Date
     let checked: Date
     let drexCheck: DrexCheck
+    /// The wait in seconds that Drex itself chose. Nil for any other decision or a doubtful value.
+    let interval: Int?
 }
 
 struct Status: Equatable {
@@ -75,14 +77,17 @@ struct Status: Equatable {
 
     // Everything below is empty unless the scan is fresh.
     var model: String?
-    /// The earliest due time. A deferred worker is always due.
+    /// The earliest time to ask Drex, retries included. A deferred task is always due.
     var nextDue: Date?
     /// Tasks that need attention come first.
     var tasks: [MonitoredTask] = []
 }
 
 private struct Row: Decodable {
-    struct Judgment: Decodable { let progress: String }
+    struct Judgment: Decodable {
+        let progress: String
+        let seconds: Int?
+    }
     let name: String?
     let parent: String?
     let run: String?
@@ -117,7 +122,13 @@ private struct Row: Decodable {
             signal: code.isEmpty ? nil : Signal(rawValue: code) ?? .other,
             progress: source == "drex" ? Progress(rawValue: judgment.progress) ?? .unclear : nil,
             withoutDrex: withoutDrex, openCommands: pending,
-            lastActive: date(observed - quiet), checked: date(checked), drexCheck: drexCheck)
+            lastActive: date(observed - quiet), checked: date(checked), drexCheck: drexCheck, interval: interval)
+    }
+
+    var interval: Int? {
+        guard source == "drex", let seconds = judgment.seconds, drexIntervals.contains(seconds),
+              checked + seconds == due else { return nil }
+        return seconds
     }
 
     /// Nil when the due time breaks the monitor's own limits.
@@ -135,6 +146,8 @@ private let scanTime: TimeInterval = 30
 private let clockSlack: TimeInterval = 5
 /// The monitor never reuses an answer for longer than this many seconds.
 private let longestReuse = 315
+/// The only waits that Drex can choose, in seconds.
+private let drexIntervals: Set = [15, 30, 45, 75, 120, 195, 315]
 
 /// Pass the previous result's `lastDrex` back in to keep it while no workers are running.
 func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? = nil) -> Status {
@@ -162,7 +175,7 @@ func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? 
     status.fallbacks = failed.count
     status.lastFallback = newest(failed)
     status.model = rows.first { $0.provider == "drex" }.map { printable($0.model) }
-    status.nextDue = rows.compactMap(\.dueTime).min().map(date)
+    status.nextDue = rows.filter { $0.provider == "drex" && $0.source != "rule" }.compactMap(\.dueTime).min().map(date)
     status.tasks = ordered(rows)
     if rows.isEmpty { status.health = .idle }
     else if !failed.isEmpty { status.health = .fallback }
@@ -214,7 +227,15 @@ private func clean(_ name: String) -> String {
     guard words.unicodeScalars.contains(where: { ![0x20, 0x200D, 0xFE0F, 0x2800].contains($0.value) })
     else { return "Untitled task" }
     guard words.unicodeScalars.count > limit else { return words }
-    return String(String.UnicodeScalarView(words.unicodeScalars.prefix(limit))) + "…"
+    // Cut between whole characters, so that an emoji never splits.
+    var cut = "", size = 0
+    for character in words {
+        size += character.unicodeScalars.count
+        guard size <= limit else { break }
+        cut.append(character)
+    }
+    // One "character" can be longer than the limit when marks pile up on it.
+    return (cut.isEmpty ? "Untitled task" : cut) + "…"
 }
 
 /// Only a short plain model name passes.
@@ -239,7 +260,7 @@ private func valid(_ row: Row, latest: Date) -> Bool {
     switch row.source {
     case "drex": return row.provider == "drex"
     case "local": return row.provider == "local"
-    case "rule", "deferred", "fallback": return !row.provider.isEmpty
+    case "rule", "deferred", "fallback": return ["local", "drex"].contains(row.provider) || row.provider.hasPrefix("/")
     default: return row.source.hasPrefix("/") && row.source == row.provider
     }
 }
@@ -279,8 +300,18 @@ extension Status {
         else if health == .idle { lines.append(Line("Drex model", "Unknown while idle")) }
         lines.append(Line("Last Drex answer", lastDrex.map(time) ?? "None since this icon started"))
         if let lastFallback { lines.append(Line("Last Drex failure", time(lastFallback))) }
-        if let nextDue { lines.append(Line("Next decision", nextDue <= now ? "Due now" : time(nextDue))) }
+        if let nextDue { lines.append(Line("Next Drex check", nextDue <= now ? "Due now" : time(nextDue))) }
+        let choices = intervals.sorted { $0.key < $1.key }.map { "\($0.value) at \($0.key)s" }
+        for start in stride(from: 0, to: choices.count, by: 4) {
+            let part = choices[start..<min(start + 4, choices.count)].joined(separator: " · ")
+            lines.append(Line(start == 0 ? "Drex intervals" : "", part))
+        }
         return lines
+    }
+
+    /// How many tasks have each interval that Drex chose.
+    var intervals: [Int: Int] {
+        tasks.compactMap(\.interval).reduce(into: [:]) { $0[$1, default: 0] += 1 }
     }
 
     /// Bound the number of native views for large reports. The menu scrolls within this limit.
@@ -341,21 +372,28 @@ extension MonitoredTask {
         return parts.joined(separator: " · ")
     }
 
-    /// The short countdown beside the role.
+    /// The countdown to the next check, in a few words.
     func nextCheck(now: Date) -> String {
-        func countdown(_ due: Date) -> String {
-            let left = Int(due.timeIntervalSince(now).rounded(.up))
-            if left <= 0 { return "due now" }
-            return left < 60 ? "in \(left)s" : "in \(left / 60)m \(left % 60)s"
-        }
         switch drexCheck {
-        case .at(let due): return "Drex " + countdown(due)
-        case .retry(let due): return "Drex retry " + countdown(due)
+        case .at(let due): return "Drex " + countdown(due, now: now)
+        case .retry(let due): return "Drex retry " + countdown(due, now: now)
         case .nextScan: return "Drex next scan"
         case .notPlanned: return "No Drex check"
         case .off: return "Not using Drex"
         case .unknown: return "Drex time unknown"
         }
+    }
+
+    /// The text beside the role: the wait that Drex chose, then the countdown.
+    func checkSummary(now: Date) -> String {
+        guard let interval, case .at(let due) = drexCheck else { return nextCheck(now: now) }
+        return "Drex chose \(interval)s · " + countdown(due, now: now)
+    }
+
+    private func countdown(_ due: Date, now: Date) -> String {
+        let left = Int(due.timeIntervalSince(now).rounded(.up))
+        if left <= 0 { return "due now" }
+        return left < 60 ? "in \(left)s" : "in \(left / 60)m \(left % 60)s"
     }
 
     private func nextCheckInFull(_ time: (Date) -> String, now: Date) -> String {
@@ -381,6 +419,7 @@ extension MonitoredTask {
         if progress != nil {
             lines.append("Drex: \(view), checked \(time(checked))")
         }
+        if let interval { lines.append("Interval Drex chose: \(interval) sec.") }
         lines.append(nextCheckInFull(time, now: now))
         if progress == .unclear { lines.append("Drex couldn't judge progress. The evidence was limited, outdated or conflicting.") }
         if openCommands > 0 { lines.append("Open means that T3 has not marked a command as finished. It may no longer be running.") }
@@ -388,6 +427,7 @@ extension MonitoredTask {
     }
 }
 
+/// An empty label continues the line above.
 struct Line: Equatable {
     let label: String
     let value: String

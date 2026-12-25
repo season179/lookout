@@ -16,6 +16,10 @@ cat > "$testroot/profile" <<PROFILE
 (deny file-read* (subpath "$realhome"))
 (deny file-write*)(allow file-write* (subpath "$testroot") (literal "/dev/null"))
 PROFILE
+/usr/bin/sandbox-exec -f "$testroot/profile" /usr/bin/true || {
+  echo 'Menu service checks require a working sandbox-exec.' >&2
+  exit 1
+}
 passed=0 failed=0
 check() { # check LABEL COMMAND...
   local name=$1; shift
@@ -49,6 +53,7 @@ if [[ -e "$HOME/lag" && $1 == print ]]; then
 fi
 case $1 in
   print)
+    [[ ! -e "$HOME/print-error" ]] || exit 5
     [[ -e "$HOME/loaded" ]] || exit 113
     printf '%s = {\n\tprogram = %s\n' "$2" "$(cat "$HOME/loaded")"
     [[ ! -e "$HOME/pid" ]] || printf '\tpid = 42\n'
@@ -115,6 +120,17 @@ check 'start: a launchd failure is reported' refused service start
 check 'start: a launchd failure leaves no plist' absent "$plist"
 rm "$HOME/broken"
 check 'start: it recovers after a launchd failure' service start
+touch "$HOME/print-error"
+check 'stop: a lookup error is not an unloaded job' refused service stop
+check 'stop: a lookup error keeps the plist' test -f "$plist"
+rm "$HOME/print-error"
+plutil -insert Program -string "$HOME/other" "$plist"
+check 'stop: a different Program takes precedence over arguments' refused service stop
+check 'stop: a different Program stays loaded' test -e "$HOME/loaded"
+plutil -remove Program "$plist"
+plutil -insert ProgramArguments.1 -string extra "$plist"
+check 'stop: another job with extra arguments is left alone' refused service stop
+plutil -remove ProgramArguments.1 "$plist"
 touch "$HOME/stuck"
 check 'stop: a job that cannot stop is reported' refused service stop
 check 'stop: a failed stop keeps the plist' test -f "$plist"

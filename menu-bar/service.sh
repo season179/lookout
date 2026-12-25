@@ -23,7 +23,10 @@ digest() { shasum -a 256 < "$1"; }
 
 # Sets info and succeeds when the job is loaded. Refuses a job that runs another program.
 loaded() {
-  info=$(launchctl print "$job" 2>/dev/null) || return 1
+  info=$(launchctl print "$job" 2>/dev/null) || {
+    [[ $? == 113 ]] && return 1
+    fail "Cannot inspect $label."
+  }
   grep -Fqx $'\t'"program = $app" <<< "$info" || fail "Job $label runs a different program."
 }
 running() { grep -q $'^\tpid = ' <<< "$info"; }
@@ -31,6 +34,8 @@ check_plist() {
   [[ -e "$plist" || -L "$plist" ]] || return 0
   own_file "$plist" &&
     [[ $(plutil -extract Label raw -o - "$plist" 2>/dev/null) == "$label" ]] &&
+    ! plutil -type Program "$plist" >/dev/null 2>&1 &&
+    [[ $(plutil -extract ProgramArguments raw -o - "$plist" 2>/dev/null) == 1 ]] &&
     [[ $(plutil -extract ProgramArguments.0 raw -o - "$plist" 2>/dev/null) == "$app" ]] ||
     fail "Unexpected file at $plist"
 }

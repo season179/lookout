@@ -16,7 +16,9 @@ Click the binoculars to see which T3 tasks Lookout is watching, when it last sca
 
 Each task shows its T3 title, the latest progress estimate or reason to check it, and how recently T3 recorded activity. This includes lead threads and their workers. A task may stay visible after reporting a result if commands are still open. The menu lists up to 200 tasks, puts those needing attention first and counts any remaining tasks.
 
-The countdown beside each task shows when its next Drex assessment is due. Lookout picks up due tasks on the next 15-second scan. A change in the task's warning can bring the check forward. Local rules handle requests for input and handoffs without asking Drex. If a request fails, the menu shows when Lookout will retry.
+Each task shows the interval Drex chose and the time remaining. For example, **Drex chose 75s · in 42s** means 33 seconds have passed since the assessment. The interval can change with every answer. **Drex intervals** groups current tasks by their chosen interval, shortest first. It excludes local decisions, retries and deferred checks.
+
+Lookout picks up due tasks on the next 15-second scan. A change in the task's warning can bring the check forward. Local rules handle requests for input and handoffs without asking Drex. If a request fails, the menu shows when Lookout will retry.
 
 - An open command is one T3 has yet to mark finished. A long test run can have several.
 - Drex may have too little evidence to judge progress. The next assessment can change that estimate.
@@ -24,11 +26,11 @@ The countdown beside each task shows when its next Drex assessment is due. Looko
 
 | Binoculars | Meaning |
 | --- | --- |
-| Filled | At least one worker is using a Drex answer. Lookout can reuse an answer for up to 315 seconds. |
-| Outline | The scan is fresh, but no worker is using a Drex answer. Open the menu to see why. |
-| Warning triangle | At least one worker is using local rules because a Drex request failed. The warning stays until those decisions expire or the workers finish. |
+| Filled | At least one task is using a Drex answer and none are using fallback. Lookout can reuse an answer for up to 315 seconds. |
+| Outline | The scan is fresh, but no task is using a Drex answer. Open the menu to see why. |
+| Warning triangle | At least one task is using local rules because a Drex request failed. This takes priority over filled binoculars. |
 | Clock | The report is stale. Lookout expects a new scan within a minute. |
-| X | The report is missing or unreadable. |
+| X | The report is missing, unreadable, invalid or dated in the future. |
 
 The last answer time reflects the most recent Drex decision the menu has seen since it started. It stays visible when no workers are active. Local checks run on every scan, even when Drex supplies the decision.
 

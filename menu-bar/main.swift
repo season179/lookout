@@ -6,9 +6,11 @@ func readReport() -> (data: Data, modified: Date)? {
     let file = open(home + "/.local/state/t3-worker-monitor/latest.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     guard file >= 0 else { return nil }
     let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+    // Checked again after the read, because the file can grow.
+    let limit = 4_000_000
     var info = stat()
-    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 4_000_000,
-          let data = try? handle.readToEnd() ?? Data()
+    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit,
+          let data = try? handle.read(upToCount: limit + 1) ?? Data(), data.count <= limit
     else { return nil }
     let modified = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1e9
     return (data, Date(timeIntervalSince1970: modified))
@@ -57,7 +59,7 @@ class RowView: NSView {
     static let inset: CGFloat = 16
 
     init(height: CGFloat) {
-        super.init(frame: NSRect(x: 0, y: 0, width: 510, height: height))
+        super.init(frame: NSRect(x: 0, y: 0, width: 540, height: height))
         clipsToBounds = true
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
@@ -112,7 +114,7 @@ final class LineView: RowView {
     }
 }
 
-/// A task: its title, role and next Drex check, with its state below. A bold reason means that it needs attention.
+/// A task: its title, role and Drex timing, with its state below. A bold reason means that it needs attention.
 final class TaskView: RowView {
     private var title: NSTextField!
     private var role: NSTextField!
@@ -121,7 +123,7 @@ final class TaskView: RowView {
 
     init() {
         super.init(height: 42)
-        let end = frame.width - Self.inset, column = end - 160
+        let end = frame.width - Self.inset, column = end - 208
         title = field(.systemFont(ofSize: size), .labelColor, from: Self.inset, to: column - 8, middle: 30)
         // Long titles often differ, or carry their number, at the end.
         title.lineBreakMode = .byTruncatingMiddle
@@ -133,7 +135,7 @@ final class TaskView: RowView {
 
     func show(_ task: MonitoredTask, now: Date) {
         title.stringValue = task.title
-        role.stringValue = task.role + " · " + task.nextCheck(now: now)
+        role.stringValue = task.role + " · " + task.checkSummary(now: now)
         state.attributedStringValue = styled(task.state(now: now), attention: task.needsAttention)
         let full = task.explanation(now: now)
         if toolTip != full { toolTip = full }
@@ -195,10 +197,10 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) { refresh() }
 
     @objc private func refresh() {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(retryRead), object: nil)
         let status = check()
         if status.health == .unavailable, shown != nil, shown != .unavailable {
             // Allow a write in progress to finish without blocking menu input.
-            NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(retryRead), object: nil)
             perform(#selector(retryRead), with: nil, afterDelay: 0.1, inModes: [.common])
             return
         }
