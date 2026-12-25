@@ -80,6 +80,8 @@ struct ReportTests {
         let unknown = history(drop.replacing("\"docker\":", with: "\"other\":")).events.first
         check("unmeasured Docker is not the same as no growth", quiet?.dockerGap != nil && unknown?.dockerGap != nil && quiet?.dockerGap != unknown?.dockerGap)
         check("a reversed Docker period is not used", history(drop.replacing("1799999400", with: "1800000031")).events.first?.docker == nil)
+        let corrupt = history(drop.replacing("7000000000", with: "-1")).events.first
+        check("negative Docker growth makes the comparison unavailable", corrupt?.docker == nil && corrupt?.dockerGap == unknown?.dockerGap)
 
         let none = history(drop.replacing("{\"name\":\"~/Projects/video\",\"bytes\":9000000000}", with: "")).events.first
         let clean = history(drop.replacing("{\"name\":\"~/Projects/video\",\"bytes\":9000000000}", with: "").replacing("\"partial\":true", with: "\"partial\":false")).events.first

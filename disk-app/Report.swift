@@ -65,7 +65,9 @@ struct DiskEvent: Decodable, Equatable {
             recent.groups.allSatisfy { $0.bytes > 0 } ? recent : nil
         }
         docker = optional(.docker).flatMap { (docker: Docker) in
-            docker.start >= 0 && docker.start <= docker.end && docker.end < 253_402_300_800 ? docker : nil
+            guard docker.start >= 0, docker.start <= docker.end, docker.end < 253_402_300_800,
+                  docker.groups.allSatisfy({ $0.bytes >= 0 }) else { return nil }
+            return docker
         }
     }
 }
