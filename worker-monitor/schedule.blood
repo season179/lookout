@@ -19,6 +19,13 @@ priv struct Report {
     checked: u64
     due: u64
     signal: str
+    revision: str = ""
+    event: str = ""
+    approval_age: u64 = 0
+    approvals: u64 = 0
+    command_elapsed: u64 = 0
+    baseline: u64 = 0
+    cpu: str = "unknown"
 }
 
 priv fn state_path(home: str) -> str {
@@ -49,17 +56,43 @@ priv fn duplicate(s: Sample, all: Vec<Sample>) -> bool {
     false
 }
 
-priv fn matches(s: Sample, processes: Vec<str>) -> u64 {
-    if s.pending == 0 || s.command.is_empty() || s.command.len() >= 1024 { return 0 }
-    let n: u64 = 0
-    for p in processes {
-        if p.trim() == s.command || p.ends_with(" -c ${s.command}") || p.ends_with(" -lc ${s.command}") { n += 1 }
+priv fn guidance_code(s: Sample, j: Judgment) -> str {
+    if j.confidence < 0.85 { return "" }
+    if j.progress == "blocked" || j.progress == "looping" { return "investigate" }
+    // Never infer the user's intent from the task title alone.
+    if !guidance(j.progress) || (s.brief.is_empty() && s.direction.is_empty() && s.goal.is_empty()) ||
+        (s.work.is_empty() && s.activity.is_empty()) { return "" }
+    j.progress.clone()
+}
+
+priv fn advice_for(code: str) -> str {
+    match code {
+        "duplicate" => "Related runs have the same pending command. Compare scope and ownership."
+        "investigate" => "Check the latest result for a loop or a missing prerequisite."
+        "delegation" => "Compare the assignment with the user's latest request. Correct any mismatch with the worker."
+        "review_scope" => "Check whether this finding is caused by the change and blocks the requested result."
+        "scope" => "Compare current work with the latest brief and return to the requested outcome."
+        "overbuild" => "Possible overengineering. Check whether a simpler step or the evidence already available would satisfy the request."
+        "enough" => "Check if the requested result can be delivered now. Separate any optional follow-up."
+        "risk" => "A concrete risk may justify wider work. Preserve safeguards and explain the change of scope."
+        _ => explain(code)
     }
-    n
+}
+
+/// A quiet clock tick alone is not new evidence. Failed and deferred calls still need retries.
+priv fn same_evidence(p: Report, now: u64, signal: str, o: Options, s: Sample, probe: Observation) -> bool {
+    o.provider == "drex" && p.provider == o.provider && p.model == o.model &&
+        (p.source == "drex" || p.source == "rule") && p.signal == signal && p.checked <= now &&
+        p.revision == s.revision && p.parent == s.parent && p.event == s.event &&
+        p.pending == s.pending && p.cpu == probe.cpu && p.process_matches == probe.matches &&
+        p.due >= p.checked && p.due - p.checked == p.judgment.seconds && accepted(p.judgment)
 }
 
 /// The model chooses the next assessment. Each scan still checks hard signals.
-priv fn reuse(old: Report, now: u64, signal: str, o: Options) -> bool {
+priv fn reuse(old: Report, now: u64, signal: str, o: Options, s: Sample) -> bool {
+    if old.revision != s.revision || old.parent != s.parent { return false }
+    // New work invalidates advice immediately. Healthy work still gets its full interval.
+    if old.signal.is_empty() && (!old.code.is_empty() || old.source == "rule") && old.event != s.event { return false }
     old.source != "deferred" && old.provider == o.provider && old.model == o.model && old.signal == signal &&
         old.checked <= now && now < old.due && old.due - old.checked == old.judgment.seconds && accepted(old.judgment)
 }
@@ -80,8 +113,8 @@ priv fn retry_order(rows: Vec<Sample>, skipped: Vec<str>) -> Vec<u64> {
 
 priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let prev: Vec<Report> = if o.record { previous(home) } else { [] }
-    let processes: Vec<str> = if o.at.is_empty() && !rows.is_empty() {
-        (capture("/bin/ps", ["-axww", "-o", "command="], 2) ?? "").lines()
+    let processes: Vec<ProcessRow> = if o.at.is_empty() && !rows.is_empty() {
+        process_rows(capture("/bin/ps", ["-axww", "-o", "pid=,ppid=,%cpu=,command="], 2) ?? "")
     } else { [] }
     let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
     let results: Vec<Report> = []
@@ -95,7 +128,9 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
         let code = diagnose(s)
         if code.is_empty() && duplicate(s,rows) { code = "duplicate" }
         let signal = code.clone()
-        let n = matches(s,processes)
+        let probe = if s.pending > 0 { observe(s.command, processes) } else { Observation {} }
+        let n = probe.matches
+        let unchanged = false
         let prior = ""
         let silence: u64 = 0
         let cached: Option<Report> = .None
@@ -107,7 +142,9 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
                 }
                 prior = p.judgment.progress.clone()
                 silence = p.quiet
-                if reuse(p, now, signal, o) { cached = .Some(p.clone()) }
+                unchanged = same_evidence(p, now, signal, o, s, probe)
+                if reuse(p, now, signal, o, s) || (unchanged && !p.code.is_empty() &&
+                    p.source == "drex" && now - p.checked < MAX_DELAY) { cached = .Some(p.clone()) }
                 break
             }
         }
@@ -117,6 +154,13 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             r.quiet = s.quiet
             r.pending = s.pending
             r.process_matches = n
+            r.cpu = probe.cpu.clone()
+            r.approvals = s.approvals
+            r.approval_age = s.approval_age
+            r.command_elapsed = s.command_elapsed
+            r.baseline = s.baseline
+            if !signal.is_empty() { r.event = s.event.clone() }
+            r.advice = advice_for(r.code)
             results.push(move r)
             continue
         }
@@ -124,11 +168,14 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             task: s.name.clone(), role: s.role.clone(), signal: signal.clone(), quiet_seconds: s.quiet,
             pending_commands: s.pending, command_quiet_seconds: s.command_age,
             consecutive_commands: s.repeats, process_matches: n, last_progress: prior,
-            last_quiet_seconds: silence, activity: s.activity.clone()
+            last_quiet_seconds: silence, activity: s.activity.clone(),
+            brief: s.brief.clone(), direction: s.direction.clone(), goal: s.goal.clone(), work: s.work.clone(),
+            cpu: probe.cpu.clone(), command_elapsed: s.command_elapsed, baseline: s.baseline
         }
         let source = o.provider.clone()
         let j = local_decision(e)
-        if code == "waiting_input" || code == "handoff" {
+        if code == "waiting_input" || code == "handoff" || code == "reconcile" || code == "permissions" || s.started == 0 ||
+            (o.provider == "drex" && (!code.is_empty() || s.activity.is_empty() || unchanged)) {
             source = "rule"
         } else if std.sys.Clock.now() - started >= 7000000000 {
             source = "deferred"
@@ -138,18 +185,14 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             source = "fallback"
         }
         let due = if source == "deferred" { original_due } else { now + j.seconds }
-        if code.is_empty() && j.confidence >= 0.85 && (j.progress == "blocked" || j.progress == "looping") {
-            code = "investigate"
-        }
-        let advice = match code {
-            "duplicate" => "Two related runs have identical pending commands. Check scope and ownership before doing anything."
-            "investigate" => "The model suspects a loop or blocker. Verify the last result before intervening."
-            _ => explain(code)
-        }
+        if code.is_empty() { code = guidance_code(s, j) }
+        let advice = advice_for(code)
         results.push(Report {
             id: s.id.clone(), parent: s.parent.clone(), run: s.run.clone(), name: s.name.clone(), code: code, advice: advice,
             quiet: s.quiet, pending: s.pending, process_matches: n, provider: o.provider.clone(), model: o.model.clone(),
-            source: source, judgment: j, observed: now, checked: now, due: due, signal: signal
+            source: source, judgment: j, observed: now, checked: now, due: due, signal: signal,
+            revision: s.revision.clone(), event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
+            command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone()
         })
     }
     results
@@ -202,4 +245,41 @@ test "only pending commands under the same lead suggest duplicate work" {
     other.parent = s.parent.clone()
     other.pending = 0
     assert !duplicate(s, [other.clone()])
+}
+
+test "an unchanged Drex assessment does not need another call at expiry" {
+    let s = healthy_sample()
+    s.event = "file:4"
+    let o = Options { db: "test", provider: "drex" }
+    let j = Judgment { progress: "advancing", seconds: 15, confidence: 0.99 }
+    let old = Report {
+        id: s.id.clone(), run: s.run.clone(), parent: s.parent.clone(), name: "task", code: "", advice: "",
+        quiet: 0, pending: 0, process_matches: 0, provider: "drex", model: o.model.clone(), source: "drex",
+        judgment: j, checked: 10, due: 25, observed: 10, signal: "", event: s.event.clone()
+    }
+    let obs = Observation {}
+    assert !reuse(old, 25, "", o, s)
+    assert same_evidence(old, 25, "", o, s, obs)
+    assert !same_evidence(old, 25, "quiet", o, s, obs)
+    assert !same_evidence(old, 25, "", o, s, Observation { matches: 1, cpu: "active" })
+    s.event = "file:5"
+    assert !same_evidence(old, 25, "", o, s, obs)
+    assert reuse(old, 20, "", o, s)
+    old.code = "overbuild"
+    assert !reuse(old, 20, "", o, s)
+    s.event = "file:4"
+    old.source = "fallback"
+    assert !same_evidence(old, 25, "", o, s, obs)
+    s.revision = "new request"
+    assert !reuse(old, 20, "", o, s)
+}
+
+test "scope advice requires both direction and evidence of actual work" {
+    let s = healthy_sample()
+    let j = Judgment { progress: "overbuild", seconds: 75, confidence: 0.99 }
+    assert guidance_code(s, j) == ""
+    s.activity = "new dependency"
+    assert guidance_code(s, j) == ""
+    s.brief = "fix a spelling mistake"
+    assert guidance_code(s, j) == "overbuild"
 }

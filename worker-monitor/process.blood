@@ -1,0 +1,71 @@
+namespace monitor
+
+// Use one local process snapshot for the sweep. A busy child of an idle shell
+// counts as busy. A missing, ambiguous or truncated match proves nothing.
+priv struct ProcessRow {
+    pid: str
+    parent: str
+    busy: bool
+    command: str
+}
+
+priv struct Observation {
+    matches: u64 = 0
+    cpu: str = "unknown"
+}
+
+priv fn process_rows(raw: str) -> Vec<ProcessRow> {
+    let rows: Vec<ProcessRow> = []
+    for line in raw.lines() {
+        let rest = line.trim()
+        let fields: Vec<str> = []
+        for _ in 0..3 {
+            let .Ok(end) = try rest.find(" ") else { break }
+            fields.push(rest[0..end].clone())
+            rest = rest[end..rest.len()].trim()
+        }
+        if fields.len() < 3 { continue }
+        let .Ok(cpu) = try std.num.parse_f64(fields[2]) else { continue }
+        rows.push(ProcessRow { pid: fields[0].clone(), parent: fields[1].clone(), busy: cpu > 0.0, command: rest })
+    }
+    rows
+}
+
+priv fn observe(cmd: str, rows: Vec<ProcessRow>) -> Observation {
+    let result = Observation {}
+    if cmd.is_empty() || cmd.len() >= 1024 { return result }
+    let children: Set<str> = Set.new()
+    for p in rows {
+        if p.command == cmd || p.command.ends_with(" -c $cmd") || p.command.ends_with(" -lc $cmd") {
+            result.matches += 1
+            children.insert(p.pid.clone())
+        }
+    }
+    if result.matches != 1 { return result }
+    // Descendants can precede their parents in ps output.
+    for _ in 0..12 {
+        let count = children.len()
+        for p in rows {
+            if children.contains(p.parent) { children.insert(p.pid.clone()) }
+            if p.busy && children.contains(p.pid) {
+                result.cpu = "active"
+                return result
+            }
+        }
+        if count == children.len() {
+            result.cpu = "idle"
+            return result
+        }
+    }
+    result
+}
+
+test "diagnostics distinguish an idle shell from a busy descendant and ambiguous matches" {
+    let rows = process_rows(" 151  150  3.0  test child\n 150  1  0.0 /bin/sh -lc run checks\n160 1 0.0 other")
+    assert observe("run checks", rows).cpu == "active"
+    assert observe("other", rows).cpu == "idle"
+    assert observe("missing", rows).cpu == "unknown"
+    rows.push(rows[1].clone())
+    assert observe("run checks", rows).cpu == "unknown"
+    assert observe("run checks", rows).matches == 2
+}

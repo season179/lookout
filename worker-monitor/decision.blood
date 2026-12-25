@@ -6,6 +6,18 @@ priv const COMMAND_SILENCE: u64 = 120
 /// Silence, in seconds, before an active run deserves a look.
 priv const RUN_SILENCE: u64 = 180
 
+/// A silent command that has run this many times its typical duration is slow, not just quiet.
+priv const SLOW_FACTOR: u64 = 3
+
+/// Seconds after a request by which a run that is free to start should have started.
+priv const START_LIMIT: u64 = 60
+
+/// Seconds that T3 may need to close an assignment after its run ends.
+priv const CLOSE_LIMIT: u64 = 60
+
+/// Approval requests within ten minutes that suggest a setup problem, even if each was answered.
+priv const APPROVAL_LIMIT: u64 = 3
+
 /// Consecutive identical commands that suggest a loop. Two is an ordinary retry.
 priv const REPEAT_LIMIT: u64 = 3
 
@@ -28,6 +40,33 @@ pub struct Sample {
     pub verdict_age: u64
     pub blocked: u64
     pub running: u64
+    /// The thread's first instruction.
+    pub brief: str = ""
+    /// Up to three later instructions to this thread, newest first, each with its author.
+    pub direction: str = ""
+    /// The user's requests in the root thread. Empty for a lead, whose brief and direction hold them.
+    pub goal: str = ""
+    /// Delegated tasks, earlier results of the pending command, recent commands, changed files and
+    /// the previous run's result. Bounded, and never raw command output.
+    pub work: str = ""
+    /// Changes when this thread or the root's user gives an instruction. Holds no text.
+    pub revision: str = ""
+    /// Changes when the run's latest activity changes. Holds no text.
+    pub event: str = ""
+    /// Age of the oldest open approval or question.
+    pub approval_age: u64 = 0
+    /// Approval requests in the last ten minutes, answered or not.
+    pub approvals: u64 = 0
+    /// Time since the oldest outstanding command started.
+    pub command_elapsed: u64 = 0
+    /// Typical duration of that command when it passed in this project. Zero if unknown.
+    pub baseline: u64 = 0
+    /// Zero if the run was accepted, is not queued behind another run, and shows no sign of a start.
+    pub started: u64 = 1
+    /// One if an unstarted run's provider has a usage limit in force.
+    pub quota: u64 = 0
+    /// Time since an ended run failed or gave a result while the lead's assignment stayed open. Else zero.
+    pub unclosed: u64 = 0
 }
 
 /// Returns the most important diagnostic code, or "" when nothing needs attention.
@@ -40,19 +79,33 @@ pub fn diagnose(s: Sample) -> str {
     if s.blocked > 0 {
         return "waiting_input"
     }
-    // A finished or reported run may stay silent forever.
-    if s.running == 0 || reported {
+    if s.running == 0 && s.pending == 0 && s.unclosed >= CLOSE_LIMIT {
+        return "reconcile"
+    }
+    // A finished or reported run may stay silent forever, unless it left a command behind.
+    if (s.running == 0 && s.pending == 0) || reported {
         return ""
+    }
+    if s.running > 0 && s.started == 0 {
+        if s.age < START_LIMIT { return "" }
+        return if s.quota > 0 { "quota" } else { "not_started" }
     }
     if s.repeats >= REPEAT_LIMIT && !s.command.is_empty() {
         return "repeat"
     }
     // Silence from before the command started does not count against it.
     if s.pending > 0 && s.quiet >= COMMAND_SILENCE && s.command_age >= COMMAND_SILENCE {
-        return "check_command"
+        let slow = s.baseline > 0 && s.command_elapsed / s.baseline >= SLOW_FACTOR
+        return if slow { "slow" } else { "check_command" }
+    }
+    if s.running == 0 {
+        return ""
     }
     if s.quiet >= RUN_SILENCE {
         return "quiet"
+    }
+    if s.approvals >= APPROVAL_LIMIT {
+        return "permissions"
     }
     ""
 }
@@ -61,9 +114,14 @@ pub fn diagnose(s: Sample) -> str {
 pub fn explain(code: str) -> str {
     match code {
         "handoff" => "The result is in, but commands are still outstanding. Read the result now, then check whether those commands still matter."
-        "waiting_input" => "The worker is waiting for a person. Answer its question or approval request."
+        "waiting_input" => "Check the pending request. Look for an authorized way to continue."
+        "not_started" => "The run was accepted a minute ago but shows no start. Check that its provider is available before you wait or replace it."
+        "quota" => "The run has not started, and its provider recently reported a usage limit. Check the account, then use a permitted replacement."
+        "permissions" => "Three or more approvals in ten minutes. Check for an already authorized path."
         "repeat" => "The same command ran several times in a row. Check whether each run produced new information."
         "check_command" => "T3 has shown no command progress for two minutes. Inspect the process and logs for buffered output."
+        "reconcile" => "The worker's run ended, but its assignment is still open. Read its last result, then accept, resume or close the assignment."
+        "slow" => "The command is silent and has run at least three times as long as it usually takes. Inspect its process and last output."
         "quiet" => "The active run has been quiet for three minutes. Check for a legitimate wait."
         _ => ""
     }
@@ -113,6 +171,12 @@ priv fn draw_sample(mut t: std.Tape) -> Sample {
     s.pending = t.pick(3)
     s.blocked = t.pick(2)
     s.running = t.pick(2)
+    s.started = t.pick(2)
+    s.quota = t.pick(2)
+    s.unclosed = draw_seconds(mut t)
+    s.approvals = t.pick(5)
+    s.command_elapsed = draw_seconds(mut t)
+    s.baseline = draw_seconds(mut t)
     s
 }
 
@@ -132,30 +196,48 @@ test "decision: a blocked thread waits for input unless a handoff is due" (seed:
     }
 }
 
-test "decision: finished threads stay healthy however old they are" (seed: u64, mut t: std.Tape) {
+test "decision: a finished run needs attention only while its assignment stays open" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let s = draw_sample(mut t)
         s.running = 0
         s.blocked = 0
         s.pending = 0
-        assert diagnose(s) == ""
+        assert diagnose(s) == (if s.unclosed >= 60 { "reconcile" } else { "" })
     }
 }
 
-test "decision: activity codes need an active unreported run and their evidence" (seed: u64, mut t: std.Tape) {
+test "decision: activity codes need open unreported work and their evidence" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let s = draw_sample(mut t)
         let code = diagnose(s)
-        let activity = code == "repeat" || code == "check_command" || code == "quiet"
-        let active = s.running == 1 && s.blocked == 0 && s.outcome == ""
+        let unstarted = s.running == 1 && s.started == 0
+        let open = (s.running == 1 || s.pending > 0) && !unstarted && s.blocked == 0 && s.outcome == ""
         let looping = s.repeats >= 3 && s.command != ""
         let silent_command = s.pending > 0 && s.quiet >= 120 && s.command_age >= 120
-        let silent_run = s.quiet >= 180
-        assert !activity || active
+        let silent_run = s.running == 1 && s.quiet >= 180
+        let friction = s.running == 1 && s.approvals >= 3
+        let activity = code == "repeat" || code == "check_command" || code == "slow" || code == "quiet" || code == "permissions"
+        assert !activity || open
         assert code != "repeat" || looping
-        assert code != "check_command" || silent_command
+        assert (code != "check_command" && code != "slow") || silent_command
         assert code != "quiet" || silent_run
-        assert code != "" || !active || !(looping || silent_command || silent_run)
+        assert code != "permissions" || friction
+        assert code != "" || !open || !(looping || silent_command || silent_run || friction)
+    }
+}
+
+test "decision: an unstarted run is late after a minute and never judged by its silence" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = draw_sample(mut t)
+        s.running = 1
+        s.started = 0
+        s.blocked = 0
+        s.outcome = ""
+        let late = if s.quota == 1 { "quota" } else { "not_started" }
+        assert diagnose(s) == (if s.age >= 60 { late } else { "" })
+        s.started = 1
+        let code = diagnose(s)
+        assert code != "quota" && code != "not_started"
     }
 }
 
@@ -165,13 +247,15 @@ test "decision: recent activity never counts as silence" (seed: u64, mut t: std.
         s.quiet = t.pick(120)
         let code = diagnose(s)
         assert code != "check_command"
+        assert code != "slow"
         assert code != "quiet"
     }
 }
 
-test "decision: identity, role and total ages do not affect the code" (seed: u64, mut t: std.Tape) {
+test "decision: identity, role and total ages do not affect the code of a started run" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let s = draw_sample(mut t)
+        s.started = 1
         let before = diagnose(s)
         s.id = "other"
         s.parent = "other"
@@ -206,8 +290,18 @@ test "decision: thresholds and priority" {
     assert diagnose(s) == ""
     s.command_age = 120
     assert diagnose(s) == "check_command"
+    s.baseline = 100
+    s.command_elapsed = 299
+    assert diagnose(s) == "check_command"
+    s.command_elapsed = 300
+    assert diagnose(s) == "slow"
+    s.baseline = 0
     s.quiet = 119
     assert diagnose(s) == ""
+    s.approvals = 2
+    assert diagnose(s) == ""
+    s.approvals = 3
+    assert diagnose(s) == "permissions"
 
     s.quiet = 500
     s.repeats = 2
@@ -218,6 +312,26 @@ test "decision: thresholds and priority" {
     assert diagnose(s) == "waiting_input"
     s.outcome = "fail"
     assert diagnose(s) == "handoff"
+}
+
+test "decision: a command left behind by an ended run stays visible until it reports or stops" {
+    let s = healthy_sample()
+    s.running = 0
+    s.pending = 1
+    s.quiet = 1800
+    s.command_age = 1800
+    assert diagnose(s) == "check_command"
+    s.outcome = "reported"
+    assert diagnose(s) == "handoff"
+    s.pending = 0
+    assert diagnose(s) == ""
+}
+
+test "decision: a sample without the later fields still decodes as a started run" {
+    let text = "{\"id\":\"a\",\"parent\":\"\",\"run\":\"r\",\"name\":\"n\",\"command\":\"\",\"outcome\":\"\",\"role\":\"lead\",\"age\":600,\"quiet\":0,\"command_age\":0,\"repeats\":0,\"pending\":0,\"verdict_age\":0,\"blocked\":0,\"running\":1}"
+    let s = std.json.decode<Sample>(text)?
+    assert s.started == 1 && s.baseline == 0 && s.brief == ""
+    assert diagnose(s) == ""
 }
 
 test "decision: a sample survives a JSON round trip" (seed: u64, mut t: std.Tape) {

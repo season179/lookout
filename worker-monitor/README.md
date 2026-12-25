@@ -1,6 +1,6 @@
 # T3 worker monitor
 
-This Mac utility observes T3 Code 0.1.17 in shadow mode. It never sends a chat message, answers an approval, interrupts work or changes T3 settings. A signal asks for investigation. It does not prove time was wasted.
+Lookout checks T3 Code 0.1.17 on this Mac. By default it reports what needs attention. The optional background service can also send a suggestion to the worker or lead in T3. It never answers an approval, cancels a command, retries the work or changes T3 settings.
 
 ## Use
 
@@ -25,23 +25,58 @@ The default input is the T3 database at `~/.t3/userdata/statev2.sqlite`. Overrid
 ./service.sh stop
 ```
 
-Start installs the compiled binary under ~/.local/bin and a per-user LaunchAgent. Stop unloads the job and moves its plist out of LaunchAgents. A different pre-existing binary is never overwritten. The job runs at login and every 15 seconds while awake, with no concurrent instances. It saves the latest JSON array and 60 rotating minute slots under ~/.local/state/t3-worker-monitor. Empty arrays mean no observed work. Check the latest file's modification time and launchd's last exit code if the job seems inactive. Stop before changing provider. A one-off scan ignores the cache unless run with --record.
+Start installs the compiled binary under ~/.local/bin and a per-user LaunchAgent. Stop unloads the job and moves its plist out of LaunchAgents. A different pre-existing command stays intact. After stopping a previous job, the new job can use a versioned copy in the state directory. The job runs at login and every 15 seconds while awake, with no concurrent instances. It saves the latest JSON array and 60 rotating minute slots under ~/.local/state/t3-worker-monitor. Empty arrays mean no observed work. Check the latest file's modification time and launchd's last exit code if the job seems inactive. Stop before changing provider. A one-off scan ignores the cache unless run with --record.
 
-Each sweep checks facts even if a model assessment is cached. A reported result with a pending command or an open input request takes priority. Other signals include three consecutive identical commands, possible duplicates in related runs, two minutes of quiet with a pending command, or three minutes without visible activity. Local process matches are approximate. The monitor cannot identify every shell wrapper, remote job or Docker process. Check the actual test log before acting. For multiple outstanding commands it compares one representative command between runs. A result flag does not establish that a review passed.
+## Send guidance in T3
+
+Use the Xcode command line tools to build the helper. With T3 running, sign in once through the local approval page. Choose an access level that covers the threads to monitor. If T3 asks for a sign-in code, see **Settings → Sharing & access**. The helper saves the login in macOS Keychain. Sign in again after it expires or if T3 changes its server port.
+
+```sh
+blood build -o monitor
+./service.sh login
+# Stop the existing worker job first if one is running.
+./service.sh start --steer local
+```
+
+For scope judgments, use `./service.sh start --steer drex drex-max-v2.5` with the model setup below. To return to observation only, stop the worker job and start it without `--steer`. Manual scans, including replays, never send messages.
+
+Each sweep checks local facts even when a model decision is cached. It selects one concern per run. Guidance is a prompt to check the evidence. It does not establish that time was wasted.
+
+| Observation | Who hears about it |
+| --- | --- |
+| Result ready with an outstanding command | The lead can read the result and check whether the command matters. |
+| No start after a minute, or a finished run left its assignment open | The lead checks the last result, account recovery and any remaining work before replacing anyone. A recent provider limit is a clue only. |
+| A request has waited a minute, or three approvals in ten minutes, even if resolved | The lead checks for a path that is already allowed. A thread with an open request cannot receive a message. |
+| Identical pending commands under one lead, overlapping assignments or review outside scope | The lead checks ownership, the original request and whether the issue also occurs on the base version. |
+| Extra work, drift or enough evidence to answer | The worker checks the latest request and whether another step could change the answer. A concrete safety risk goes directly to the lead to explain. |
+| Repeated failures, a setup problem or a quiet command | The worker checks what actually started, its log, prerequisites and the last result. The lead hears about an unresolved issue after two minutes without progress. |
+
+An active lead doing its own work gets guidance directly. Lookout can wake a normally finished lead for an outstanding assignment. It uses T3's steer mode for running threads and queues a turn only for an idle lead. It checks again before sending. T3 can change runs between the last check and receipt. A mismatched receipt is unconfirmed.
+
+A command with two quiet minutes, a run with three quiet minutes, or three repeated commands can warrant a check. Lookout compares one outstanding command with recent successful runs in the same project. Three times the usual duration raises a stronger warning. The local process check includes child CPU use. Busy commands normally get more time. Missing matches, shell wrappers and remote builds limit what it can tell. A gap in scans or several tasks going quiet together delays intervention.
+
+Run `lookout alerts` for the advice and delivery outcome. The menu marks unfamiliar signals with a general flag. In `latest.json`, `steered` means T3 accepted guidance during a run and `notified` means it accepted a new lead turn. Neither proves the recipient acted. A held message includes the reason. If delivery is unavailable, check T3 and the login. A refusal can mean the run changed or the login lacks access. An uncertain send is never blindly repeated. A local record in `steering.json` limits repeated messages, including across restarts.
 
 ## Choose a decision model
 
-The local default is a small rules-based decision tree. It sets the next delay and abstains on semantic progress. With Drex, both the progress assessment and next delay come from one [Nace request](https://console.nace.ai/docs/drex/quickstart). The adapter uses the system curl. The default model is pinned to drex-max-v2.5.
+The local default is a small rules-based decision tree. It sets the next delay and abstains on semantic progress. Drex gets two choices in one [Nace request](https://console.nace.ai/docs/drex/quickstart) for each due task with new evidence.
+
+1. What best describes progress against the request, including whether intervention would help?
+2. When should Lookout check again?
+
+Local signals take priority without a Drex call. The first answer alone supplies the confidence for intervention. A new instruction invalidates a saved judgment. New activity invalidates old guidance. Unchanged evidence, including Lookout's own messages, does not need another assessment.
+
+The adapter uses the system curl. The default model is pinned to drex-max-v2.5.
 
 For an approved live run use `./monitor --provider drex --json` with NACE_API_KEY set. For the background job, store a generic password in macOS Keychain with service `local.t3-worker-monitor.nace` and your short username as account. Then use `./service.sh start drex drex-max-v2.5`. Check source in the recorded results. A missing key, timeout or invalid response is marked fallback. The service never selects another hosted provider.
 
-Choose another decision model with `./service.sh start /absolute/path/to/adapter model-name`. The adapter receives MONITOR_MODEL and MONITOR_EVIDENCE in a minimal environment. The latter is JSON containing the task title, role, recent activity excerpts (newest first), signal, quiet times, pending counts, process matches and previous assessment. Exit zero and write a single JSON object on stdout.
+Choose another decision model with `./service.sh start /absolute/path/to/adapter model-name`. The adapter receives MONITOR_MODEL and MONITOR_EVIDENCE in a minimal environment. The JSON includes the title, role, original brief, recent direction, parent goal, bounded work excerpts, activity, timing, process observations and previous assessment. Reports omit the brief, excerpts, commands and output. Exit zero and write a single JSON object on stdout.
 
 ```json
 {"progress":"waiting","seconds":90,"confidence":0.93}
 ```
 
-Valid labels are advancing, waiting, looping, blocked and unknown. Confidence ranges from 0 to 1. Drex can choose 15, 30, 45, 75, 120, 195 or 315 seconds directly on each assessment. It can jump from 315 to 15 and back. Other adapters may return any whole number of seconds from 15 through 315. The monitor checks each due time on the next 15-second sweep. A change of signal, provider or model invalidates the previous decision. Looping or blocked at confidence 0.85 or above produces an investigation signal. This is a starting threshold, not a measured accuracy guarantee. A provider cannot clear a rule signal.
+Drex labels are `advancing`, `waiting`, `looping`, `blocked`, `delegation`, `review_scope`, `overbuild`, `risk` and `unknown`. The overbuild choice includes going off track and continuing after enough evidence. External adapters can also distinguish `scope` and `enough`. Confidence ranges from 0 to 1. Drex can choose 15, 30, 45, 75, 120, 195 or 315 seconds directly on each assessment. It can jump from 315 to 15 and back. Other adapters may return any whole number of seconds from 15 through 315. The monitor checks each due time on the next 15-second sweep. A change of signal, provider or model invalidates the previous decision. Intervention requires a score of at least 0.85. Scope judgments also require a brief or direction and evidence of work. This is a starting threshold, not a measured accuracy guarantee. A provider cannot clear a rule signal.
 
 An adapter has five seconds. After seven seconds of assessment work no more calls start in this sweep. Deferred jobs keep priority in the next sweep. Sleep and overload may delay assessments. The recorded source distinguishes rule, local, drex, external adapter path, fallback and deferred.
 
@@ -53,6 +88,9 @@ blood check
 blood lint
 blood build -o monitor
 ./verify.sh
+./verify-guidance.sh
+./verify-steering.sh
+./verify-service.sh
 ```
 
-The shell checks use synthetic SQLite histories and model executables. Blood tests cover the provider contract, Drex wire format, diagnostic boundaries and a bounded scheduler simulation with six workers over 64 sweeps. They do not measure hosted model quality.
+The checks use synthetic SQLite histories, fake model executables, a loopback test server and an isolated launch agent fixture. Blood tests cover the provider contract, Drex wire format, diagnostic boundaries and a bounded scheduler simulation with six workers over 64 sweeps. They do not measure hosted model quality.

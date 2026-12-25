@@ -1,6 +1,6 @@
 namespace monitor
 
-/// The only response shared by providers. Confidence applies to both decisions.
+/// The only response shared by providers. Confidence measures the progress judgment.
 @derive(std.Json)
 pub struct Judgment {
     pub progress: str
@@ -21,14 +21,30 @@ priv struct Evidence {
     last_progress: str
     last_quiet_seconds: u64
     activity: str
+    goal: str
+    brief: str
+    direction: str
+    work: str
+    cpu: str
+    command_elapsed: u64
+    baseline: u64
 }
 
 priv const MIN_DELAY: u64 = 15
 priv const MAX_DELAY: u64 = 315
 
-priv fn accepted(j: Judgment) -> bool {
+priv fn guidance(label: str) -> bool {
+    let actions: Vec<str> = ["delegation", "review_scope", "scope", "overbuild", "enough", "risk"]
+    actions.contains(label)
+}
+
+priv fn valid_progress(label: str) -> bool {
     let labels: Vec<str> = ["advancing", "waiting", "looping", "blocked", "unknown"]
-    labels.contains(j.progress) && j.confidence >= 0.0 && j.confidence <= 1.0 && j.seconds >= MIN_DELAY && j.seconds <= MAX_DELAY
+    labels.contains(label) || guidance(label)
+}
+
+priv fn accepted(j: Judgment) -> bool {
+    valid_progress(j.progress) && j.confidence >= 0.0 && j.confidence <= 1.0 && j.seconds >= MIN_DELAY && j.seconds <= MAX_DELAY
 }
 
 /// A local decision tree. Never claim a semantic judgment from activity alone.
