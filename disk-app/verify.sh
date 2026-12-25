@@ -7,22 +7,49 @@ part=${1:-all}
 case $part in all|report|recent|bundle) ;; *) echo 'use report, recent or bundle' >&2; exit 2 ;; esac
 realhome=$HOME
 tmp=$(cd "$(mktemp -d)" && pwd -P)
-trap 'rm -rf "$tmp"' EXIT
+server=
+trap '[[ -z "$server" ]] || kill "$server" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 
 if [[ $part == all || $part == report ]]; then
-  # Two alerts from the real command, with a fake disk binary and a fake app in an isolated home.
-  fake="$tmp/produced"
+  # Two alerts from the real command, with a fake disk binary, app and Docker API in an isolated home.
+  fake="$tmp/p"  # Socket paths must stay short.
   mkdir -p "$fake/Applications/Lookout.app/Contents/MacOS"
   cp ../lookout "$fake/lookout"
-  printf '%s\n' '#!/bin/bash' 'cat "$HOME/sample"' > "$fake/lookout-disk"
-  printf '%s\n' '#!/bin/bash' '[[ $1 != --recent ]] || echo '\''{"groups":[{"name":"~/new","bytes":5}],"partial":false}'\' \
-    > "$fake/Applications/Lookout.app/Contents/MacOS/Lookout"
+  cat > "$fake/lookout-disk" <<'SH'
+#!/bin/bash
+cat "$HOME/sample"
+SH
+  cat > "$fake/Applications/Lookout.app/Contents/MacOS/Lookout" <<'SH'
+#!/bin/bash
+[[ $1 != --recent ]] || echo '{"groups":[{"name":"~/new","bytes":5}],"partial":false}'
+SH
   chmod 700 "$fake/lookout-disk" "$fake/Applications/Lookout.app/Contents/MacOS/Lookout"
+  mkdir -p "$fake/.orbstack/run"
+  (cd "$fake" && exec python3 -I -c '
+import http.server, json, socketserver, time
+class Api(http.server.BaseHTTPRequestHandler):
+    calls = 0
+    def do_GET(self):
+        Api.calls += 1
+        def box(c, name, created, size):
+            return {"Id": c * 64, "Names": ["/" + name], "Created": created, "SizeRw": size, "SizeRootFs": size + 1}
+        found = [box("a", "old", 1, 10**9 * (1 if Api.calls == 1 else 3)), box("b", "same", 1, 5)]
+        if Api.calls > 1: found.append(box("c", "new", int(time.time()), 7 * 10**9))
+        body = json.dumps(found).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def address_string(self): return ""
+    def log_message(self, *args): pass
+socketserver.UnixStreamServer(".orbstack/run/docker.sock", Api).serve_forever()') &
+  server=$!
+  for (( n = 0; n < 50; n++ )); do [[ ! -S "$fake/.orbstack/run/docker.sock" ]] || break; sleep 0.1; done
   for sample in '1800000000 400000000000' '1800000300 380000000000'; do
     printf '{"now":%s,"scanned":%s,"free":%s,"level":"ok","scan":true,"spike":true,"alerts":["drop"],"items":[{"name":"cache","bytes":9,"status":"ok","reason":"","comparable":true,"growth":4}]}' \
       "${sample% *}" "${sample% *}" "${sample#* }" > "$fake/sample"
     HOME="$fake" "$fake/lookout" scan
   done
+  kill "$server"
+  wait "$server" 2>/dev/null || true
+  server=
   swiftc -parse-as-library -warnings-as-errors Report.swift ReportWindow.swift tests/ReportTests.swift -o "$tmp/report"
   TZ=UTC "$tmp/report" "$fake/.local/state/lookout/latest.json" -AppleLocale en_US -AppleLanguages '(en)'
 fi
@@ -69,7 +96,8 @@ check 'build: a refusal keeps the existing app' test "$(shasum -a 256 "$binary")
 check 'build: an output without .app is refused' refused ./build.sh "$tmp/other"
 
 now=$(date +%s)
-check 'recent: a read-only search succeeds' eval 'profile=read-only run --recent $((now - 300)) "$now" > "$tmp/groups"'
+search() { profile=read-only run --recent $((now - 300)) "$now" > "$tmp/groups"; }
+check 'recent: a read-only search succeeds' search
 check 'recent: the output has the shape that lookout accepts' jq -se 'length == 1 and (.[0] |
   (.partial|type=="boolean") and (.groups|type=="array") and all(.groups[]; (.name|type=="string") and (.bytes|type=="number")))' "$tmp/groups"
 for args in '--recent' '--recent x y' "--recent $now" '--notify' '--unknown'; do

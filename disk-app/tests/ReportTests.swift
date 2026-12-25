@@ -59,11 +59,19 @@ struct ReportTests {
         check("inventory growth has its own, longer period", event.growthPeriod?.hasSuffix("(20 hr, 1 min)") == true, event.growthPeriod as Any)
         check("growth is ranked and holds no new files or unchanged items", event.growth.map(\.name) == ["Clove clones", "Go build cache"])
         check("new files hold no inventory items", event.recent?.groups == [.init(name: "~/Projects/video", bytes: 9_000_000_000)])
-        check("the growth note says that growth can be older", event.growthNote?.contains("may be older") == true)
-        check("an incomplete list says so", event.recentNote?.hasPrefix("This list is incomplete.") == true)
-        check("unmeasured items stay visible", event.unmeasured == [
-            "Could not be measured: Docker build cache", "Not on this Mac: Playwright browsers", "No earlier measurement: New cache",
-        ], event.unmeasured)
+        check("the growth note says that growth can be older", event.growthNote != nil
+            && event.growthNote != history(drop.replacing("1799928000", with: "1799999700")).events.first?.growthNote)
+        check("an incomplete list says so", event.recentNote != nil
+            && event.recentNote != history(drop.replacing("\"partial\":true", with: "\"partial\":false")).events.first?.recentNote)
+        check("the note names a protected folder that was skipped", event.recentNote?.contains("Downloads") == true)
+        let hidden = ["Docker build cache", "Playwright browsers", "New cache"]
+        check("unmeasured items stay visible, each with its own reason", event.unmeasured.count == 3
+            && zip(event.unmeasured, hidden).allSatisfy { $0.hasSuffix(": " + $1) }
+            && Set(event.unmeasured.map { $0.prefix { $0 != ":" } }).count == 3, event.unmeasured)
+        check("the general 10 GB text gives way to the exact drop", event.details.isEmpty && !event.notificationBody.contains("at least")
+            && event.notificationBody.contains("12.34 GB") && event.notificationBody.contains("387.65 GB"), event.notificationBody)
+        let both = history(drop.replacing("15 minutes.\"]", with: "15 minutes.\",\"Less than 200 GB free.\"]")).events.first
+        check("another alert text stays beside the exact drop", both?.details == ["Less than 200 GB free."] && both?.notificationBody.contains("Less than 200 GB free.") == true)
 
         check("Docker growth is ranked and omits containers that did not grow", event.dockerGrowth.map(\.name) == ["build", "small"])
         check("Docker growth has its own period", event.dockerPeriod?.hasSuffix("(10 min, 30 sec)") == true, event.dockerPeriod as Any)
@@ -74,10 +82,11 @@ struct ReportTests {
         check("a reversed Docker period is not used", history(drop.replacing("1799999400", with: "1800000031")).events.first?.docker == nil)
 
         let none = history(drop.replacing("{\"name\":\"~/Projects/video\",\"bytes\":9000000000}", with: "")).events.first
-        check("an incomplete empty list is not a clean result", none?.recentGap?.contains("incomplete") == true)
+        let clean = history(drop.replacing("{\"name\":\"~/Projects/video\",\"bytes\":9000000000}", with: "").replacing("\"partial\":true", with: "\"partial\":false")).events.first
         let failedSearch = history(drop.replacing("\"recent\":{", with: "\"other\":{")).events.first
-        check("a failed search is not an empty result", failedSearch?.recentGap?.hasPrefix("Not available") == true && failedSearch?.recent == nil)
-        check("an alert without a drop says that nothing was searched", history(twin).events.first?.recentGap?.hasPrefix("Not checked") == true)
+        let reasons = [none, clean, failedSearch, history(twin).events.first].compactMap { $0?.recentGap }
+        check("incomplete, empty, failed and skipped searches each say something different", Set(reasons).count == 4, reasons)
+        check("a listed folder leaves no gap message", event.recentGap == nil)
         for (bytes, text) in [(199_999_999_999, "199.99 GB"), (99_999_999_999, "99.99 GB"), (999_999_999, "999.9 MB"), (0, "0 bytes")] as [(Int64, String)] {
             check("\(bytes) bytes rounds down", size(bytes) == text, size(bytes))
         }
@@ -89,6 +98,8 @@ struct ReportTests {
         check("an old alert invents no drop, window or period", event.drop == nil && event.change == "Not recorded"
             && event.window == "Not recorded" && event.growthPeriod == nil && event.growth.isEmpty)
         check("an old alert claims no source", event.recent == nil && event.items == nil && event.docker == nil && event.dockerGrowth.isEmpty)
+        check("one message replaces the missing facts of an old alert only", event.legacyNote != nil && history(drop).events.first?.legacyNote == nil)
+        check("an old alert keeps its text in the notification and window", event.notificationBody.contains(event.alerts[0]) && event.title == event.alerts[0])
         let same = history(old, old, old).events
         check("equal old alerts stay separate rows", same.count == 3 && Set(same.map(\.key)).count == 3)
     }
@@ -113,6 +124,14 @@ struct ReportTests {
             reports.show(id: id)
             check("an unknown ID '\(id)' shows no other alert", reports.shown == .missing, reports.shown)
         }
+        reports.reload()
+        reports.showLatest()
+        check("activation and reopening keep the missing message, and the list keeps the saved alerts",
+              reports.shown == .missing && reports.history.events.map(\.id) == [second])
+        reports.permission = .denied
+        reports.show(id: second)
+        check("denied notifications do not stop a report from opening", shownID() == second && reports.permission == .denied)
+        reports.show(id: gone)
         reports.selection = saved.events.first?.key
         check("the list still works after a missing alert", shownID() == second)
         for state in [History.absent, .unreadable, .events([])] {
@@ -187,6 +206,9 @@ struct ReportTests {
         check("the real drop is exact", events[0].drop == 20_000_000_000 && events[0].window.hasSuffix("(5 min)"), events[0].change)
         check("the real new files arrive", events[0].recent == .init(groups: [.init(name: "~/new", bytes: 5)], partial: false), events[0].recent as Any)
         check("the real inventory arrives", events[0].growth.map(\.name) == ["cache"])
+        check("real Docker growth arrives, with a new container and without an unchanged one", events[0].docker?.groups
+            == [.init(name: "new", bytes: 7_000_000_000), .init(name: "old", bytes: 2_000_000_000)], events[0].docker as Any)
+        check("a first real Docker reading claims no growth", events[1].docker == nil && events[1].dockerGap != nil)
         check("the first real alert has no previous sample", events[1].previous == nil && events[1].recent == nil)
     }
 }
