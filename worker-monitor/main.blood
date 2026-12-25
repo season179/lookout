@@ -1,0 +1,120 @@
+namespace monitor
+
+priv const HELP: str = "Usage: monitor [--db PATH] [--at YYYY-MM-DDTHH:MM:SS.sssZ] [--json] [--record|--status] [--provider local|drex|/path] [--model NAME]\nReads local T3 activity. --record saves local observations only for live scans.\n"
+
+priv struct Options {
+    db: str
+    at: str = ""
+    json: bool = false
+    record: bool = false
+    provider: str = "local"
+    model: str = "drex-max-v2.5"
+}
+
+priv fn timestamp_ok(t: str) -> bool {
+    let pattern = "0000-00-00T00:00:00.000Z"
+    if t.len() != pattern.len() { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if pattern.byte(i) == 48 {
+            if c < 48 || c > 57 { return false }
+        } else if c != pattern.byte(i) { return false }
+    }
+    (try std.time.parse_rfc3339(t)).is_ok()
+}
+
+priv fn options(args: Vec<str>, home: str) -> Option<Options> {
+    let o = Options { db: "$home/.t3/userdata/statev2.sqlite" }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--json" { o.json = true }
+        else if arg == "--record" { o.record = true }
+        else if arg == "--provider" && i < args.len() {
+            o.provider = args[i].clone()
+            if o.provider != "local" && o.provider != "drex" && !o.provider.starts_with("/") { return .None }
+            i += 1
+        } else if arg == "--model" && i < args.len() {
+            o.model = args[i].clone()
+            i += 1
+        }
+        else if arg == "--db" && i < args.len() {
+            o.db = args[i].clone()
+            if o.db.is_empty() || o.db.starts_with("-") || o.db.starts_with("file:") || o.db.starts_with(":") { return .None }
+            i += 1
+        } else if arg == "--at" && i < args.len() {
+            o.at = args[i].clone()
+            if !timestamp_ok(o.at) { return .None }
+            i += 1
+        } else { return .None }
+    }
+    if o.provider == "local" { o.model = "local" }
+    if o.record && !o.at.is_empty() { return .None }
+    .Some(o)
+}
+
+priv fn capture(program: str, move args: Vec<str>, seconds: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    run_limited(move cmd, seconds)
+}
+
+priv fn run_limited(move cmd: std.sys.Command, seconds: u64) -> Option<str> needs { std.sys.Process } {
+    cmd.timeout_ns = seconds * 1000000000
+    let .Ok(out) = try std.sys.run_bytes(cmd, 8388608) else { return .None }
+    if out.truncated || out.timed_out || out.status != .Code(0) { return .None }
+    (try std.text.from_utf8(out.stdout)).ok()
+}
+
+priv fn samples(o: Options) -> Option<Vec<Sample>> needs { std.sys.Process } {
+    let .Some(raw) = capture("/usr/bin/sqlite3", ["-readonly", "-safe", "-init", "/dev/null", "-bail", "-json", o.db.clone(), query(o.at)], 12) else { return .None }
+    if raw.trim().is_empty() { return .Some([]) }
+    (try std.json.decode<Vec<Sample>>(raw)).ok()
+}
+
+priv fn problem(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.contains("--help") {
+        std.sys.Stdio.write_out(HELP)?
+        return 0
+    }
+    let .Some(home) = std.sys.Env.var("HOME") else { return problem("Missing HOME") }
+    if args.len() == 1 && args[0] == "--status" {
+        let saved = std.sys.Fs.read_text("${state_path(home)}/latest.json") ?? ""
+        if saved.is_empty() { return problem("No recorded scan") }
+        std.sys.Stdio.write_out("$saved\n")?
+        return 0
+    }
+    let .Some(o) = options(args, home) else { return problem(HELP) }
+    let .Some(rows) = samples(o) else { return problem("Cannot read T3 activity. Check database path, permissions and T3 schema.") }
+    let reports = analyze(rows, o, home)
+    let body = std.json.encode(reports)
+    if o.record { record(home, body)? }
+    if o.record && !o.json { return 0 }
+    if o.json {
+        std.sys.Stdio.write_out("$body\n")?
+    } else {
+        let count: u64 = 0
+        for f in reports {
+            if f.code.is_empty() { continue }
+            count += 1
+            std.sys.Stdio.write_out("[${f.code}] ${std.json.encode(f.name)} · ${f.quiet}s quiet · ${f.pending} pending\n${f.advice}\n")?
+        }
+        std.sys.Stdio.write_out("${reports.len()} runs observed, $count signals.\n")?
+    }
+    0
+}
+
+test "accept UTC timestamps only, reject SQL, replay writes and sqlite options" {
+    assert timestamp_ok("2026-12-25T08:30:00.000Z")
+    assert !timestamp_ok("2026-13-25T08:30:00.000Z")
+    assert !timestamp_ok("2026-12-25T08:30:00.000'")
+    assert options(["--db", "-cmd"], "/tmp").is_none()
+    assert options(["--record","--at","2026-12-25T08:30:00.000Z"], "/tmp").is_none()
+}

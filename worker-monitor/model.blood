@@ -1,0 +1,95 @@
+namespace monitor
+
+/// The only response shared by providers. Confidence applies to both decisions.
+@derive(std.Json)
+pub struct Judgment {
+    pub progress: str
+    pub seconds: u64
+    pub confidence: f64
+}
+
+@derive(std.Json)
+priv struct Evidence {
+    task: str
+    role: str
+    signal: str
+    quiet_seconds: u64
+    pending_commands: u64
+    command_quiet_seconds: u64
+    consecutive_commands: u64
+    process_matches: u64
+    last_progress: str
+    last_quiet_seconds: u64
+    activity: str
+}
+
+priv const MIN_DELAY: u64 = 15
+priv const MAX_DELAY: u64 = 315
+
+priv fn accepted(j: Judgment) -> bool {
+    let labels: Vec<str> = ["advancing", "waiting", "looping", "blocked", "unknown"]
+    labels.contains(j.progress) && j.confidence >= 0.0 && j.confidence <= 1.0 && j.seconds >= MIN_DELAY && j.seconds <= MAX_DELAY
+}
+
+/// A local decision tree. Never claim a semantic judgment from activity alone.
+priv fn local_decision(e: Evidence) -> Judgment {
+    let delay: u64 = if !e.signal.is_empty() { 15 }
+        else if e.last_progress == "blocked" || e.last_progress == "looping" || e.quiet_seconds >= 90 { 30 }
+        else if e.consecutive_commands > 1 || e.quiet_seconds >= 45 { 45 }
+        else if e.pending_commands > 0 && e.process_matches > 0 && e.command_quiet_seconds < 15 { 315 }
+        else if e.pending_commands > 0 { 75 }
+        else if e.quiet_seconds >= 15 { 120 }
+        else { 195 }
+    Judgment { progress: "unknown", seconds: delay, confidence: 0.0 }
+}
+
+priv fn external(program: str, evidence: str, model: str) -> Option<Judgment> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "MONITOR_EVIDENCE=$evidence", "MONITOR_MODEL=$model"])
+    let .Some(raw) = run_limited(move cmd, 5) else { return .None }
+    (try std.json.decode<Judgment>(raw)).ok()
+}
+
+priv fn drex(evidence: str, model: str) -> Option<Judgment> needs { std.sys.Env, std.sys.Process } {
+    let key = std.sys.Env.var("NACE_API_KEY") ?? (capture("/usr/bin/security", ["find-generic-password", "-s", "local.t3-worker-monitor.nace", "-a", std.sys.Env.var("USER") ?? "", "-w"], 2) ?? "").trim()
+    if key.is_empty() || key.contains("\n") || key.contains("\r") { return .None }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some(["NACE_API_KEY=$key", "BODY=${drex_request(evidence, model)}"])
+    cmd.args = ["-q","--fail","--silent","--max-time","4","--proto","=https",
+        "--variable","%NACE_API_KEY","--expand-header","Authorization: Bearer {{NACE_API_KEY}}",
+        "--variable","%BODY","--expand-data-binary","{{BODY}}","-H","Content-Type: application/json",
+        "https://console.nace.ai/v1/systemone"]
+    let .Some(raw) = run_limited(move cmd, 5) else { return .None }
+    drex_response(raw)
+}
+
+priv fn decide(o: Options, e: Evidence) -> Option<Judgment> needs { std.sys.Process, std.sys.Env } {
+    if o.provider == "local" { return .Some(local_decision(e)) }
+    let data = std.json.encode(e)
+    let result = if o.provider == "drex" { drex(data, o.model) } else { external(o.provider, data, o.model) }
+    if result is .Some(j) && accepted(j) { return .Some(j) }
+    .None
+}
+
+test "provider contract rejects fabricated labels, implausible intervals and scores" {
+    let j = Judgment { progress: "waiting", seconds: 90, confidence: 0.7 }
+    assert accepted(j)
+    j.seconds = 316
+    assert !accepted(j)
+    j.seconds = 14
+    assert !accepted(j)
+    j.seconds = 30
+    j.confidence = 1.1
+    assert !accepted(j)
+    j.confidence = 1.0
+    j.progress = "restart"
+    assert !accepted(j)
+}
+
+test "a provider can jump to any whole second in the allowed window" {
+    let j = Judgment { progress: "waiting", seconds: 315, confidence: 0.9 }
+    for seconds in 0..=316 {
+        j.seconds = seconds
+        assert accepted(j) == (seconds >= 15 && seconds <= 315)
+    }
+}

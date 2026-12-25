@@ -1,0 +1,499 @@
+namespace lookout
+
+// Read-only size probes. Nothing here deletes, prunes, or prints what a folder holds.
+
+/// All of `inventory` shares this much process time, well under the 120 second ceiling.
+priv const SCAN_BUDGET_MS: u64 = 100000
+
+priv const CAPTURE_LIMIT: u64 = 4194304
+
+/// A folder below the home directory whose size is worth a review.
+priv struct Place {
+    name: str
+    path: str
+    reason: str
+    cap_ms: u64 = 15000
+}
+
+@derive(Copy, Eq, Show)
+priv enum Standing {
+    Folder
+    Socket
+    Missing
+    Unsafe
+}
+
+@derive(std.Json, Copy)
+priv struct CloveRepo {
+    total_bytes: u64
+}
+
+@derive(std.Json)
+priv struct CloveUsage {
+    repos: Vec<CloveRepo>
+}
+
+/// Quick folders come first, so a slow one can only use up what they leave.
+priv fn places() -> Vec<Place> {
+    [
+        Place { name: "npm cache", path: ".npm", reason: "Downloaded packages. npm fetches them again when needed." },
+        Place { name: "uv cache", path: ".cache/uv", reason: "Downloaded Python packages. Prefer uv's own cache commands." },
+        Place { name: "pip cache", path: "Library/Caches/pip", reason: "Downloaded Python packages. pip fetches them again." },
+        Place { name: "pnpm metadata cache", path: "Library/Caches/pnpm", reason: "Package metadata. pnpm fetches it again." },
+        Place { name: "Bun cache", path: "Library/Caches/bun", reason: "Bun rebuilds this data when needed." },
+        Place { name: "Homebrew downloads", path: "Library/Caches/Homebrew", reason: "Old installers. Review with brew cleanup --dry-run." },
+        Place { name: "Cargo registry", path: ".cargo/registry", reason: "Downloaded crates. Offline builds need them." },
+        Place { name: "Blood cache", path: ".cache/blood", reason: "Compiler cache. Review with blood cache prune --dry-run." },
+        Place { name: "Go build cache", path: "Library/Caches/go-build", reason: "Build results. Go rebuilds them, so the next build is slower." },
+        Place { name: "Chrome cache", path: "Library/Caches/Google", reason: "Browser cache. Clear it in the browser, not while it runs." },
+        Place { name: "Brave cache", path: "Library/Caches/BraveSoftware", reason: "Browser cache. Clear it in the browser, not while it runs." },
+        Place { name: "Firefox cache", path: "Library/Caches/Firefox", reason: "Browser cache. Clear it in the browser, not while it runs." },
+        Place { name: "Playwright browsers", path: "Library/Caches/ms-playwright", reason: "Test browsers. Check which versions projects still use." },
+        Place { name: "Puppeteer browsers", path: ".cache/puppeteer", reason: "Test browsers. Check which versions projects still use." },
+        Place { name: "agent-browser data", path: ".agent-browser", reason: "Browsers and session data. Check for active sessions and saved logins." },
+        Place { name: "Hermes cache", path: ".hermes/cache", reason: "Hermes cache only. Check that Hermes is idle first." },
+        Place { name: "Codex runtimes", path: ".cache/codex-runtimes", reason: "Downloaded runtimes. Check that no Codex session uses them." },
+        Place { name: "Hugging Face models", path: ".cache/huggingface", reason: "Downloaded models. Large to fetch again; check what uses them." },
+        Place { name: "T3 scratch", path: ".t3/scratch", reason: "Thread work folders. They may hold the only copy; review each thread." },
+        Place { name: "Go module cache", path: "go/pkg/mod", reason: "Downloaded modules. Go fetches them again." },
+        Place { name: "T3 worktrees", path: ".t3/worktrees", reason: "Checkouts. Look for uncommitted work and active threads first.", cap_ms: 20000 },
+    ]
+}
+
+priv fn item_of(name: str, reason: str, bytes: Option<u64>) -> Item {
+    if bytes is .Some(n) {
+        return Item { name: name.clone(), bytes: n, status: "ok", reason: reason.clone() }
+    }
+    Item { name: name.clone(), bytes: 0, status: "unavailable", reason: reason.clone() }
+}
+
+priv fn missing_item(name: str, reason: str) -> Item {
+    Item { name: name.clone(), bytes: 0, status: "missing", reason: reason.clone() }
+}
+
+/// Runs a program within `cap_ms` and what is left of the budget, and charges the time it used.
+priv fn bounded(program: str, move args: Vec<str>, move env: Vec<str>, cap_ms: u64, mut left_ms: u64) -> Option<std.sys.BytesOutput> needs { std.sys.Process } {
+    let allowed = std.num.min(cap_ms, left_ms)
+    if allowed == 0 { return .None }
+    let cmd = std.sys.command(program)
+    cmd.args = move args
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = allowed * 1000000
+    let .Ok(out) = try std.sys.run_bytes(cmd, CAPTURE_LIMIT) else {
+        left_ms -= allowed
+        return .None
+    }
+    left_ms -= std.num.min(left_ms, if out.timed_out { allowed } else { out.elapsed_ms + 1 })
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    .Some(move out)
+}
+
+priv fn text_of(bytes: Vec<u8>) -> Option<str> {
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// Digits only: no sign, space or separator.
+priv fn digits(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return .None }
+    }
+    (try std.num.parse_u64(s)).ok()
+}
+
+priv fn kib(s: str) -> Option<u64> {
+    let .Some(n) = digits(s) else { return .None }
+    if n > std.u64.MAX / 1024 { return .None }
+    .Some(n * 1024)
+}
+
+/// Reads the grand total, which `du -c` prints last.
+priv fn du_total(text: str) -> Option<u64> {
+    let lines = text.lines()
+    if lines.len() < 2 { return .None }
+    let cells = lines[lines.len() - 1].split("\t")
+    if cells.len() != 2 || cells[1] != "total" { return .None }
+    kib(cells[0])
+}
+
+/// A live cache loses files while `du` walks it. Only that kind of error leaves the total usable.
+priv fn only_vanished(errors: str) -> bool {
+    let lines = errors.lines()
+    for line in lines {
+        if !line.ends_with(": No such file or directory") { return false }
+    }
+    !lines.is_empty()
+}
+
+/// Column 4 of `df -k` for the data volume.
+priv fn df_available(text: str) -> Option<u64> {
+    let lines = text.trim().lines()
+    if lines.len() != 2 || !lines[0].contains("1024-blocks") { return .None }
+    let cells: Vec<str> = []
+    for cell in lines[1].split(" ") {
+        if !cell.is_empty() { cells.push(cell.clone()) }
+    }
+    if cells.len() < 5 || cells[cells.len() - 1] != "/System/Volumes/Data" { return .None }
+    kib(cells[3])
+}
+
+/// Docker writes sizes such as `0B`, `512kB` and `21.62GB`, in powers of 1000.
+priv fn docker_size(s: str) -> Option<u64> {
+    let units: Vec<str> = ["PB", "TB", "GB", "MB", "kB", "B"]
+    let scales: Vec<u64> = [1000000000000000, 1000000000000, 1000000000, 1000000, 1000, 1]
+    for i in 0..units.len() {
+        if !s.ends_with(units[i]) { continue }
+        let number = s[0..s.len() - units[i].len()].clone()
+        let parts = number.split(".")
+        // At most four whole digits and three decimals, so the products below fit in a u64.
+        if parts.len() > 2 || parts[0].len() > 4 { return .None }
+        let .Some(whole) = digits(parts[0]) else { return .None }
+        let total = whole * scales[i]
+        if parts.len() == 2 {
+            if parts[1].len() > 3 { return .None }
+            let .Some(part) = digits(parts[1]) else { return .None }
+            let ten: u64 = 1
+            for _ in 0..parts[1].len() { ten *= 10 }
+            total += part * scales[i] / ten
+        }
+        return .Some(total)
+    }
+    .None
+}
+
+/// Finds the one build cache row in `docker system df --format '{{json .}}'`.
+priv fn docker_build_cache(text: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let row = std.json.Cursor.new(line)
+        let .Ok(kind) = try { row.field("Type")?.as_str()? } else { return .None }
+        if kind != "Build Cache" { continue }
+        if found.is_some() { return .None }
+        let .Ok(size) = try { row.field("Size")?.as_str()? } else { return .None }
+        found = docker_size(size)
+        if found.is_none() { return .None }
+    }
+    found
+}
+
+priv fn clove_total(text: str) -> Option<u64> {
+    let .Ok(usage) = try std.json.decode<CloveUsage>(text) else { return .None }
+    let total: u64 = 0
+    for repo in usage.repos {
+        if repo.total_bytes > std.u64.MAX - total { return .None }
+        total += repo.total_bytes
+    }
+    .Some(total)
+}
+
+/// Checks every step from `home` down without following a link, so a linked parent is refused too.
+priv fn standing(home: str, path: str) -> Standing needs { std.sys.Fs } {
+    if !valid_home(home) || path.is_empty() { return .Unsafe }
+    let steps = path.split("/")
+    let at = home.clone()
+    for i in 0..=steps.len() {
+        if i > 0 {
+            let step = steps[i - 1]
+            if step.is_empty() || step == "." || step == ".." { return .Unsafe }
+            at.push("/")
+            at.push(step)
+        }
+        let kind = try { std.sys.Fs.lstat(at)?.kind } catch {
+            std.sys.IoError { kind, .. } => { return if kind == .NotFound { .Missing } else { .Unsafe } }
+        }
+        if kind == .Dir { continue }
+        return if i == steps.len() && kind == .Other { .Socket } else { .Unsafe }
+    }
+    .Folder
+}
+
+/// Disk blocks used below `paths`, each already checked by `standing`. Stays on one volume.
+priv fn du(move paths: Vec<str>, cap_ms: u64, mut left_ms: u64) -> Option<u64> needs { std.sys.Process } {
+    let .Some(out) = bounded("/usr/bin/du", du_args(paths), ["PATH=/usr/bin:/bin", "LC_ALL=C"], cap_ms, mut left_ms) else { return .None }
+    du_bytes(out)
+}
+
+priv fn du_args(paths: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = ["-skxcP"]
+    for path in paths { args.push(path.clone()) }
+    args
+}
+
+priv fn du_bytes(out: std.sys.BytesOutput) -> Option<u64> {
+    if out.timed_out || out.truncated || out.spawn.is_some() { return .None }
+    if out.status != .Code(0) {
+        let .Some(errors) = text_of(out.stderr) else { return .None }
+        if out.status != .Code(1) || !only_vanished(errors) { return .None }
+    }
+    let .Some(text) = text_of(out.stdout) else { return .None }
+    du_total(text)
+}
+
+priv fn place_item(home: str, place: Place, mut left_ms: u64) -> Item needs { std.sys.Process, std.sys.Fs } {
+    match standing(home, place.path) {
+        .Folder => item_of(place.name, place.reason, du(["$home/${place.path}"], place.cap_ms, mut left_ms))
+        .Missing => missing_item(place.name, place.reason)
+        _ => item_of(place.name, place.reason, .None)
+    }
+}
+
+/// The `runs` folder of each Orca bot. Bot names are used only to build the paths.
+priv fn run_folders(home: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Ok(bots) = try std.sys.Fs.list("$home/.orca/bots") else { return .None }
+    let found: Vec<str> = []
+    for bot in bots {
+        if bot.kind != .Dir { continue }
+        let path = ".orca/bots/${bot.name}/runs"
+        match standing(home, path) {
+            .Folder => found.push("$home/$path")
+            .Missing => {}
+            _ => { return .None }
+        }
+    }
+    .Some(found)
+}
+
+priv fn orca_item(home: str, mut left_ms: u64) -> Item needs { std.sys.Process, std.sys.Fs } {
+    let name = "Orca bot run evidence"
+    let reason = "Records of past runs. Keep what open reviews or audits still need."
+    match standing(home, ".orca/bots") {
+        .Folder => {}
+        .Missing => { return missing_item(name, reason) }
+        _ => { return item_of(name, reason, .None) }
+    }
+    let .Some(paths) = run_folders(home) else { return item_of(name, reason, .None) }
+    if paths.is_empty() { return missing_item(name, reason) }
+    item_of(name, reason, du(move paths, 30000, mut left_ms))
+}
+
+/// The hash-named folders that hold each pnpm store version's files.
+priv fn store_folders(home: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Ok(versions) = try std.sys.Fs.list("$home/Library/pnpm/store") else { return .None }
+    let found: Vec<str> = []
+    for version in versions {
+        let path = "Library/pnpm/store/${version.name}/files"
+        if version.kind != .Dir { continue }
+        match standing(home, path) {
+            .Folder => {}
+            .Missing => { continue }
+            _ => { return .None }
+        }
+        let .Ok(shards) = try std.sys.Fs.list("$home/$path") else { return .None }
+        for shard in shards {
+            if shard.kind == .Dir { found.push("$home/$path/${shard.name}") }
+        }
+    }
+    .Some(found)
+}
+
+/// The pnpm store is too large for one walk, so 4 walks run at once, 16 in all. A file has one
+/// hash and so one folder: no file is counted twice.
+priv fn pnpm_item(home: str, mut left_ms: u64) -> Item needs { std.sys.Process, std.sys.Fs } {
+    let name = "pnpm store files"
+    let reason = "Shared package files that projects link to. Review with pnpm's own store commands."
+    match standing(home, "Library/pnpm/store") {
+        .Folder => {}
+        .Missing => { return missing_item(name, reason) }
+        _ => { return item_of(name, reason, .None) }
+    }
+    let .Some(folders) = store_folders(home) else { return item_of(name, reason, .None) }
+    if folders.is_empty() { return item_of(name, reason, .Some(0)) }
+    // Four rounds of four, so the whole group takes at most four of these limits.
+    let each_ms = std.num.min(12000, left_ms / 4)
+    if each_ms == 0 { return item_of(name, reason, .None) }
+    left_ms -= each_ms * 4
+    let cmds: Vec<std.sys.Command> = []
+    for group in 0..16 {
+        let part: Vec<str> = []
+        for i in 0..folders.len() {
+            if i % 16 == group { part.push(folders[i].clone()) }
+        }
+        if part.is_empty() { continue }
+        let cmd = std.sys.command("/usr/bin/du")
+        cmd.args = du_args(part)
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        cmd.timeout_ns = each_ms * 1000000
+        cmds.push(move cmd)
+    }
+    let .Ok(outs) = try std.sys.run_capture_batch(cmds, 4) else { return item_of(name, reason, .None) }
+    if outs.len() != cmds.len() { return item_of(name, reason, .None) }
+    let total: u64 = 0
+    for out in outs {
+        let .Some(n) = du_bytes(out) else { return item_of(name, reason, .None) }
+        if n > std.u64.MAX - total { return item_of(name, reason, .None) }
+        total += n
+    }
+    item_of(name, reason, .Some(total))
+}
+
+priv fn docker_item(home: str, mut left_ms: u64) -> Item needs { std.sys.Process, std.sys.Fs } {
+    let name = "Docker build cache"
+    let reason = "Local OrbStack build layers. Later builds are slower without them."
+    let socket = ".orbstack/run/docker.sock"
+    match standing(home, socket) {
+        .Socket => {}
+        .Missing => { return missing_item(name, reason) }
+        _ => { return item_of(name, reason, .None) }
+    }
+    // The explicit socket and the empty config keep any remote Docker context out of reach.
+    let args: Vec<str> = ["--host", "unix://$home/$socket", "system", "df", "--format", "{{json .}}"]
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "DOCKER_CONFIG=/var/empty"]
+    let .Some(out) = bounded("/usr/local/bin/docker", move args, move env, 15000, mut left_ms) else { return item_of(name, reason, .None) }
+    let .Some(text) = text_of(out.stdout) else { return item_of(name, reason, .None) }
+    item_of(name, reason, if out.status == .Code(0) { docker_build_cache(text) } else { .None })
+}
+
+priv fn clove_item(home: str, mut left_ms: u64) -> Item needs { std.sys.Process, std.sys.Fs } {
+    let name = "Clove clones"
+    let reason = "Golden images and clones. Review with clove du, then remove through Clove only."
+    match standing(home, ".clove") {
+        .Folder => {}
+        .Missing => { return missing_item(name, reason) }
+        _ => { return item_of(name, reason, .None) }
+    }
+    if !(std.sys.Fs.exists("/opt/homebrew/bin/clove") ?? false) { return missing_item(name, reason) }
+    let env: Vec<str> = ["PATH=/opt/homebrew/bin:/usr/bin:/bin", "HOME=$home"]
+    // Clove may update agent metadata even for du. Never retry without the sandbox.
+    let args: Vec<str> = ["-p", "(version 1)(allow default)(deny file-write*)(deny network*)",
+        "/opt/homebrew/bin/clove", "du", "--all-repos", "--json"]
+    let .Some(out) = bounded("/usr/bin/sandbox-exec", move args, move env, 15000, mut left_ms) else { return item_of(name, reason, .None) }
+    let .Some(text) = text_of(out.stdout) else { return item_of(name, reason, .None) }
+    item_of(name, reason, if out.status == .Code(0) { clove_total(text) } else { .None })
+}
+
+/// Free bytes on the data volume.
+priv fn capacity() -> Option<u64> needs { std.sys.Process } {
+    let left: u64 = 5000
+    let .Some(out) = bounded("/bin/df", ["-k", "/System/Volumes/Data"], ["PATH=/usr/bin:/bin", "LC_ALL=C"], 5000, mut left) else { return .None }
+    if out.status != .Code(0) { return .None }
+    let .Some(text) = text_of(out.stdout) else { return .None }
+    df_available(text)
+}
+
+/// Sizes of a fixed list of places. Every place is always listed; one that can't be measured
+/// in time, or that a link leads out of, is "unavailable" with 0 bytes.
+priv fn inventory(home: str) -> Vec<Item> needs { std.sys.Process, std.sys.Fs } {
+    let left = SCAN_BUDGET_MS
+    let items: Vec<Item> = []
+    items.push(docker_item(home, mut left))
+    items.push(clove_item(home, mut left))
+    for place in places() { items.push(place_item(home, place, mut left)) }
+    items.push(orca_item(home, mut left))
+    items.push(pnpm_item(home, mut left))
+    items
+}
+
+test "probes: df reads the available column of the data volume only" {
+    let head = "Filesystem   1024-blocks      Used Available Capacity iused ifree %iused  Mounted on\n"
+    let row = "/dev/disk3s5   971298980 473050968 469184464    51% 16962771 4691844640    0%   "
+    assert df_available("$head${row}/System/Volumes/Data\n") == .Some(480444891136)
+    assert df_available("$head${row}/\n").is_none()
+    assert df_available(head).is_none()
+    assert df_available("").is_none()
+    assert df_available("$head/dev/x 1 1 -5 0% /System/Volumes/Data").is_none()
+    assert df_available("$head/dev/x 1 1 18446744073709551615 0% /System/Volumes/Data").is_none()
+}
+
+test "probes: du reads the grand total, never a path that looks like one" {
+    assert du_total("4\t/a\n8\t/b\n12\ttotal\n") == .Some(12288)
+    assert du_total("0\t/a\n0\ttotal\n") == .Some(0)
+    for bad in ["", "12\ttotal\n", "4\t/a\n", "4\t/a\n5\t/total\n", "4\t/a\n-1\ttotal\n", "4\t/a\n1 2\ttotal\n"] {
+        assert du_total(bad).is_none()
+    }
+}
+
+test "probes: a partial walk counts only when files vanished" {
+    assert only_vanished("du: /a/b: No such file or directory\n")
+    assert !only_vanished("")
+    assert !only_vanished("du: /a/b: No such file or directory\ndu: /a/c: Operation not permitted\n")
+}
+
+test "probes: docker sizes are exact decimal bytes" {
+    let texts: Vec<str> = ["0B", "999B", "1kB", "1.5kB", "10.08GB", "21.62GB", "1.234TB", "9999PB"]
+    let sizes: Vec<u64> = [0, 999, 1000, 1500, 10080000000, 21620000000, 1234000000000, 9999000000000000000]
+    for i in 0..texts.len() { assert docker_size(texts[i]) == .Some(sizes[i]) }
+    for bad in ["", "B", "GB", "1", "-1GB", "1.GB", ".5GB", "1.2.3GB", "1 GB", "1GiB", "1e3MB", "12345PB", "1.2345GB"] {
+        assert docker_size(bad).is_none()
+    }
+}
+
+test "probes: docker takes the single build cache row" {
+    let images = "{\"Type\":\"Images\",\"Size\":\"10.08GB\",\"TotalCount\":\"8\"}\n"
+    let cache = "{\"Active\":\"0\",\"Size\":\"2.5GB\",\"Type\":\"Build Cache\"}\n"
+    assert docker_build_cache("$images$cache") == .Some(2500000000)
+    assert docker_build_cache(images).is_none()
+    assert docker_build_cache("$cache$cache").is_none()
+    assert docker_build_cache("${cache}oops").is_none()
+    assert docker_build_cache("{\"Type\":\"Build Cache\",\"Size\":7}").is_none()
+    assert docker_build_cache("").is_none()
+}
+
+test "probes: clove adds repo totals and refuses bad or overflowing reports" {
+    assert clove_total("{\"repos\":[{\"repo\":\"a\",\"total_bytes\":5},{\"total_bytes\":7}],\"total_bytes\":99}") == .Some(12)
+    assert clove_total("{\"repos\":[]}") == .Some(0)
+    for bad in ["", "{}", "{\"repos\":[{}]}", "{\"repos\":[{\"total_bytes\":-1}]}", "{\"repos\":[{\"total_bytes\":18446744073709551615},{\"total_bytes\":1}]}"] {
+        assert clove_total(bad).is_none()
+    }
+}
+
+test "probes: a link anywhere below home is refused, and absence is reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/a/b")?
+        std.sys.Fs.make_dir_all("/other/b")?
+        std.sys.write_text("/home/file", "x")?
+        std.sys.Fs.symlink("/other", "/home/parent")?
+        std.sys.Fs.symlink("/other/b", "/home/a/leaf")?
+        std.sys.Fs.symlink("/home", "/linked")?
+        assert standing("/home", "a/b") == .Folder
+        assert standing("/home", "a/none") == .Missing
+        assert standing("/home", "none/b") == .Missing
+        assert standing("/none", "a") == .Missing
+        assert standing("/home", "parent/b") == .Unsafe
+        assert standing("/home", "a/leaf") == .Unsafe
+        assert standing("/home", "file") == .Unsafe
+        assert standing("/linked", "a/b") == .Unsafe
+        for bad in ["", "/a", "a//b", "../other", "a/."] { assert standing("/home", bad) == .Unsafe }
+        for base in ["home", "/", "//", "/linked/", "/home/.", "/home/a/..", "/home//a"] {
+            assert standing(base, "a") == .Unsafe
+        }
+    }
+}
+
+test "probes: orca lists only real run folders" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/.orca/bots/one/runs")?
+        std.sys.Fs.make_dir_all("/home/.orca/bots/two/notes")?
+        std.sys.Fs.make_dir_all("/other/runs")?
+        std.sys.Fs.symlink("/other", "/home/.orca/bots/three")?
+        assert (run_folders("/home") ?? []) == ["/home/.orca/bots/one/runs"]
+        assert run_folders("/none").is_none()
+        std.sys.Fs.symlink("/other/runs", "/home/.orca/bots/two/runs")?
+        assert run_folders("/home").is_none()
+    }
+}
+
+test "probes: pnpm lists the real hash folders of every store version" {
+    provide { std.sys.MemFs } {
+        let store = "/home/Library/pnpm/store"
+        for path in ["v3/files/00", "v10/files/ff", "v11/links/x"] { std.sys.Fs.make_dir_all("$store/$path")? }
+        std.sys.Fs.make_dir_all("/other/files/00")?
+        std.sys.Fs.symlink("/other", "$store/v12")?
+        std.sys.Fs.symlink("/other/files/00", "$store/v3/files/01")?
+        let found = store_folders("/home") ?? []
+        found.sort()
+        assert found == ["$store/v10/files/ff", "$store/v3/files/00"]
+        assert store_folders("/none").is_none()
+        std.sys.Fs.symlink("/other/files", "$store/v11/files")?
+        assert store_folders("/home").is_none()
+    }
+}
+
+test "probes: places are unique, safe and explained" {
+    let names: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for place in places() {
+        assert names.insert(place.name.clone()) && paths.insert(place.path.clone())
+        assert !place.reason.is_empty() && !place.path.starts_with("/") && !place.path.contains("..")
+    }
+}

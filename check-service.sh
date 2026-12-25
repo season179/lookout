@@ -1,0 +1,275 @@
+#!/bin/bash
+# Exercise real locking, state replacement and readout with isolated home and probes.
+# Usage: check-service.sh [basics|regressions]. Without an argument, both parts run.
+set -euo pipefail
+cd "$(dirname "$0")"
+part=${1:-all}
+case $part in all|basics|regressions) ;; *) echo 'use basics or regressions' >&2; exit 2 ;; esac
+root=$PWD
+realhome=$HOME
+testroot=$(cd "$(mktemp -d)" && pwd -P)
+trap 'rm -rf "$testroot"' EXIT
+
+if [[ $part != regressions ]]; then
+export HOME="$testroot"
+# Redirect the notification sink only in this isolated copy.
+sed 's@timeout 5 osascript@./notify@' lookout > "$HOME/lookout"
+chmod +x "$HOME/lookout"
+cd "$HOME"
+cat > notify <<'SH'
+#!/bin/bash
+printf '%s\n' "${!#}" >> notifications
+SH
+chmod +x notify
+cat > lookout-disk <<'SH'
+#!/bin/bash
+set -eu
+[[ $1 == --sample ]]
+if [[ -f fail ]]; then exit 5; fi
+if [[ -f alert ]]; then
+  echo '{"now":1234,"scanned":1234,"free":0,"level":"critical","alerts":["pressure","growth"],"items":[]}'
+  exit
+fi
+printf '{"now":%s,"scanned":%s,"free":400000000000,"level":"ok","alerts":[],"items":[]}' "$(date +%s)" "$(date +%s)"
+SH
+chmod 700 lookout-disk
+./lookout scan
+state=.local/state/lookout
+file="$state/latest.json"
+./lookout --json | jq -e '.workers_stale and (.disk_stale|not) and .disk.events==[]' >/dev/null
+jq '.events=[{now:1234,alerts:["test"]}]' "$file" > saved
+cp saved "$file"
+./lookout scan
+./lookout alerts | grep test >/dev/null
+[[ ! -f notifications ]]
+jq '.events=[range(0;50) | {now:.,alerts:["test"]}]' "$file" > saved
+cp saved "$file"
+touch alert
+./lookout scan
+[[ $(cat notifications) == "pressure growth" ]]
+jq -e '(.events|length)==50 and .events[0].now==1 and .events[-1].alerts==["pressure","growth"]' "$file" >/dev/null
+cp "$file" saved
+touch fail
+if ./lookout scan; then exit 1; else [[ $? == 5 ]]; fi
+cmp "$file" saved
+(
+  exec 8>>"$state/lock"
+  /usr/bin/lockf -s -t 0 8
+  if ./lookout scan 2>/dev/null; then exit 1; else [[ $? == 75 ]]; fi
+)
+cmp "$file" saved
+mkdir -p .local/state/t3-worker-monitor
+for invalid in '[] []' '[{}]' '[' ''; do
+  echo "$invalid" > .local/state/t3-worker-monitor/latest.json
+  ./lookout --json 2>/dev/null | jq -e '.workers==null and .disk.level=="critical"' >/dev/null
+done
+printf '[{"code":"quiet","name":"example","advice":"Inspect"}]' > .local/state/t3-worker-monitor/latest.json
+./lookout alerts | grep quiet >/dev/null
+cat saved saved > "$file"
+./lookout --json | jq -e '.disk==null and .workers[0].code=="quiet"' >/dev/null
+echo '{' > "$file"
+./lookout status 2>/dev/null | grep 'Disk unavailable' >/dev/null
+./lookout alerts 2>/dev/null | grep quiet >/dev/null
+mv "$file" malformed
+ln -s saved "$file"
+if ./lookout scan; then exit 1; else [[ $? == 1 ]]; fi
+echo 'Service checks passed'
+fi
+[[ $part != basics ]] || exit 0
+
+# Regressions. Each case has its own home. The sandbox blocks the real home, launchd,
+# notifications, Docker, Clove, the network and all writes outside the test directory.
+cat > "$testroot/profile" <<EOF
+(version 1)(allow default)(deny network*)
+(deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/osascript")
+  (subpath "/usr/local") (subpath "/opt/homebrew") (subpath "/Applications"))
+(deny file-read* (subpath "$realhome"))
+(deny file-write*)(allow file-write* (subpath "$testroot") (literal "/dev/null"))
+EOF
+failed=0 passed=0
+check() { # check LABEL COMMAND...
+  local label=$1; shift
+  if "$@" >/dev/null 2>&1; then passed=$((passed + 1)); else failed=$((failed + 1)); echo "FAIL: $label" >&2; fi
+}
+box() { (cd "$HOME" && /usr/bin/sandbox-exec -f "$testroot/profile" "$@"); }
+refused() { if box "$@"; then return 1; fi; }
+mode() { [[ $(stat -f %Lp "$2") == "$1" ]]; }
+absent() { [[ ! -e $1 && ! -L $1 ]]; }
+has() { grep -F -- "$1" "$2"; }
+
+# A new home with the real scripts. Only the notifier and launchctl are redirected.
+case_home() {
+  export HOME="$testroot/$1"
+  mkdir -p "$HOME/src/disk-monitor"
+  sed -E "s@(/usr/bin/)?osascript@$HOME/notify@g" "$root/lookout" > "$HOME/src/lookout"
+  sed -E "s@(/bin/)?launchctl@$HOME/launchd@g" "$root/service.sh" > "$HOME/src/service.sh"
+  cat > "$HOME/notify" <<'SH'
+#!/bin/bash
+printf '%s\n' "${!#}" >> "$HOME/notifications"
+[[ ! -e "$HOME/notify-fails" ]]
+SH
+  cat > "$HOME/launchd" <<'SH'
+#!/bin/bash
+echo "$*" >> "$HOME/launchd.log"
+case $1 in
+  print) [[ -e "$HOME/loaded" ]] || exit 113 ;;
+  bootstrap) [[ ! -e "$HOME/loaded" && -f $3 ]] || exit 5; touch "$HOME/loaded" ;;
+  bootout)
+    [[ ! -e "$HOME/stuck" ]] || exit 5
+    [[ -e "$HOME/loaded" ]] || { echo 'Boot-out failed: 3: No such process' >&2; exit 3; }
+    rm "$HOME/loaded" ;;
+  *) exit 64 ;;
+esac
+SH
+  cat > "$HOME/src/disk-monitor/lookout-disk" <<'SH'
+#!/bin/bash
+cat "$HOME/sample"
+SH
+  chmod 700 "$HOME/notify" "$HOME/launchd" "$HOME/src/lookout" "$HOME/src/service.sh" "$HOME/src/disk-monitor/lookout-disk"
+  sample 400000000000 ok '[]'
+  state="$HOME/.local/state/lookout"
+  file="$state/latest.json"
+  bin="$HOME/.local/bin"
+  plist="$HOME/Library/LaunchAgents/local.lookout.disk.plist"
+}
+sample() { # sample FREE LEVEL ALERTS
+  local now; now=$(date +%s)
+  printf '{"now":%s,"scanned":%s,"free":%s,"level":"%s","alerts":%s,"items":[]}' "$now" "$now" "$1" "$2" "$3" > "$HOME/sample"
+}
+lookout() { box "$HOME/src/lookout" "$@"; }
+service() { box "$HOME/src/service.sh" "$@"; }
+
+# Installation.
+case_home fresh
+check 'start: a fresh install succeeds' service start
+check 'start: the job is loaded' test -e "$HOME/loaded"
+for name in lookout lookout-disk; do check "start: $name is 0700" mode 700 "$bin/$name"; done
+check 'start: the state directory is 0700' mode 700 "$state"
+check 'stop: a loaded job stops' service stop
+check 'stop: the job is unloaded' absent "$HOME/loaded"
+check 'stop: the plist is gone' absent "$plist"
+check 'stop: a second stop succeeds' service stop
+check 'stop: the second stop keeps the disabled plist' test -s "$state/disabled.plist"
+check 'start: it works again after stop' service start
+rm -f "$HOME/loaded"
+check 'stop: it works when the job is already unloaded' service stop
+check 'stop: the plist of an unloaded job is gone' absent "$plist"
+check 'start: it works after an unloaded stop' service start
+touch "$HOME/stuck"
+check 'stop: a job that cannot be stopped is reported' refused "$HOME/src/service.sh" stop
+
+# Matching executables with unsafe modes must become 0700, or the installer must refuse.
+for old in 600 777; do
+  case_home "mode-$old"
+  mkdir -p "$bin"
+  cp "$HOME/src/lookout" "$HOME/src/disk-monitor/lookout-disk" "$bin/"
+  chmod "$old" "$bin/lookout" "$bin/lookout-disk"
+  if service start >/dev/null 2>&1; then
+    for name in lookout lookout-disk; do check "start: an existing 0$old $name becomes 0700" mode 700 "$bin/$name"; done
+  else
+    check "start: a refusal of 0$old files loads no job" absent "$HOME/loaded"
+  fi
+done
+
+# Extra arguments.
+case_home arguments
+for command in scan status disk alerts --json; do
+  check "lookout $command: an extra argument is refused" refused "$HOME/src/lookout" "$command" extra
+done
+check 'lookout scan extra: nothing is saved' absent "$file"
+for command in start status stop; do
+  check "service.sh $command: an extra argument is refused" refused "$HOME/src/service.sh" "$command" extra
+done
+check 'service.sh with an extra argument: launchd is not called' absent "$HOME/launchd.log"
+
+# A state directory that others can open must become private, or the scan must refuse.
+for old in 755 777; do
+  case_home "state-$old"
+  mkdir -p "$state"
+  chmod "$old" "$state"
+  if lookout scan >/dev/null 2>&1; then
+    check "scan: an existing 0$old state directory becomes 0700" mode 700 "$state"
+    check 'scan: the report is 0600' mode 600 "$file"
+  else
+    check "scan: a refusal of a 0$old state directory saves nothing" absent "$file"
+  fi
+done
+
+# Alert history.
+case_home history
+sample 150000000000 warning '["first alert"]'
+check 'history: the first alert is saved' lookout scan
+touch "$HOME/notify-fails"
+sample 50000000000 critical '["second alert"]'
+lookout scan >/dev/null 2>&1 || true
+check 'history: the failed notification was attempted' has 'second alert' "$HOME/notifications"
+check 'history: a failed notification keeps old and new alerts' \
+  jq -e '[.events[].alerts[0]] == ["first alert","second alert"]' "$file"
+rm "$HOME/notify-fails"
+for events in '{}' '{"a":1}' '"text"' 5 true null; do
+  jq --argjson events "$events" '.events = $events' "$file" > "$HOME/damaged"
+  cp "$HOME/damaged" "$file"
+  check "history: a scan recovers from events = $events" lookout scan
+  check "history: the new alert is saved after events = $events" \
+    jq -e '[.events[].alerts[0]] == ["second alert"]' "$file"
+  lookout --json > "$HOME/readout" 2>/dev/null || true
+  check "history: the report is readable after events = $events" jq -e '.disk != null' "$HOME/readout"
+done
+
+cp "$file" "$HOME/last-good"
+cat "$HOME/last-good" "$HOME/last-good" > "$HOME/sample"
+check 'history: duplicate engine output fails' refused "$HOME/src/lookout" scan
+check 'history: duplicate output leaves previous report intact' cmp "$HOME/last-good" "$file"
+
+# Rounding must not hide that free space is below a limit.
+case_home rounding
+for pair in 199999999999:199.99 99999999999:99.99 200000000000:200; do
+  sample "${pair%:*}" ok '[]'
+  lookout scan >/dev/null 2>&1 || true
+  for command in status disk alerts; do
+    lookout "$command" > "$HOME/readout" 2>/dev/null || true
+    check "$command: ${pair%:*} bytes shows ${pair#*:} GB free" has " ${pair#*:} GB free" "$HOME/readout"
+  done
+done
+
+# The compiled binary reads the real free space, but measures only this home.
+case_home binary
+cp "$root/disk-monitor/lookout-disk" "$HOME/src/disk-monitor/lookout-disk"
+engine="$HOME/src/disk-monitor/lookout-disk"
+mkdir "$HOME/.npm"
+head -c 1000000 /dev/zero > "$HOME/.npm/blob"
+tree() { (cd "$HOME" && find . -type f -exec shasum -a 256 {} + | sort; find "$HOME" -exec stat -f '%Sp %m %N' {} + | sort); }
+box "$engine" --sample > "$testroot/first" 2>/dev/null || true
+check 'sample: the first run scans' jq -e '.scan and .scanned == .now and .free > 0' "$testroot/first"
+check 'sample: the first run measures the test home' \
+  jq -e '.items[] | select(.name == "npm cache") | .status == "ok" and .bytes >= 1000000' "$testroot/first"
+check 'sample: nothing else is measured' jq -e '[.items[] | select(.status == "ok")] | length == 1' "$testroot/first"
+check 'sample: absent Clove state is reported as missing' jq -e '.items[] | select(.name=="Clove clones") | .status=="missing"' "$testroot/first"
+check 'sample: Clove state was never created' absent "$HOME/.clove"
+mkdir "$HOME/target"
+ln -s "$HOME/target" "$HOME/.clove"
+box "$engine" --sample > "$testroot/linked" 2>/dev/null || true
+check 'sample: linked Clove state is unavailable' jq -e '.items[] | select(.name=="Clove clones") | .status=="unavailable"' "$testroot/linked"
+check 'sample: Clove symlink target stays empty' test -z "$(ls -A "$HOME/target")"
+cp "$testroot/first" "$HOME/previous.json"
+head -c 2000000 /dev/zero > "$HOME/.npm/blob"
+before=$(tree)
+box "$engine" --sample "$HOME/previous.json" > "$testroot/second" 2>/dev/null || true
+# jq reads its own variable here.
+# shellcheck disable=SC2016
+check 'sample: the second run keeps the inventory' jq -e --slurpfile a "$testroot/first" \
+  '(.scan|not) and .items == $a[0].items and .scanned == $a[0].scanned and .now >= $a[0].now' "$testroot/second"
+check 'sample: the binary changes no file' test "$(tree)" = "$before"
+check 'sample: an extra argument is refused' refused "$engine" --sample "$HOME/previous.json" extra
+check 'sample: the first full scan works' lookout scan
+scanned=$(jq .scanned "$file" 2>/dev/null || echo none)
+check 'sample: the second full scan works' lookout scan
+# jq reads its own variable here.
+# shellcheck disable=SC2016
+check 'sample: the second full scan keeps the inventory time' jq -e --argjson s "$scanned" '(.scan|not) and .scanned == $s' "$file"
+alerts=$(jq '.events | length' "$file" 2>/dev/null || echo none)
+sent=0; [[ ! -f "$HOME/notifications" ]] || sent=$(wc -l < "$HOME/notifications" | tr -d ' ')
+check 'sample: each saved alert reached the test notifier once' test "$sent" = "$alerts"
+
+echo "Regression checks: $passed passed, $failed failed"
+[[ $failed == 0 ]]

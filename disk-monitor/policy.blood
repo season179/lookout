@@ -1,0 +1,139 @@
+namespace lookout
+
+@derive(std.Json)
+priv struct Item {
+    name: str
+    bytes: u64
+    status: str
+    reason: str
+}
+
+@derive(std.Json)
+priv struct Input {
+    now: u64
+    free: u64
+    items: Vec<Item>
+}
+
+@derive(std.Json)
+priv struct Reading {
+    name: str
+    bytes: u64
+    status: str
+    reason: str
+    comparable: bool
+    growth: u64
+}
+
+@derive(std.Json)
+priv struct Report {
+    now: u64
+    free: u64
+    level: str
+    scan: bool
+    spike: bool
+    scanned: u64
+    alerts: Vec<str>
+    items: Vec<Reading>
+}
+
+priv fn pressure(free: u64) -> str {
+    if free < 100000000000 { return "critical" }
+    if free < 200000000000 { return "warning" }
+    "ok"
+}
+
+priv fn plan(now: u64, free: u64, prev: Option<Report>) -> Report {
+    let level = pressure(free)
+    let scan = true
+    let spike = false
+    let alerts: Vec<str> = []
+    let entering = level != "ok"
+    let items: Vec<Reading> = []
+    let scanned = now
+    if prev is .Some(p) {
+        entering = entering && (p.level == "ok" || (p.level == "warning" && level == "critical"))
+        spike = p.now <= now && now - p.now <= 900 && p.free > free && p.free - free >= 10000000000
+        if spike && !p.spike { alerts.push("Free space fell by at least 10 GB within 15 minutes.") }
+        scan = spike || entering || p.scanned > now || now - p.scanned >= 86400
+        if !scan {
+            items = p.items.clone()
+            scanned = p.scanned
+        }
+    }
+    if entering {
+        let limit: u64 = if level == "critical" { 100 } else { 200 }
+        alerts.push("Less than $limit GB free.")
+    }
+    Report { now: now, free: free, level: level, scan: scan, spike: spike, scanned: scanned, alerts: alerts, items: items }
+}
+
+priv fn measure(item: Item, now: u64, prev: Option<Report>) -> Reading {
+    let comparable = false
+    let growth: u64 = 0
+    if item.status == "ok" && prev is .Some(p) && p.now <= now {
+        for old in p.items {
+            if old.name == item.name && old.status == "ok" {
+                comparable = true
+                if item.bytes > old.bytes { growth = item.bytes - old.bytes }
+                break
+            }
+        }
+    }
+    Reading { name: item.name.clone(), bytes: if item.status == "ok" { item.bytes } else { 0 }, status: item.status.clone(), reason: item.reason.clone(), growth: growth, comparable: comparable }
+}
+
+priv fn finish(mut report: Report, items: Vec<Item>, prev: Option<Report>) {
+    if !report.scan { return }
+    for item in items {
+        let r = measure(item, report.now, prev)
+        if r.growth >= 5000000000 { report.alerts.push("${r.name} grew by at least 5 GB since the last inventory.") }
+        report.items.push(move r)
+    }
+}
+
+test "clock rollback resets baselines and overflow cannot trigger fake growth" {
+    let p = plan(1000, std.u64.MAX, .None)
+    let r = plan(900, 0, .Some(p.clone()))
+    assert r.scan && !r.spike && r.scanned == 900
+    let still_low = plan(899, 0, .Some(r))
+    assert still_low.alerts.is_empty() && !still_low.spike
+    let q = plan(1001, std.u64.MAX, .Some(p))
+    assert !q.scan && !q.spike
+}
+
+test "pressure transitions and daily baseline" {
+    let p = plan(100, 200000000000, .None)
+    assert p.level == "ok" && p.scan && p.alerts.is_empty()
+    let q = plan(400, 199999999999, .Some(p))
+    assert q.level == "warning" && q.scan && q.alerts.len() == 1
+    let r = plan(700, 199999999999, .Some(q))
+    assert !r.scan && r.alerts.is_empty()
+    assert plan(86800, r.free, .Some(r)).scan
+}
+
+/// Explore all four-step orders of recovery, warning, critical and steady space.
+/// At 5-minute spacing the prior sample is always recent enough for a spike.
+test "pressure and spike alerts across 256 four-sample sequences" {
+    let levels: Vec<u64> = [250000000000, 249000000000, 150000000000, 50000000000]
+    for index in 0..256 {
+        let code = index
+        let prev: Option<Report> = .None
+        let last: u64 = 0
+        let last_spike = false
+        for step in 0..4 {
+            let free = levels[code % 4]
+            code = code / 4
+            let spike = step > 0 && last >= free + 10000000000
+            let warning = free < 200000000000 && (step == 0 || last >= 200000000000)
+            let critical = free < 100000000000 && (step == 0 || last >= 100000000000)
+            let r = plan(step * 300, free, prev)
+            assert r.scan == (step == 0 || spike || warning || critical)
+            assert r.spike == spike
+            assert (!r.alerts.is_empty()) == (warning || critical || (spike && !last_spike))
+            last = free
+            last_spike = spike
+            prev = .Some(move r)
+        }
+    }
+}

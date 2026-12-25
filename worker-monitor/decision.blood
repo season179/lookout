@@ -1,0 +1,234 @@
+namespace monitor
+
+/// Silence, in seconds, before an outstanding command deserves a look.
+priv const COMMAND_SILENCE: u64 = 120
+
+/// Silence, in seconds, before an active run deserves a look.
+priv const RUN_SILENCE: u64 = 180
+
+/// Consecutive identical commands that suggest a loop. Two is an ordinary retry.
+priv const REPEAT_LIMIT: u64 = 3
+
+/// One observation of a thread's latest run. All ages are in seconds.
+@derive(std.Json)
+pub struct Sample {
+    pub id: str
+    pub parent: str
+    pub run: str
+    pub name: str
+    pub command: str
+    pub activity: str = ""
+    pub outcome: str
+    pub role: str
+    pub age: u64
+    pub quiet: u64
+    pub command_age: u64
+    pub repeats: u64
+    pub pending: u64
+    pub verdict_age: u64
+    pub blocked: u64
+    pub running: u64
+}
+
+/// Returns the most important diagnostic code, or "" when nothing needs attention.
+/// The codes say what was observed. None of them proves that a worker is stuck.
+pub fn diagnose(s: Sample) -> str {
+    let reported = !s.outcome.is_empty()
+    if reported && s.pending > 0 {
+        return "handoff"
+    }
+    if s.blocked > 0 {
+        return "waiting_input"
+    }
+    // A finished or reported run may stay silent forever.
+    if s.running == 0 || reported {
+        return ""
+    }
+    if s.repeats >= REPEAT_LIMIT && !s.command.is_empty() {
+        return "repeat"
+    }
+    // Silence from before the command started does not count against it.
+    if s.pending > 0 && s.quiet >= COMMAND_SILENCE && s.command_age >= COMMAND_SILENCE {
+        return "check_command"
+    }
+    if s.quiet >= RUN_SILENCE {
+        return "quiet"
+    }
+    ""
+}
+
+/// Returns a short action for a code from `diagnose`, or "" for any other code.
+pub fn explain(code: str) -> str {
+    match code {
+        "handoff" => "The result is in, but commands are still outstanding. Read the result now, then check whether those commands still matter."
+        "waiting_input" => "The worker is waiting for a person. Answer its question or approval request."
+        "repeat" => "The same command ran several times in a row. Check whether each run produced new information."
+        "check_command" => "T3 has shown no command progress for two minutes. Inspect the process and logs for buffered output."
+        "quiet" => "The active run has been quiet for three minutes. Check for a legitimate wait."
+        _ => ""
+    }
+}
+
+priv fn healthy_sample() -> Sample {
+    Sample {
+        id: "thread-1"
+        parent: "lead-1"
+        run: "run-1"
+        name: "tester"
+        command: "blood test"
+        outcome: ""
+        role: "worker"
+        age: 600
+        quiet: 0
+        command_age: 0
+        repeats: 1
+        pending: 0
+        verdict_age: 0
+        blocked: 0
+        running: 1
+    }
+}
+
+priv fn draw_seconds(mut t: std.Tape) -> u64 {
+    let edges: Vec<u64> = [0, 1, 119, 120, 121, 179, 180, 181, 86400, std.u64.MAX]
+    edges[t.pick(edges.len())]
+}
+
+priv fn draw_sample(mut t: std.Tape) -> Sample {
+    let outcomes: Vec<str> = ["", "pass", "fail", "reported"]
+    let s = healthy_sample()
+    s.outcome = outcomes[t.pick(4)].clone()
+    if t.bool() {
+        s.command = ""
+    }
+    if t.bool() {
+        s.role = "lead"
+        s.parent = ""
+    }
+    s.age = draw_seconds(mut t)
+    s.quiet = draw_seconds(mut t)
+    s.command_age = draw_seconds(mut t)
+    s.verdict_age = draw_seconds(mut t)
+    s.repeats = t.pick(6)
+    s.pending = t.pick(3)
+    s.blocked = t.pick(2)
+    s.running = t.pick(2)
+    s
+}
+
+test "decision: a reported result with pending commands is always a handoff" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = draw_sample(mut t)
+        let expected = s.outcome != "" && s.pending > 0
+        assert (diagnose(s) == "handoff") == expected
+    }
+}
+
+test "decision: a blocked thread waits for input unless a handoff is due" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = draw_sample(mut t)
+        let code = diagnose(s)
+        assert (code == "waiting_input") == (s.blocked == 1 && code != "handoff")
+    }
+}
+
+test "decision: finished threads stay healthy however old they are" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = draw_sample(mut t)
+        s.running = 0
+        s.blocked = 0
+        s.pending = 0
+        assert diagnose(s) == ""
+    }
+}
+
+test "decision: activity codes need an active unreported run and their evidence" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = draw_sample(mut t)
+        let code = diagnose(s)
+        let activity = code == "repeat" || code == "check_command" || code == "quiet"
+        let active = s.running == 1 && s.blocked == 0 && s.outcome == ""
+        let looping = s.repeats >= 3 && s.command != ""
+        let silent_command = s.pending > 0 && s.quiet >= 120 && s.command_age >= 120
+        let silent_run = s.quiet >= 180
+        assert !activity || active
+        assert code != "repeat" || looping
+        assert code != "check_command" || silent_command
+        assert code != "quiet" || silent_run
+        assert code != "" || !active || !(looping || silent_command || silent_run)
+    }
+}
+
+test "decision: recent activity never counts as silence" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = draw_sample(mut t)
+        s.quiet = t.pick(120)
+        let code = diagnose(s)
+        assert code != "check_command"
+        assert code != "quiet"
+    }
+}
+
+test "decision: identity, role and total ages do not affect the code" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let s = draw_sample(mut t)
+        let before = diagnose(s)
+        s.id = "other"
+        s.parent = "other"
+        s.run = "other"
+        s.name = "other"
+        s.role = "lead"
+        s.age = draw_seconds(mut t)
+        s.verdict_age = draw_seconds(mut t)
+        assert diagnose(s) == before
+    }
+}
+
+test "decision: every problem code has an explanation" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let code = diagnose(draw_sample(mut t))
+        assert explain(code).is_empty() == code.is_empty()
+    }
+    assert explain("unknown") == ""
+}
+
+test "decision: thresholds and priority" {
+    let s = healthy_sample()
+    assert diagnose(s) == ""
+    s.quiet = 179
+    assert diagnose(s) == ""
+    s.quiet = 180
+    assert diagnose(s) == "quiet"
+
+    s.pending = 1
+    s.quiet = 120
+    s.command_age = 119
+    assert diagnose(s) == ""
+    s.command_age = 120
+    assert diagnose(s) == "check_command"
+    s.quiet = 119
+    assert diagnose(s) == ""
+
+    s.quiet = 500
+    s.repeats = 2
+    assert diagnose(s) == "check_command"
+    s.repeats = 3
+    assert diagnose(s) == "repeat"
+    s.blocked = 1
+    assert diagnose(s) == "waiting_input"
+    s.outcome = "fail"
+    assert diagnose(s) == "handoff"
+}
+
+test "decision: a sample survives a JSON round trip" (seed: u64, mut t: std.Tape) {
+    for _ in 0..50 {
+        let s = draw_sample(mut t)
+        s.command = t.utf8(40)
+        let text = std.json.encode(s)
+        let back = std.json.decode<Sample>(text)?
+        assert std.json.encode(back) == text
+        assert back.command == s.command
+        assert back.quiet == s.quiet
+        assert diagnose(back) == diagnose(s)
+    }
+}

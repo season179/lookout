@@ -1,0 +1,205 @@
+namespace monitor
+
+@derive(std.Json)
+priv struct Report {
+    id: str
+    parent: str
+    run: str
+    name: str
+    code: str
+    advice: str
+    quiet: u64
+    pending: u64
+    process_matches: u64
+    provider: str
+    model: str
+    source: str
+    judgment: Judgment
+    observed: u64
+    checked: u64
+    due: u64
+    signal: str
+}
+
+priv fn state_path(home: str) -> str {
+    "$home/.local/state/t3-worker-monitor"
+}
+
+priv fn previous(home: str) -> Vec<Report> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${state_path(home)}/latest.json") ?? "[]"
+    std.json.decode<Vec<Report>>(raw) ?? []
+}
+
+priv fn record(home: str, body: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = state_path(home)
+    std.sys.Fs.make_dir_all(dir)?
+    // Rotate one snapshot per minute for one hour. Never log commands or their output.
+    let slot = (std.sys.Clock.wall().ns.to_u64() / 60000000000) % 60
+    std.sys.write_text("$dir/minute-$slot.json", body)?
+    std.sys.write_text("$dir/latest.json", body)?
+}
+
+priv fn duplicate(s: Sample, all: Vec<Sample>) -> bool {
+    if s.pending == 0 || s.command.len() < 8 || s.command.len() >= 1024 { return false }
+    let root = if s.parent.is_empty() { s.id } else { s.parent }
+    for other in all {
+        if other.run != s.run && other.pending > 0 && other.command == s.command &&
+            (other.parent == root || other.id == root) { return true }
+    }
+    false
+}
+
+priv fn matches(s: Sample, processes: Vec<str>) -> u64 {
+    if s.pending == 0 || s.command.is_empty() || s.command.len() >= 1024 { return 0 }
+    let n: u64 = 0
+    for p in processes {
+        if p.trim() == s.command || p.ends_with(" -c ${s.command}") || p.ends_with(" -lc ${s.command}") { n += 1 }
+    }
+    n
+}
+
+/// The model chooses the next assessment. Each scan still checks hard signals.
+priv fn reuse(old: Report, now: u64, signal: str, o: Options) -> bool {
+    old.source != "deferred" && old.provider == o.provider && old.model == o.model && old.signal == signal &&
+        old.checked <= now && now < old.due && old.due - old.checked == old.judgment.seconds && accepted(old.judgment)
+}
+
+/// Preserve the old queue order even when the database returns a different order.
+priv fn retry_order(rows: Vec<Sample>, skipped: Vec<str>) -> Vec<u64> {
+    let queue: Vec<u64> = []
+    for run in skipped {
+        for i in 0..rows.len() {
+            if rows[i].run == run && !queue.contains(i) { queue.push(i) }
+        }
+    }
+    for i in 0..rows.len() {
+        if !queue.contains(i) { queue.push(i) }
+    }
+    queue
+}
+
+priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let prev: Vec<Report> = if o.record { previous(home) } else { [] }
+    let processes: Vec<str> = if o.at.is_empty() && !rows.is_empty() {
+        (capture("/bin/ps", ["-axww", "-o", "command="], 2) ?? "").lines()
+    } else { [] }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+    let results: Vec<Report> = []
+    let skipped: Vec<str> = []
+    for old in prev {
+        if old.source == "deferred" { skipped.push(old.run.clone()) }
+    }
+    let started = std.sys.Clock.now()
+    for index in retry_order(rows, skipped) {
+        let s = rows[index]
+        let code = diagnose(s)
+        if code.is_empty() && duplicate(s,rows) { code = "duplicate" }
+        let signal = code.clone()
+        let n = matches(s,processes)
+        let prior = ""
+        let silence: u64 = 0
+        let cached: Option<Report> = .None
+        let original_due = now
+        for p in prev {
+            if p.run == s.run {
+                if p.source == "deferred" && p.provider == o.provider && p.model == o.model && p.signal == signal {
+                    original_due = std.num.min(now, p.due)
+                }
+                prior = p.judgment.progress.clone()
+                silence = p.quiet
+                if reuse(p, now, signal, o) { cached = .Some(p.clone()) }
+                break
+            }
+        }
+        if cached is .Some(entry) {
+            let r = entry.clone()
+            r.observed = now
+            r.quiet = s.quiet
+            r.pending = s.pending
+            r.process_matches = n
+            results.push(move r)
+            continue
+        }
+        let e = Evidence {
+            task: s.name.clone(), role: s.role.clone(), signal: signal.clone(), quiet_seconds: s.quiet,
+            pending_commands: s.pending, command_quiet_seconds: s.command_age,
+            consecutive_commands: s.repeats, process_matches: n, last_progress: prior,
+            last_quiet_seconds: silence, activity: s.activity.clone()
+        }
+        let source = o.provider.clone()
+        let j = local_decision(e)
+        if code == "waiting_input" || code == "handoff" {
+            source = "rule"
+        } else if std.sys.Clock.now() - started >= 7000000000 {
+            source = "deferred"
+        } else if decide(o,e) is .Some(answer) {
+            j = answer
+        } else {
+            source = "fallback"
+        }
+        let due = if source == "deferred" { original_due } else { now + j.seconds }
+        if code.is_empty() && j.confidence >= 0.85 && (j.progress == "blocked" || j.progress == "looping") {
+            code = "investigate"
+        }
+        let advice = match code {
+            "duplicate" => "Two related runs have identical pending commands. Check scope and ownership before doing anything."
+            "investigate" => "The model suspects a loop or blocker. Verify the last result before intervening."
+            _ => explain(code)
+        }
+        results.push(Report {
+            id: s.id.clone(), parent: s.parent.clone(), run: s.run.clone(), name: s.name.clone(), code: code, advice: advice,
+            quiet: s.quiet, pending: s.pending, process_matches: n, provider: o.provider.clone(), model: o.model.clone(),
+            source: source, judgment: j, observed: now, checked: now, due: due, signal: signal
+        })
+    }
+    results
+}
+
+test "slow adapters cannot starve the last worker while earlier workers keep coming due" {
+    for capacity in 1..=6 {
+        let rows: Vec<Sample> = []
+        let last: Vec<u64> = []
+        let due: Vec<u64> = []
+        for i in 0..6 {
+            let row = healthy_sample()
+            row.run = "run-$i"
+            rows.push(move row)
+            last.push(0)
+            due.push(0)
+        }
+        let skipped: Vec<str> = []
+        for tick in 1..=64 {
+            let queue = retry_order(rows, skipped)
+            assert queue.len() == 6
+            skipped.clear()
+            let used: u64 = 0
+            for i in queue {
+                if due[i] > tick { continue }
+                if used < capacity {
+                    used += 1
+                    last[i] = tick
+                    due[i] = tick + (if i % 2 == 0 { 1 } else { 21 })
+                } else {
+                    skipped.push(rows[i].run.clone())
+                }
+            }
+            for i in 0..6 {
+                assert tick - last[i] < (if i % 2 == 0 { 6 } else { 26 })
+            }
+        }
+    }
+}
+
+test "only pending commands under the same lead suggest duplicate work" {
+    let s = healthy_sample()
+    s.pending = 1
+    let other = s.clone()
+    other.run = "run-2"
+    let rows: Vec<Sample> = [s.clone(), other.clone()]
+    assert duplicate(s, rows)
+    other.parent = "unrelated"
+    assert !duplicate(s, [other.clone()])
+    other.parent = s.parent.clone()
+    other.pending = 0
+    assert !duplicate(s, [other.clone()])
+}

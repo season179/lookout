@@ -1,0 +1,93 @@
+namespace monitor
+
+/// Only constants and a validated UTC time enter this query. No transcript is executed.
+priv fn query(at: str) -> str {
+    let live = at.is_empty()
+    let clock = if live { "strftime('%Y-%m-%dT%H:%M:%fZ','now')" } else { "'$at'" }
+    let candidates = if live {
+        """
+        SELECT run_id FROM orchestration_v2_projection_runs WHERE status IN ('running','starting','preparing','queued','waiting')
+          UNION SELECT run_id FROM orchestration_v2_projection_turn_items
+          WHERE status IN ('pending','running','waiting') AND type='command_execution'
+        """
+    } else {
+        """
+        SELECT run_id FROM orchestration_v2_projection_runs,clock
+          WHERE requested_at<=ts AND (completed_at IS NULL OR completed_at>ts OR
+          EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
+             WHERE i.run_id=orchestration_v2_projection_runs.run_id AND i.type='command_execution' AND (i.updated_at>ts OR i.status IN ('pending','running','waiting'))))
+        """
+    }
+    """
+    WITH
+    clock(ts) AS (SELECT $clock),
+    candidates AS MATERIALIZED (
+      $candidates
+    ),
+    runs AS MATERIALIZED (
+     SELECT r.run_id, r.thread_id, c.ts, r.requested_at,
+            coalesce(r.completed_at <= c.ts,0) AS ended,
+            substr(t.title,1,140) AS name,
+            CASE WHEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
+                 THEN coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),'') ELSE '' END AS parent
+     FROM candidates q JOIN orchestration_v2_projection_runs r ON r.run_id=q.run_id
+     JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id CROSS JOIN clock c
+     WHERE r.requested_at <= c.ts AND (t.archived_at IS NULL OR t.archived_at>c.ts)
+           AND (t.deleted_at IS NULL OR t.deleted_at>c.ts)
+    ),
+    events AS MATERIALIZED (
+     SELECT i.run_id,i.ordinal,i.type,i.status,r.ts,
+        coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS started,
+        CASE WHEN i.status NOT IN ('running','pending','waiting')
+             THEN coalesce(json_extract(i.payload_json,'$.completedAt'),i.updated_at) END AS finished,
+        i.updated_at,
+        CASE WHEN i.type='command_execution' THEN substr(trim(json_extract(i.payload_json,'$.input')),1,1024) END AS cmd,
+        substr(json_extract(i.payload_json,'$.output'),-120) AS result,
+        CASE WHEN i.type='assistant_message' THEN lower(substr(trim(json_extract(i.payload_json,'$.text')),1,100)) END AS msg
+     FROM runs r CROSS JOIN orchestration_v2_projection_turn_items i ON i.run_id=r.run_id
+     WHERE i.type IN ('command_execution','assistant_message','file_change','dynamic_tool','tool_call','user_message','approval_request','user_input_request','reasoning')
+    ),
+    visible AS MATERIALIZED (
+     SELECT *, (finished IS NULL OR finished>ts) AS open,
+            CASE WHEN updated_at<=ts THEN updated_at ELSE started END AS seen
+     FROM events WHERE started<=ts
+    ),
+    summary AS (
+     SELECT run_id, max(seen) AS seen,
+       count(*) FILTER(WHERE type='command_execution' AND open) AS pending,
+       min(seen) FILTER(WHERE type='command_execution' AND open) AS cmd_seen,
+       max(type IN ('approval_request','user_input_request') AND open) AS blocked,
+       max(finished) FILTER(WHERE type='assistant_message' AND NOT open AND length(msg)>0) AS verdict
+     FROM visible GROUP BY run_id
+    ),
+    commands AS (
+     SELECT run_id,cmd,open,ordinal,row_number() OVER(PARTITION BY run_id ORDER BY ordinal DESC) AS n
+     FROM visible WHERE type='command_execution'
+    ),
+    last_cmd AS (
+     SELECT c.run_id,c.cmd,CASE WHEN EXISTS(SELECT 1 FROM visible v WHERE v.run_id=c.run_id AND v.ordinal>c.ordinal AND v.type IN ('file_change','user_message')) THEN 0 ELSE coalesce(min(x.n) FILTER(WHERE x.cmd IS NOT c.cmd)-1,count(*)) END AS repeats
+     FROM commands c JOIN commands x ON x.run_id=c.run_id AND x.n<=10
+     WHERE c.n=1 GROUP BY c.run_id
+    )
+    SELECT r.thread_id AS id,r.parent,r.run_id AS run,r.name,
+           coalesce((SELECT cmd FROM commands WHERE run_id=r.run_id AND open ORDER BY n DESC LIMIT 1),l.cmd,'') AS command,
+           coalesce((SELECT group_concat(note,' | ') FROM (
+             SELECT type || ' ' || CASE WHEN open THEN 'active'
+                    ELSE status || ' ' || coalesce(substr(result,1,120),msg,'') END AS note
+             FROM visible WHERE run_id=r.run_id AND type NOT IN ('reasoning','user_message')
+             ORDER BY ordinal DESC LIMIT 6
+           )),'') AS activity,
+           CASE WHEN r.ended AND s.verdict IS NOT NULL THEN 'reported'
+              ELSE '' END AS outcome,
+           CASE WHEN r.parent='' THEN 'lead' ELSE 'worker' END AS role,
+           max(0,unixepoch(r.ts)-unixepoch(r.requested_at)) AS age,
+           max(0,unixepoch(r.ts)-unixepoch(coalesce(s.seen,r.requested_at))) AS quiet,
+           coalesce(unixepoch(r.ts)-unixepoch(s.cmd_seen),0) AS command_age,
+           coalesce(l.repeats,0) AS repeats,coalesce(s.pending,0) AS pending,
+           coalesce(unixepoch(r.ts)-unixepoch(s.verdict),0) AS verdict_age,
+           coalesce(s.blocked,0) AS blocked,1-r.ended AS running
+    FROM runs r LEFT JOIN summary s ON r.run_id=s.run_id LEFT JOIN last_cmd l ON l.run_id=r.run_id
+    WHERE NOT r.ended OR (r.parent<>'' AND s.pending>0)
+    ORDER BY id,run;
+    """
+}

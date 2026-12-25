@@ -1,0 +1,67 @@
+namespace lookout
+
+priv fn problem(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+    1
+}
+
+priv fn valid(items: Vec<Item>) -> bool {
+    let names: Set<str> = Set.new()
+    for item in items {
+        if item.name.is_empty() || !names.insert(item.name.clone()) { return false }
+        if item.status != "ok" && item.status != "missing" && item.status != "unavailable" { return false }
+    }
+    true
+}
+
+priv fn valid_home(home: str) -> bool {
+    home.starts_with("/") && !home.ends_with("/") && !home.contains("//") &&
+        !home.contains("/./") && !home.contains("/../") && !home.ends_with("/.") && !home.ends_with("/..")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let simulation = args.len() > 0 && args[0] == "--simulate"
+    let start: u64 = if simulation { 2 } else { 1 }
+    if args.len() < start || args.len() > start + 1 || (!simulation && args[0] != "--sample") {
+        return problem("Usage: lookout-disk --sample [PREVIOUS.json] | --simulate INPUT.json [PREVIOUS.json]")
+    }
+    let prev: Option<Report> = .None
+    if args.len() > start {
+        let raw = std.sys.Fs.read_text(args[start]) ?? ""
+        let .Ok(p) = try std.json.decode<Report>(raw) else { return problem("Invalid previous disk report") }
+        if p.scanned > p.now || p.level != pressure(p.free) { return problem("Inconsistent previous disk report") }
+        let names: Set<str> = Set.new()
+        for r in p.items {
+            if r.name.is_empty() || !names.insert(r.name.clone()) ||
+                (r.status != "ok" && r.status != "missing" && r.status != "unavailable") {
+                return problem("Invalid previous inventory")
+            }
+        }
+        prev = .Some(move p)
+    }
+    let report = if simulation {
+        let raw = std.sys.Fs.read_text(args[1]) ?? ""
+        let .Ok(input) = try std.json.decode<Input>(raw) else { return problem("Invalid simulated sample") }
+        if !valid(input.items) { return problem("Invalid inventory") }
+        let r = plan(input.now, input.free, prev)
+        finish(mut r, input.items, prev)
+        r
+    } else {
+        let .Some(home) = std.sys.Env.var("HOME") else { return problem("No HOME") }
+        if !valid_home(home) { return problem("Invalid HOME") }
+        let .Ok(info) = try std.sys.Fs.lstat(home) else { return problem("Invalid HOME") }
+        if info.kind != .Dir { return problem("Invalid HOME") }
+        let .Some(free) = capacity() else { return problem("Could not measure free space") }
+        let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+        let r = plan(now, free, prev)
+        if r.scan {
+            let items = inventory(home)
+            if !valid(items) { return problem("Invalid live inventory") }
+            finish(mut r, items, prev)
+        }
+        r
+    }
+    std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+    0
+}
