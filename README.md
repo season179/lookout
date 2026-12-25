@@ -10,6 +10,32 @@ lookout --json      # Both snapshots with freshness flags
 lookout scan        # Take the next disk sample now, using the usual inventory rules
 ```
 
+## Menu bar
+
+Click the binoculars to see which T3 tasks Lookout is watching, when it last scanned and when Nace Drex last answered. The menu reads the local worker report every five seconds. Opening it makes no network requests.
+
+Each task shows its T3 title, the latest progress estimate or reason to check it, and how recently T3 recorded activity. This includes lead threads and their workers. A task may stay visible after reporting a result if commands are still open. The menu lists up to 200 tasks, puts those needing attention first and counts any remaining tasks.
+
+Each task shows the interval Drex chose and the time remaining. For example, **Drex chose 75s · in 42s** means 33 seconds have passed since the assessment. The interval can change with every answer. **Drex intervals** groups current tasks by their chosen interval, shortest first. It excludes local decisions, retries and deferred checks.
+
+Lookout picks up due tasks on the next 15-second scan. A change in the task's warning can bring the check forward. Local rules handle requests for input and handoffs without asking Drex. If a request fails, the menu shows when Lookout will retry.
+
+- An open command is one T3 has yet to mark finished. A long test run can have several.
+- Drex may have too little evidence to judge progress. The next assessment can change that estimate.
+- A request for input, a repeated command or a long pause can flag a task for review. Check the task in T3 before intervening.
+
+| Binoculars | Meaning |
+| --- | --- |
+| Filled | At least one task is using a Drex answer and none are using fallback. Lookout can reuse an answer for up to 315 seconds. |
+| Outline | The scan is fresh, but no task is using a Drex answer. Open the menu to see why. |
+| Warning triangle | At least one task is using local rules because a Drex request failed. This takes priority over filled binoculars. |
+| Clock | The report is stale. Lookout expects a new scan within a minute. |
+| X | The report is missing, unreadable, invalid or dated in the future. |
+
+The last answer time reflects the most recent Drex decision the menu has seen since it started. It stays visible when no workers are active. Local checks run on every scan, even when Drex supplies the decision.
+
+With the Xcode command line tools installed, run `./menu-bar/service.sh start` once to build the icon and start it at login. **Quit Lookout Menu** hides it until the next login or start. Use `./menu-bar/service.sh stop` to disable it, then start again to install a new build. The worker and disk jobs run independently. Run `./menu-bar/verify.sh` to check the menu without changing the installed jobs.
+
 ## Disk
 
 The disk job samples the Data volume every five minutes while the Mac is awake. It runs an inventory on the first sample, after 24 hours, on a sudden drop or on entry into a worse pressure level. A scan resets the 24-hour timer. The first inventory establishes a baseline.
