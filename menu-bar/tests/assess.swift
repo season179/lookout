@@ -197,6 +197,8 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         checkMenu("attention", look(mixed).tasks.filter(\.needsAttention).map(\.title), ["Ask", "Review", "Handoff", "Offline", "Same (2)", "Loop"])
         checkMenu("equal titles keep their numbers when urgency changes",
                   tasks(look([task("Same", code: "quiet", run: "a"), task("Same", run: "b")])).map { String($0.prefix(8)) }, ["Same (1)", "Same (2)"])
+        let numbered = look([task("Same", run: "b"), task("Same (1)"), task("Same", run: "a")])
+        checkMenu("generated numbers skip existing titles", numbered.tasks.map(\.title), ["Same (2)", "Same (3)", "Same (1)"])
 
         // Every code and Drex estimate has its own words. An unknown one never reads as progress.
         func state(_ row: [String: Any]) -> String { look([row]).tasks.first?.state(now: now) ?? "" }

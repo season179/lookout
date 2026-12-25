@@ -160,8 +160,13 @@ private func ordered(_ rows: [Row]) -> [MonitoredTask] {
     for index in tasks.indices {
         let title = tasks[index].title
         guard uses[title, default: 1] > 1 else { continue }
-        numbers[title, default: 0] += 1
-        tasks[index].title = "\(title) (\(numbers[title, default: 1]))"
+        // A real title may already include a number. Reserve those names too.
+        var number = numbers[title, default: 0]
+        repeat {
+            number += 1
+            tasks[index].title = "\(title) (\(number))"
+        } while uses[tasks[index].title] != nil
+        numbers[title] = number
     }
     func rank(_ entry: (offset: Int, element: MonitoredTask)) -> (Int, Int, Int) {
         (entry.element.urgency, entry.element.isWorker ? 1 : 0, entry.offset)
