@@ -5,21 +5,37 @@ namespace monitor
 priv fn guarded(text: str, shown: str) -> str {
     // Match a delimiter next to the name after removing quotes. A later colon in prose is unrelated.
     let long = "[a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-]*"
-    let address = ""
-    for scheme in ["postgres://", "postgresql://", "mysql://", "mongodb://", "mongodb+srv://", "redis://", "rediss://"] {
-        // A password in an address sits before the first space.
-        address.push(" OR (instr(z,'$scheme')>0 AND substr(z,instr(z,'$scheme'),instr(substr(z,instr(z,'$scheme')),' ')) GLOB '*://*:*@*')")
-    }
+    // Check each URL separately, including repeated schemes. Split only a JSON-quoted
+    // string so that punctuation inside the evidence cannot create SQL or malformed JSON.
     """
     (SELECT CASE WHEN y GLOB '*-----begin *' OR y GLOB '*[^a-z0-9]sk-$long' OR y GLOB '*[^a-z0-9]sk_live_*' OR y GLOB '*[^a-z0-9]sk_test_*'
         OR y GLOB '*gh[pousr]_$long' OR y GLOB '*github_pat_*' OR y GLOB '*glpat-*' OR y GLOB '*npm_$long' OR y GLOB '*xox[abprs]-*'
-        OR y GLOB '*akia$long' OR y GLOB '*aiza$long' OR y GLOB '*eyj$long'$address
-        OR z GLOB '*authorization: basic *' OR z GLOB '*authorization: bearer *' OR z GLOB '*authorization: token *'
-        OR z GLOB '*bearer $long' OR z GLOB '*--password *' OR z GLOB '*--token *' OR z GLOB '*--api-key *'
+        OR y GLOB '*akia$long' OR y GLOB '*aiza$long' OR y GLOB '*[^a-z0-9_]eyj$long.*'
+        OR (z GLOB '*://*:*@*' AND EXISTS(
+          SELECT 1 FROM json_each(replace(json_array(z),' ','","')) WHERE value GLOB '*://*:*@*'))
+        OR z GLOB '*authorization:*' OR z GLOB '*authorization :*'
+        OR (z GLOB '*bearer $long' AND EXISTS(
+          SELECT 1 FROM (SELECT value,lead(value) OVER (ORDER BY key) AS value_next FROM json_each(replace(json_array(z),' ','","'))) w
+          WHERE w.value='bearer' AND (length(w.value_next)>=18 OR w.value_next GLOB '*[0-9+/_=.-]*')))
+        OR z GLOB '*--password *' OR z GLOB '*--token *' OR z GLOB '*--api-key *'
         OR EXISTS(SELECT 1 FROM names WHERE instr(z,n)>0 AND (z GLOB '*'||n||'[=:]*' OR z GLOB '*'||n||' [=:]*'))
       THEN '[withheld: possible credential]' ELSE $shown END
      FROM (SELECT x,y,replace(replace(y,char(34),''),char(39),'') AS z
        FROM (SELECT x,' '||replace(replace(replace(replace(lower(x),char(92),''),char(10),' '),char(13),' '),char(9),' ')||' ' AS y FROM (SELECT $text AS x))))
+    """
+}
+
+/// T3 registers a wait by default. A cancellation releases only the named tasks in this run.
+priv fn registered(run: str) -> str {
+    """
+    EXISTS(SELECT 1 FROM (
+      SELECT coalesce(json_extract(b.payload_json,'$.input.waiting'),1) AS waiting,
+             row_number() OVER (PARTITION BY task.value ORDER BY b.ordinal DESC) AS pos
+      FROM orchestration_v2_projection_turn_items b JOIN json_each(b.payload_json,'$.input.taskIds') task
+      WHERE b.run_id=$run AND b.type='dynamic_tool' AND b.status='completed'
+        AND json_extract(b.payload_json,'$.toolName') LIKE '%background_wait'
+        AND coalesce(json_extract(b.payload_json,'$.completedAt'),b.updated_at)<=(SELECT ts FROM clock)
+    ) WHERE pos=1 AND waiting)
     """
 }
 
@@ -62,6 +78,8 @@ priv fn query(at: str) -> str {
     let refusal = guarded("substr(json_extract(i.payload_json,'$.output'),1,600)", "substr(x,1,120)")
     let earlier = guarded("substr(trim(json_extract(i.payload_json,'$.text')),1,600)", "substr(x,1,240)")
     let remark = guarded("substr(v.msg,1,600)", "substr(x,1,100)")
+    let worker_wait = registered("r.run_id")
+    let message_wait = registered("m.run_id")
     """
     WITH
     names(n) AS (VALUES ('password'),('passwd'),('secret'),('token'),('apikey'),('api_key'),('api-key'),('access_key'),('access-key'),
@@ -88,8 +106,8 @@ priv fn query(at: str) -> str {
        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=c.ts)
        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items o WHERE o.thread_id=r.thread_id AND o.type IN ('command_execution','dynamic_tool','subagent')
          AND coalesce(json_extract(o.payload_json,'$.startedAt'),o.updated_at)<=c.ts
-         AND (o.status IN ('pending','running','waiting') OR json_extract(o.payload_json,'$.completedAt')>c.ts
-           OR (o.type='dynamic_tool' AND json_extract(o.payload_json,'$.toolName') LIKE '%background_wait' AND json_extract(o.payload_json,'$.startedAt')>=json_extract(i.payload_json,'$.startedAt'))))
+         AND (o.status IN ('pending','running','waiting') OR json_extract(o.payload_json,'$.completedAt')>c.ts))
+       AND NOT $worker_wait
     ),
     runs AS MATERIALIZED (
      SELECT r.run_id, r.thread_id, r.ordinal, c.ts, c.ten_ago, c.minute_ago, r.requested_at,
@@ -135,7 +153,7 @@ priv fn query(at: str) -> str {
         i.updated_at,
         CASE WHEN i.type='command_execution' THEN substr(trim(json_extract(i.payload_json,'$.input')),1,1024) END AS cmd,
         CASE WHEN i.type='command_execution' THEN json_extract(i.payload_json,'$.exitCode') END AS code,
-        CASE WHEN i.type='command_execution' THEN length(json_extract(i.payload_json,'$.output'))||' '||substr(json_extract(i.payload_json,'$.output'),-240) END AS output,
+        CASE WHEN i.type='command_execution' THEN hex(sha3(coalesce(json_extract(i.payload_json,'$.output'),''),256)) END AS output,
         CASE WHEN i.type='assistant_message' THEN lower(trim(json_extract(i.payload_json,'$.text'),' *#_>'||char(9,10,13))) END AS msg,
         json_extract(i.payload_json,'$.phase') AS phase
      FROM runs r CROSS JOIN orchestration_v2_projection_turn_items i ON i.run_id=r.run_id
@@ -180,10 +198,11 @@ priv fn query(at: str) -> str {
          OR ends GLOB '*when it finish*' OR ends GLOB '*when they finish*' OR ends GLOB '* continues.*' OR ends GLOB '* continue.*'
          OR ends GLOB '*in the background*' OR ends GLOB '* so far*'
          OR substr(msg,-140) GLOB '*started *run.' OR substr(msg,-140) GLOB '*started *tests.'
-         OR ends GLOB '*awaiting *' OR ends GLOB '*wait for *' OR head GLOB 'launched *' OR ends GLOB '*kicked off *'
-         OR EXISTS(SELECT 1 FROM visible v JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item WHERE v.run_id=m.run_id
-              AND v.type='dynamic_tool' AND json_extract(i.payload_json,'$.toolName') LIKE '%background_wait') AS interim,
-       ends GLOB '*not block*' OR ends GLOB '*n''t block*' OR ends GLOB '*n’t block*' OR ends GLOB '*not affect*' AS harmless,
+         OR ends GLOB '*awaiting *' OR ends GLOB '*wait for *' OR head GLOB 'launched *' OR head GLOB 'i launched *'
+         OR head GLOB 'started *' OR head GLOB 'i started *' OR ends GLOB '*kicked off *'
+         OR $message_wait AS interim,
+       ends GLOB '*not block*' OR ends GLOB '*n''t block*' OR ends GLOB '*n’t block*' OR ends GLOB '*not affect*'
+         OR ends GLOB '*non-block*' OR ends GLOB '*nonblock*' AS harmless,
        ends GLOB '* now[ .,:]*' OR ends GLOB '* now running*' OR ends GLOB '*i am *ing *' OR ends GLOB '*i''m *ing *' OR ends GLOB '*i’m *ing *'
          OR ends GLOB '*next i *' OR ends GLOB '*next, i *' AS busy
      FROM (SELECT *,substr(msg,1,600)||' ' AS head,substr(msg,1,600)||' '||substr(msg,-600)||' ' AS ends
@@ -192,13 +211,13 @@ priv fn query(at: str) -> str {
     results AS (
      SELECT m.run_id,max(m.finished) AS finished FROM messages m
      WHERE CASE WHEN m.ended THEN m.verdict OR (NOT m.interim AND m.phase IS NOT 'commentary')
-                ELSE (m.verdict OR m.phase='final_answer') AND (NOT m.interim OR (m.verdict AND m.harmless)) AND NOT m.busy END
+                ELSE (m.verdict AND m.harmless) OR ((m.verdict OR m.phase='final_answer') AND NOT m.interim AND NOT m.busy) END
        AND NOT EXISTS(SELECT 1 FROM visible v WHERE v.run_id=m.run_id AND v.started>m.started AND v.type NOT IN ('assistant_message','reasoning'))
      GROUP BY m.run_id
     ),
     commands AS (
      SELECT run_id,cmd,open,ordinal,item,status,code,started,finished,
-       CASE WHEN open THEN NULL WHEN status='completed' AND coalesce(code,0)=0 THEN 'ok '||coalesce(output,'') ELSE 'failed '||coalesce(output,'') END AS outcome,
+       CASE WHEN open THEN NULL WHEN status='completed' AND coalesce(code,0)=0 THEN 'ok '||coalesce(output,'') ELSE 'failed '||coalesce(code,'?')||' '||coalesce(output,'') END AS outcome,
        row_number() OVER(PARTITION BY run_id ORDER BY ordinal DESC) AS n
      FROM visible WHERE type='command_execution'
     ),
@@ -301,7 +320,7 @@ priv fn query(at: str) -> str {
            coalesce(s.blocked,0) AS blocked,
            max(0,coalesce(unixepoch(r.ts)-unixepoch(s.asked),0)) AS approval_age,
              (SELECT count(*) FROM orchestration_v2_projection_turn_items i WHERE i.thread_id=r.thread_id AND i.type='approval_request'
-               AND json_extract(i.payload_json,'$.startedAt')>=r.ten_ago AND json_extract(i.payload_json,'$.startedAt')<=r.ts) AS approvals,
+               AND coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) BETWEEN r.ten_ago AND r.ts) AS approvals,
            r.started OR coalesce(s.worked,0) AS started,
            NOT r.started AND NOT coalesce(s.worked,0) AND r.provider IN (SELECT provider FROM limits) IS 1 AS quota,
            coalesce((SELECT max(0,unixepoch(r.ts)-unixepoch(p.completed_at)) FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL)),0) AS unclosed,

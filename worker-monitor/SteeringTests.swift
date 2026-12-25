@@ -217,7 +217,7 @@ struct SteeringTests {
         expect(w.sent.count == 2, "progress stopped")
         // More output from the same command is not a new step for work that should stop. For silence, it is progress.
         for code in workerFirst {
-            let w = World(), extra = ["enough", "scope", "overbuild"].contains(code)
+            let w = World(), extra = ["enough", "scope", "overbuild", "investigate"].contains(code)
             let output = { [w.row(code, "w1", ["event": "command_execution:7:active@\(w.iso())"])] }
             await w.scan(output())
             await w.pass(105, output)

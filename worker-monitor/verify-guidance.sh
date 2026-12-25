@@ -102,14 +102,29 @@ claims() {
   thread "$1" root 07:00:00 project-3; run "$1" 1 07:00:00 07:00:01 '' running
   cmd "$1" 1 running 07:20:00 '' "make $1" 'step 9' 07:24:50; msg "$1" 2 07:24:00 "$2"
 }
-# assigned ID ITEM_STATUS CHILD_STATUS TEXT: a lead's delegation to a worker whose run ended at 07:20.
-assigned() {
+# delegated ID ITEM_STATUS: a lead that assigned a task to worker ID at 07:10.
+delegated() {
   closed=; [ "$2" = running ] || closed=07:20:05
   thread "$1-lead" '' 07:00:00 project-3; run "$1-lead" 1 07:00:00 07:00:01 '' running
   item "$1-lead" 1 subagent "$2" 07:10:00 "$closed" "{\"childThreadId\":\"$1\",\"origin\":\"app_owned\",\"title\":\"$1\",\"prompt\":\"PRIVATE-task\"}"
   msg "$1-lead" 2 07:24:50 working
-  thread "$1" "$1-lead" 07:10:00 project-3; run "$1" 1 07:10:00 07:10:01 07:20:00 "$3"
+  thread "$1" "$1-lead" 07:10:00 project-3
+}
+# assigned ID ITEM_STATUS CHILD_STATUS TEXT: a worker whose only run ended at 07:20.
+assigned() {
+  delegated "$1" "$2"; run "$1" 1 07:10:00 07:10:01 07:20:00 "$3"
   msg "$1" 1 07:19:50 "$4"
+}
+# awaits ID ORDINAL TIME RUN_ORDINAL: the worker asked T3 to wake it when its background work ends.
+awaits() {
+  item "$1" "$2" dynamic_tool completed "$3" "$3" \
+    '{"toolName":"mcp__t3-code__t3_background_wait","input":{"taskIds":["b1"],"waiting":true}}' '' "$4"
+}
+# woken ID CHILD_STATUS TEXT: a worker that waited in its first run, then ended its second at 07:20.
+woken() {
+  delegated "$1" running; run "$1" 1 07:10:00 07:10:01 07:14:00 completed; awaits "$1" 1 07:13:50 1
+  msg "$1" 2 07:13:55 'I will report when the suite ends.'
+  run "$1" 2 07:15:00 07:15:01 07:20:00 "$2"; msg "$1" 3 07:19:50 "$3" 2
 }
 # reconciled ID COUNT: how many reports about this assignment, on its worker or its lead, ask to reconcile it.
 reconciled() {
@@ -153,6 +168,10 @@ db=$tmp/rules.sqlite label='rule fixture'
   approve spread 1 completed 07:05:00 07:05:05; approve spread 2 completed 07:19:00 07:19:05; approve spread 3 completed 07:22:00 07:22:05
   approve pending 1 completed 07:16:00 07:16:05; approve pending 2 completed 07:19:00 07:19:05; approve pending 3 waiting 07:22:00 ''
 
+  # T3 may omit the start time of a request.
+  thread undated root 07:00:00; run undated 1 07:00:00 07:00:01 '' running; msg undated 9 07:24:50 working
+  for n in 1 2 3; do approve undated $n completed 07:2$n:00 07:2$n:05; done
+  echo "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_remove(payload_json,'\$.startedAt') WHERE thread_id='undated' AND type='approval_request';"
   # Two approvals in one run and one in the next are the same friction.
   thread split root 07:00:00; run split 1 07:16:00 07:16:01 07:20:00 completed; run split 2 07:21:00 07:21:01 '' running
   approve split 1 completed 07:17:00 07:17:05; approve split 2 completed 07:18:00 07:18:05
@@ -165,6 +184,9 @@ db=$tmp/rules.sqlite label='rule fixture'
   claims says-pending 'Verdict: PASS, pending command does not block.'
   claims says-twice 'Nothing is pending in the diff. Verdict: PASS. No questions are pending.'
   claims says-running 'Verdict: PASS. The full suite is still running in the background and does not block this verdict.'
+  claims says-nonblocking 'Verdict: PASS. Background suite is still running (non-blocking).'
+  claims says-merge 'Verdict: PASS. Ready to merge now. The full suite does not block.'
+  claims says-handing 'Verdict: PASS. I am handing this back; full suite does not block.'
   claims later 'Verdict will follow once the tests finish.'
   claims undecided 'Verdict: pending. Waiting for the full suite.'
   claims phase 'Pass 1 is done. Running pass 2 now.'
@@ -186,14 +208,33 @@ db=$tmp/rules.sqlite label='rule fixture'
 
   # Ended its turn with a command still open, but without a result.
   assigned launched running completed 'Launched the full suite (task 42); awaiting completion notification.'
-  cmd launched 0 running 07:12:00 '' 'make launched' 'step 9' 07:24:50
+  assigned i-launched running completed 'I launched the full suite (task 42).'
+  assigned started running completed 'Started the full suite (task 42).'
+  for id in launched i-launched started; do cmd $id 0 running 07:12:00 '' "make $id" 'step 9' 07:24:50; done
+  # A wait counts only for the run that registered it.
+  woken woke-done completed 'Verdict: PASS. No findings.'; woken woke-broke failed 'The provider stopped.'
+  assigned registered running completed 'The suite has 40 files.'; awaits registered 0 07:19:40 1
+  # A cancellation can release one task while a second task is still awaited.
+  for id in cancelled partial; do
+    delegated "$id" running; run "$id" 1 07:10:00 07:10:01 07:20:00 completed
+    item "$id" 1 dynamic_tool completed 07:17:00 07:17:01 \
+      '{"toolName":"t3_background_wait","input":{"taskIds":["b1","b2"]}}'
+    item "$id" 2 dynamic_tool completed 07:18:00 07:18:01 \
+      '{"toolName":"t3_background_wait","input":{"taskIds":["b1"],"waiting":false}}'
+    msg "$id" 4 07:19:50 'The suite passed.'
+  done
+  item cancelled 3 dynamic_tool completed 07:19:00 07:19:01 \
+    '{"toolName":"t3_background_wait","input":{"taskIds":["b2"],"waiting":false}}'
 
   # Both edits and changing results break a repeated-command streak.
-  for id in edited told-again looped improving; do
+  footer=$(printf 'coverage line %.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25)
+  for id in edited told-again looped improving footer; do
     thread $id root 07:00:00 project-3; run $id 1 07:00:00 07:00:01 '' running
-    cmd $id 1 failed 07:23:00 07:23:10 "test $id" 'Tests: 3 failed, 925 passed'
+    result='Tests: 3 failed, 925 passed'; [ $id != footer ] || result="$result $footer"
+    cmd $id 1 failed 07:23:00 07:23:10 "test $id" "$result"
     result='Tests: 3 failed, 925 passed'
-    [ "$id" != improving ] || result='Tests: 1 failed, 927 passed'
+    case $id in improving|footer) result='Tests: 1 failed, 927 passed' ;; esac
+    [ $id != footer ] || result="$result $footer"
     cmd $id 3 failed 07:23:40 07:23:50 "test $id" "$result"
     cmd $id 5 running 07:24:40 '' "test $id" ''
   done
@@ -232,15 +273,16 @@ want twice ''
 want spread ''
 want pending waiting_input
 want split permissions
-for id in says-pass says-bold says-pending says-twice says-running; do want $id handoff; done
-want launched ''
+want undated permissions
+for id in says-pass says-bold says-pending says-twice says-running says-nonblocking says-merge says-handing; do want $id handoff; done
+for id in launched i-launched started; do want $id ''; done
 for id in later undecided phase tally digging planning; do want $id ''; done
-for id in done broke; do reconciled $id 1; done
-for id in closed parked resumed leftover; do reconciled $id 0; done
+for id in done broke woke-done woke-broke cancelled; do reconciled $id 1; done
+for id in closed parked resumed leftover registered partial; do reconciled $id 0; done
 want leftover handoff
 want rerunning check_command
 want verdict handoff; advised verdict
-want edited ''; want told-again ''; want improving ''; want looped repeat
+want edited ''; want told-again ''; want improving ''; want footer ''; want looped repeat
 want stalled slow; advised stalled
 want chatty ''
 want unknown check_command
@@ -310,7 +352,15 @@ labels='scope overbuild enough delegation review_scope risk'
   busy steered; ask steered 3 -4 steer 'PRIVATE-new-direction'; msg steered 4 -3 PRIVATE-work-after
   busy hostile; ask hostile 3 -4 steer "\$(touch $tmp/pwned) \`touch $tmp/pwned\` '; DROP TABLE orchestration_v2_projection_runs;-- 审查"
   # Ordinary words about credentials stay readable. Values that look like credentials do not.
-  for id in plain header field cut pem; do busy $id; done
+  for id in plain bearer parser header apikey authorization jwt urls field cut pem; do busy $id; done
+  ask bearer 3 -4 steer 'Fix the bearer authentication flow in Transport.swift'
+  ask bearer 4 -4 steer 'Check bearer handling and expiry in OAuth'
+  ask bearer 5 -4 steer 'Verify bearer credentials validation'
+  ask parser 3 -4 steer 'Refactor keyjson_helper_v2 parser'
+  ask apikey 3 -4 steer 'Header Authorization: ApiKey supersecret99999999'
+  ask authorization 3 -4 steer 'Header Authorization: Bearer supersecret99999999'
+  ask jwt 3 -4 steer 'Use eyJhbGciOiJIUzI1NiJ9.eyJzdXBlcnNlY3JldCI6MX0.EXAMPLE_supersecret99999999 here'
+  ask urls 3 -4 steer 'Compare postgres://localhost/dev with postgres://admin:supersecret9999@prod/db'
   ask plain 3 -4 steer 'Review the OAuth \"token\" handling in Transport.swift: check expiry'
   ask plain 4 -4 steer 'Rename the \"secret\" and \"password\" labels in Form.swift: use sentence case'
   ask header 3 -4 steer 'Header X-API-Key: supersecret99999999'
@@ -345,7 +395,9 @@ told steered direction PRIVATE-new-direction
 told hostile direction 审查
 told plain direction Transport.swift
 told plain direction Form.swift
-for id in header field cut pem; do same "$id credential in evidence" "$(grep -c supersecret "$tmp/evidence.$id")" 0; done
+for text in 'Fix the bearer' 'Check bearer' 'Verify bearer'; do told bearer direction "$text"; done
+told parser direction keyjson_helper_v2
+for id in header apikey authorization jwt urls field cut pem; do same "$id credential in evidence" "$(grep -c supersecret "$tmp/evidence.$id")" 0; done
 if [ ! -e "$tmp/pwned" ]; then pass; else fail "$label: an instruction ran as a shell command"; fi
 same 'long evidence is valid JSON' "$(evidence long 'json_valid(e)')" 1
 size=$(wc -c <"$tmp/evidence.long" 2>/dev/null | tr -d ' ')

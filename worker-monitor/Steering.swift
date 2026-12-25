@@ -542,7 +542,7 @@ struct Steering {
     /// The run's latest step. The scanner stamps an open command with the time of its last output. That output is
     /// progress for a run that seemed silent, but not for one that should stop or change what it is doing.
     private func step(_ row: Row, _ rule: Rule) -> String {
-        rule.family == "scope" ? row.event.replacing(#/^(command_execution:\d+:active)@.*$/#) { $0.output.1 } : row.event
+        rule.family == "scope" || rule.code == "investigate" ? row.event.replacing(#/^(command_execution:\d+:active)@.*$/#) { $0.output.1 } : row.event
     }
 
     /// Notes progress on a known issue, and forgets it once the same signal can only mean a new one.
