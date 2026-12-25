@@ -18,12 +18,7 @@ enum Health: String, CaseIterable {
     case unavailable
 }
 
-/// Who made a worker's current decision. The raw value is the menu wording.
-enum Decider: String, CaseIterable {
-    case drex = "Drex", fallback, rule, local, adapter = "other model", deferred
-}
-
-/// Drex's view of a worker. An unknown label counts as unclear, never as progress.
+/// Drex's view of a task. An unknown label counts as unclear, never as progress.
 enum Progress: String, CaseIterable {
     case advancing, waiting, looping, blocked, unclear
 }
@@ -32,19 +27,23 @@ enum Progress: String, CaseIterable {
 enum Signal: String, CaseIterable {
     case waitingInput = "waiting_input", investigate, handoff, repeated = "repeat", duplicate
     case checkCommand = "check_command", quiet, other
+}
 
-    var label: String {
-        switch self {
-        case .waitingInput: return "waiting for input"
-        case .investigate: return "may be stuck"
-        case .handoff: return "done, commands still open"
-        case .repeated: return "repeating a command"
-        case .duplicate: return "same command as another"
-        case .checkCommand: return "command silent 2+ min"
-        case .quiet: return "quiet 3+ min"
-        case .other: return "other"
-        }
-    }
+/// One T3 thread in a fresh scan.
+struct MonitoredTask: Equatable {
+    /// Safe to show. Equal titles are numbered.
+    var title: String
+    /// A subagent of another thread.
+    let isWorker: Bool
+    let signal: Signal?
+    /// Nil unless Drex made the current decision.
+    let progress: Progress?
+    /// Why Drex has no view. Nil when it has one.
+    let withoutDrex: String?
+    /// Commands that T3 has not marked as finished. They may no longer be running.
+    let openCommands: Int
+    let lastActive: Date
+    let checked: Date
 }
 
 struct Status: Equatable {
@@ -62,15 +61,16 @@ struct Status: Equatable {
     var model: String?
     /// The earliest due time. A deferred worker is always due.
     var nextDue: Date?
-    var deciders: [Decider: Int] = [:]
-    /// Drex answers only.
-    var progress: [Progress: Int] = [:]
-    var signals: [Signal: Int] = [:]
-    var pending = 0
+    /// Tasks that need attention come first.
+    var tasks: [MonitoredTask] = []
 }
 
 private struct Row: Decodable {
     struct Judgment: Decodable { let progress: String }
+    let name: String?
+    let parent: String?
+    let run: String?
+    let quiet: Int
     let model: String
     let code: String
     let pending: Int
@@ -81,15 +81,20 @@ private struct Row: Decodable {
     let observed: Int
     let checked: Int
 
-    var decider: Decider {
-        switch source {
-        case "drex": return .drex
-        case "fallback": return .fallback
-        case "rule": return .rule
-        case "local": return .local
-        case "deferred": return .deferred
-        default: return .adapter
+    var task: MonitoredTask {
+        func date(_ seconds: Int) -> Date { Date(timeIntervalSince1970: TimeInterval(seconds)) }
+        let withoutDrex: String? = switch source {
+        case "drex": nil
+        case "fallback" where provider == "drex": "Drex did not answer"
+        case "deferred" where provider == "drex": "Drex check delayed"
+        default: "Not checked by Drex"
         }
+        return MonitoredTask(
+            title: clean(name ?? ""), isWorker: !(parent ?? "").isEmpty,
+            signal: code.isEmpty ? nil : Signal(rawValue: code) ?? .other,
+            progress: source == "drex" ? Progress(rawValue: judgment.progress) ?? .unclear : nil,
+            withoutDrex: withoutDrex, openCommands: pending,
+            lastActive: date(observed - quiet), checked: date(checked))
     }
 
     /// Nil when the due time breaks the monitor's own limits.
@@ -119,7 +124,6 @@ func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? 
 
     func date(_ seconds: Int) -> Date { Date(timeIntervalSince1970: TimeInterval(seconds)) }
     func newest(_ rows: [Row]) -> Date? { rows.map(\.checked).max().map(date) }
-    func count<Key: Hashable>(_ keys: [Key]) -> [Key: Int] { keys.reduce(into: [:]) { $0[$1, default: 0] += 1 } }
     let answered = rows.filter { $0.source == "drex" }
     let failed = rows.filter { $0.source == "fallback" && $0.provider == "drex" }
     var status = Status(health: .stale, scanned: modified)
@@ -136,10 +140,7 @@ func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? 
     status.lastFallback = newest(failed)
     status.model = rows.first { $0.provider == "drex" }.map { printable($0.model) }
     status.nextDue = rows.compactMap(\.dueTime).min().map(date)
-    status.deciders = count(rows.map(\.decider))
-    status.progress = count(answered.map { Progress(rawValue: $0.judgment.progress) ?? .unclear })
-    status.signals = count(rows.filter { !$0.code.isEmpty }.map { Signal(rawValue: $0.code) ?? .other })
-    status.pending = rows.reduce(0) { $0 + $1.pending }
+    status.tasks = ordered(rows)
     if rows.isEmpty { status.health = .idle }
     else if !failed.isEmpty { status.health = .fallback }
     else if !answered.isEmpty { status.health = .drex }
@@ -148,7 +149,47 @@ func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? 
     return status
 }
 
-/// The model name is the only report text in the menu, so only a short plain name passes.
+/// A fixed order for equal reports, so that rows do not jump while the menu is open.
+private func ordered(_ rows: [Row]) -> [MonitoredTask] {
+    // Number equal titles by run first, so that a change of urgency does not renumber them.
+    var tasks = rows.map { (task: $0.task, run: $0.run ?? "") }
+        .sorted { ($0.task.title, $0.run) < ($1.task.title, $1.run) }
+        .map(\.task)
+    let uses = Dictionary(grouping: tasks, by: \.title).mapValues(\.count)
+    var numbers: [String: Int] = [:]
+    for index in tasks.indices {
+        let title = tasks[index].title
+        guard uses[title, default: 1] > 1 else { continue }
+        numbers[title, default: 0] += 1
+        tasks[index].title = "\(title) (\(numbers[title, default: 1]))"
+    }
+    func rank(_ entry: (offset: Int, element: MonitoredTask)) -> (Int, Int, Int) {
+        (entry.element.urgency, entry.element.isWorker ? 1 : 0, entry.offset)
+    }
+    return tasks.enumerated().sorted { rank($0) < rank($1) }.map(\.element)
+}
+
+/// Makes a task name safe for one line of the menu. Names can come from anywhere.
+private func clean(_ name: String) -> String {
+    let limit = 140
+    var kept = String.UnicodeScalarView()
+    for scalar in name.unicodeScalars {
+        // These two join emoji. Every other invisible or direction-changing character goes.
+        let joiner = scalar.value == 0x200D || scalar.value == 0xFE0F
+        switch scalar.properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator, .spaceSeparator: kept.append(" ")
+        case .format, .privateUse, .surrogate, .unassigned: if joiner { kept.append(scalar) }
+        default: if joiner || !scalar.properties.isDefaultIgnorableCodePoint { kept.append(scalar) }
+        }
+    }
+    let words = String(kept).split(separator: " ").joined(separator: " ")
+    guard words.unicodeScalars.contains(where: { ![0x20, 0x200D, 0xFE0F, 0x2800].contains($0.value) })
+    else { return "Untitled task" }
+    guard words.unicodeScalars.count > limit else { return words }
+    return String(String.UnicodeScalarView(words.unicodeScalars.prefix(limit))) + "…"
+}
+
+/// Only a short plain model name passes.
 private func printable(_ model: String) -> String {
     let plain = model.utf8.allSatisfy { byte in
         switch byte {
@@ -164,7 +205,7 @@ private func valid(_ row: Row, latest: Date) -> Bool {
     let times = 1...253_402_300_799
     guard times.contains(row.checked), times.contains(row.observed),
           row.checked <= row.observed, row.observed - row.checked <= longestReuse,
-          (0...1_000_000).contains(row.pending),
+          (0...1_000_000).contains(row.pending), (0...times.upperBound).contains(row.quiet),
           TimeInterval(row.observed) <= latest.timeIntervalSince1970
     else { return false }
     switch row.source {
@@ -181,7 +222,7 @@ extension Status {
     var headline: String {
         switch health {
         case .drex: return "Using Nace Drex decisions"
-        case .idle: return "Watching, no active workers"
+        case .idle: return "Watching, no active tasks"
         case .waiting: return "Watching, no Drex answers in use"
         case .local: return "Watching without Drex"
         case .fallback:
@@ -190,7 +231,7 @@ extension Status {
             }
             return lastDrex > lastFallback
                 ? "Drex answered again after a fallback"
-                : "Drex answered for some workers"
+                : "Drex answered for some tasks"
         case .stale: return "Worker monitor has not updated recently"
         case .unavailable: return "Worker monitor status unavailable"
         }
@@ -200,46 +241,105 @@ extension Status {
     func summary(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
         let scan = scanned.map { stamp($0, now: now, timeZone: timeZone, locale: locale) } ?? "unknown"
         guard let workers, workers > 0 else { return "Last scan: " + scan }
-        return "\(workers) \(workers == 1 ? "worker" : "workers"), last scan: " + scan
+        return "\(count(workers, "task")), last scan: " + scan
     }
 
-    /// The menu below the summary. The number of lines has a fixed limit, whatever the report holds.
-    func sections(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> [Section] {
+    func decisions(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> [Line] {
         func time(_ date: Date) -> String { stamp(date, now: now, timeZone: timeZone, locale: locale) }
-        var decisions: [Line] = []
-        if let model { decisions.append(Line("Drex model", model)) }
-        else if health == .idle { decisions.append(Line("Drex model", "Unknown while idle")) }
-        decisions.append(Line("Last Drex answer", lastDrex.map(time) ?? "None since this icon started"))
-        if let lastFallback { decisions.append(Line("Last Drex failure", time(lastFallback))) }
-        if let nextDue { decisions.append(Line("Next decision", nextDue <= now ? "Due now" : time(nextDue))) }
-        decisions += list("By source", Decider.allCases.map { ($0.rawValue, deciders[$0] ?? 0) }, perLine: 3)
-        guard workers != nil else { return [Section(title: "Decisions", lines: decisions)] }
+        var lines: [Line] = []
+        if let model { lines.append(Line("Drex model", model)) }
+        else if health == .idle { lines.append(Line("Drex model", "Unknown while idle")) }
+        lines.append(Line("Last Drex answer", lastDrex.map(time) ?? "None since this icon started"))
+        if let lastFallback { lines.append(Line("Last Drex failure", time(lastFallback))) }
+        if let nextDue { lines.append(Line("Next decision", nextDue <= now ? "Due now" : time(nextDue))) }
+        return lines
+    }
 
-        var activity = list("Drex progress", Progress.allCases.map { ($0.rawValue, progress[$0] ?? 0) }, perLine: 3)
-        activity.append(Line("Pending commands", pending == 0 ? "None" : "\(pending)"))
-        let raised = list("Signals", Signal.allCases.map { ($0.label, signals[$0] ?? 0) }, perLine: 1)
-        activity += raised.isEmpty ? [Line("Signals", "None")] : raised
-        return [Section(title: "Decisions", lines: decisions), Section(title: "Worker activity", lines: activity)]
+    /// Bound the number of native views for large reports. The menu scrolls within this limit.
+    static let taskLimit = 200
+    var visibleTasks: [MonitoredTask] { Array(tasks.prefix(Self.taskLimit)) }
+    var hiddenTasks: String? {
+        let hidden = tasks.dropFirst(Self.taskLimit)
+        let urgent = hidden.count(where: \.needsAttention)
+        guard !hidden.isEmpty else { return nil }
+        let more = "\(hidden.count) more \(hidden.count == 1 ? "task" : "tasks")"
+        return urgent == 0 ? more : more + ", \(urgent) \(urgent == 1 ? "needs" : "need") attention"
     }
 }
 
-struct Section: Equatable {
-    let title: String
-    let lines: [Line]
+extension MonitoredTask {
+    var role: String { isWorker ? "Worker" : "Main" }
+    var needsAttention: Bool { signal != nil || progress == .looping || progress == .blocked }
+
+    /// Signals in their own order, then a doubtful Drex view, then the rest.
+    fileprivate var urgency: Int {
+        let signals = Signal.allCases
+        if let signal { return signals.firstIndex(of: signal) ?? signals.count }
+        return needsAttention ? signals.count : signals.count + 1
+    }
+
+    private var view: String {
+        switch progress {
+        case .advancing: return "Making progress"
+        case .waiting: return "Waiting"
+        case .looping: return "May be repeating itself"
+        case .blocked: return "May be blocked"
+        case .unclear: return "Not enough evidence"
+        case nil: return withoutDrex ?? "Not checked by Drex"
+        }
+    }
+
+    /// The short second line: the reason for attention, Drex's view, open commands and last activity.
+    func state(now: Date) -> String {
+        let open = count(openCommands, "open command")
+        var parts: [String] = []
+        switch signal {
+        case .waitingInput: parts = ["Needs your input"]
+        case .investigate:
+            parts = [progress == .looping ? "Likely repeating itself" : progress == .blocked ? "Likely blocked" : "Likely stuck"]
+        case .handoff: parts = ["Finished with \(open)"]
+        case .repeated: parts = ["Repeating a command"]
+        case .duplicate: parts = ["Duplicate command"]
+        case .checkCommand: parts = ["\(open), no update for 2+ min"]
+        case .quiet: parts = ["Unusually quiet"]
+        case .other: parts = ["Flagged by the monitor"]
+        case nil: parts = [view]
+        }
+        // Beside a signal, only a definite Drex view or a failure adds something.
+        let settled = signal == nil || signal == .investigate || signal == .waitingInput || signal == .handoff
+        if !settled, progress != .unclear { parts.append(view) }
+        if openCommands > 0, signal != .handoff, signal != .checkCommand { parts.append(open) }
+        parts.append("active \(distance(max(0, now.timeIntervalSince(lastActive)))) ago")
+        return parts.joined(separator: " · ")
+    }
+
+    /// The full title and state, for the tooltip and VoiceOver.
+    func explanation(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+        var lines = [title, (isWorker ? "Worker" : "Main thread") + ": " + state(now: now)]
+        if progress != nil {
+            lines.append("Drex: \(view), checked \(stamp(checked, now: now, timeZone: timeZone, locale: locale))")
+        }
+        if progress == .unclear { lines.append("Drex couldn't judge progress. The evidence was limited, outdated or conflicting.") }
+        if openCommands > 0 { lines.append("Open means that T3 has not marked a command as finished. It may no longer be running.") }
+        return lines.joined(separator: "\n")
+    }
 }
 
-/// An empty label continues the line above.
 struct Line: Equatable {
     let label: String
     let value: String
     init(_ label: String, _ value: String) { self.label = label; self.value = value }
 }
 
-/// "3 advancing, 1 blocked", without zeros, wrapped after `perLine` counts.
-private func list(_ label: String, _ counts: [(name: String, count: Int)], perLine: Int) -> [Line] {
-    let words = counts.filter { $0.count > 0 }.map { "\($0.count) \($0.name)" }
-    return stride(from: 0, to: words.count, by: perLine).map { start in
-        Line(start == 0 ? label : "", words[start..<min(start + perLine, words.count)].joined(separator: ", "))
+private func count(_ number: Int, _ noun: String) -> String { "\(number) \(noun)\(number == 1 ? "" : "s")" }
+
+private func distance(_ gap: TimeInterval) -> String {
+    let size = Int(abs(gap.rounded(.down)))
+    switch size {
+    case ..<60: return "\(size) sec"
+    case ..<3600: return "\(size / 60) min"
+    case ..<86400: return "\(size / 3600) hr"
+    default: return size < 172_800 ? "1 day" : "\(size / 86400) days"
     }
 }
 
@@ -252,14 +352,7 @@ private func stamp(_ date: Date, now: Date, timeZone: TimeZone, locale: Locale) 
     formatter.timeZone = timeZone
     formatter.dateStyle = calendar.isDate(date, inSameDayAs: now) ? .none : .short
     formatter.timeStyle = .medium
-    let gap = Int(now.timeIntervalSince(date).rounded(.down))
-    let size = abs(gap)
-    let distance: String
-    switch size {
-    case ..<60: distance = "\(size) sec"
-    case ..<3600: distance = "\(size / 60) min"
-    case ..<86400: distance = "\(size / 3600) hr"
-    default: distance = size < 172_800 ? "1 day" : "\(size / 86400) days"
-    }
-    return "\(formatter.string(from: date)) (\(gap < 0 ? "in \(distance)" : "\(distance) ago"))"
+    let gap = now.timeIntervalSince(date)
+    let words = distance(gap)
+    return "\(formatter.string(from: date)) (\(gap < 0 ? "in \(words)" : "\(words) ago"))"
 }

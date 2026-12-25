@@ -22,11 +22,13 @@ private func ago(_ seconds: Double) -> Date { now.addingTimeInterval(-seconds) }
 private func look(_ rows: [[String: Any]], age: Double = 3, lastDrex: Date? = nil) -> Status {
     assess(data: json(rows), modified: ago(age), now: now, lastDrex: lastDrex)
 }
-/// The menu sections as "label: value" lines. The test time is 08:00:00 UTC.
-private func menu(_ status: Status, at time: Date = now) -> [String] {
-    status.sections(now: time, timeZone: .gmt, locale: Locale(identifier: "en_GB")).flatMap { section in
-        ["# " + section.title] + section.lines.map { "\($0.label): \($0.value)" }
-    }
+/// The decision lines as "label: value". The test time is 08:00:00 UTC.
+private func decisions(_ status: Status, at time: Date = now) -> [String] {
+    status.decisions(now: time, timeZone: .gmt, locale: Locale(identifier: "en_GB")).map { "\($0.label): \($0.value)" }
+}
+/// The task rows as "title | role | state".
+private func tasks(_ status: Status) -> [String] {
+    status.tasks.map { "\($0.title) | \($0.role) | \($0.state(now: now))" }
 }
 private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
     check("\(name): want \(want), got \(got)", got == want)
@@ -101,7 +103,8 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         check("recovery and failure have different headlines", back.headline != down.headline)
         check("fallback count", back.fallbacks == 1 && back.workers == 2)
 
-        checkSections()
+        checkDecisions()
+        checkTasks()
 
         // Any mix and order of valid rows: fallback wins, then Drex, then waiting.
         var seed: UInt64 = 20_261_225
@@ -121,74 +124,121 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         exit(failed == 0 ? 0 : 1)
     }
 
-    static func checkSections() {
+    static func checkDecisions() {
         let none = "Last Drex answer: None since this icon started"
         let t = Int(now.timeIntervalSince1970)
         let busy = look([
-            row("drex", asked: 65, progress: "advancing", with: ["model": "drex-max-v2.5", "pending": 2, "due": t + 10]),
-            row("drex", progress: "advancing", with: ["code": "quiet"]),
-            row("drex", progress: "blocked", with: ["code": "investigate", "pending": 1]),
-            row("drex", progress: "unknown"),
-            row("drex", progress: "waiting", with: ["code": "quiet"]),
-            row("fallback", asked: 35, with: ["code": "check_command", "pending": 1]),
-            // Only Drex answers count as progress.
-            row("rule", progress: "looping", with: ["code": "handoff", "pending": 3]),
+            row("drex", asked: 65, with: ["model": "drex-max-v2.5", "due": t + 10]), row("drex"),
+            row("fallback", asked: 35), row("rule"),
         ])
-        let busyMenu = [
-            "# Decisions", "Drex model: drex-max-v2.5", "Last Drex answer: 07:59:55 (5 sec ago)",
+        checkMenu("busy scan", decisions(busy), [
+            "Drex model: drex-max-v2.5", "Last Drex answer: 07:59:55 (5 sec ago)",
             "Last Drex failure: 07:59:25 (35 sec ago)", "Next decision: 08:00:10 (in 10 sec)",
-            "By source: 5 Drex, 1 fallback, 1 rule",
-            "# Worker activity", "Drex progress: 2 advancing, 1 waiting, 1 blocked", ": 1 unclear", "Pending commands: 7",
-            "Signals: 1 may be stuck", ": 1 done, commands still open", ": 1 command silent 2+ min", ": 2 quiet 3+ min",
-        ]
-        checkMenu("busy scan", menu(busy), busyMenu)
+        ])
         check("summary", busy.summary(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))
-            == "7 workers, last scan: 07:59:57 (3 sec ago)")
+            == "4 tasks, last scan: 07:59:57 (3 sec ago)")
         check("an open menu moves a passed due time to due now",
-              menu(busy, at: now.addingTimeInterval(10)).contains("Next decision: Due now"))
-
-        checkMenu("fallback only", menu(look([row("fallback", progress: "advancing")])), [
-            "# Decisions", "Drex model: m", none, "Last Drex failure: 07:59:55 (5 sec ago)",
-            "Next decision: 08:03:10 (in 3 min)", "By source: 1 fallback",
-            "# Worker activity", "Pending commands: None", "Signals: None",
+              decisions(busy, at: now.addingTimeInterval(10)).contains("Next decision: Due now"))
+        checkMenu("fallback only", decisions(look([row("fallback")])), [
+            "Drex model: m", none, "Last Drex failure: 07:59:55 (5 sec ago)", "Next decision: 08:03:10 (in 3 min)",
         ])
-        checkMenu("idle", menu(look([], lastDrex: ago(900))), [
-            "# Decisions", "Drex model: Unknown while idle", "Last Drex answer: 07:45:00 (15 min ago)",
-            "# Worker activity", "Pending commands: None", "Signals: None",
+        checkMenu("idle", decisions(look([], lastDrex: ago(900))), [
+            "Drex model: Unknown while idle", "Last Drex answer: 07:45:00 (15 min ago)",
         ])
-        check("local rules show no Drex model", !menu(look([row("local", "local")])).contains { $0.hasPrefix("Drex model") })
-        check("a deferred worker is due now", menu(look([row("deferred"), row("drex")])).contains("Next decision: Due now"))
+        check("local rules show no Drex model", !decisions(look([row("local", "local")])).contains { $0.hasPrefix("Drex model") })
+        check("a deferred task is due now", decisions(look([row("deferred"), row("drex")])).contains("Next decision: Due now"))
         for due in [t - 6, t + 311] {
             check("an impossible due time is not shown",
-                  !menu(look([row("drex", with: ["due": due])])).contains { $0.hasPrefix("Next decision") })
-        }
-
-        // An old or copied report may keep the last answer time, but no current values.
-        let rows = [row("drex", seen: 100, asked: 100, progress: "advancing", with: ["code": "quiet", "pending": 4])]
-        for (name, status) in [("stale file", look(rows, age: 99)), ("old report with a new date", look(rows))] {
-            checkMenu(name, menu(status), ["# Decisions", "Last Drex answer: 07:58:20 (1 min ago)"])
-        }
-
-        // Report text never reaches the menu. Only a short plain model name does.
-        let bad = "LEAK\u{202E}\n$(id)"
-        let hostile = look([row("drex", progress: bad, with: [
-            "id": bad, "run": bad, "name": bad, "advice": bad, "signal": bad, "code": bad, "model": bad])])
-        let shown = menu(hostile)
-        check("hostile text is not shown", !(shown + [hostile.headline, hostile.summary(now: now)]).joined().contains("LEAK"))
-        for line in ["Drex model: unrecognized name", "Drex progress: 1 unclear", "Signals: 1 other"] {
-            check("hostile text becomes \(line)", shown.contains(line))
+                  !decisions(look([row("drex", with: ["due": due])])).contains { $0.hasPrefix("Next decision") })
         }
         let longest = String(repeating: "a", count: 40)
         for (model, want) in [(longest, longest), (longest + "a", "unrecognized name"), ("", "unrecognized name"),
                               ("dréx", "unrecognized name"), ("a b", "unrecognized name")] {
-            check("model \(model)", menu(look([row("drex", with: ["model": model])])).contains("Drex model: " + want))
+            check("model \(model)", decisions(look([row("drex", with: ["model": model])])).contains("Drex model: " + want))
         }
+        for (field, top) in [("pending", 1_000_000), ("quiet", 253_402_300_799)] {
+            for value: Any in [-1, top + 1, Int.max, 1.5, "3", NSNull()] {
+                let status = look([row("drex"), row("drex", with: [field: value])])
+                check("\(field) \(value) is unavailable and shows no task", status.health == .unavailable && status.tasks.isEmpty)
+                checkMenu("\(field) \(value)", decisions(status), [none])
+            }
+            check("\(field) \(top) is accepted", look([row("drex", with: [field: top])]).health == .drex)
+        }
+    }
 
-        for pending: Any in [-1, 1_000_001, Int.max, 1.5, "3", NSNull()] {
-            let status = look([row("drex"), row("drex", with: ["pending": pending])])
-            check("pending \(pending) is unavailable", status.health == .unavailable)
-            checkMenu("pending \(pending)", menu(status), ["# Decisions", none])
+    static func checkTasks() {
+        func task(_ name: String, _ source: String = "drex", progress: String = "advancing", code: String = "",
+                  pending: Int = 0, quiet: Int = 5, parent: String = "lead-1", run: String = "") -> [String: Any] {
+            row(source, progress: progress, with: ["name": name, "code": code, "pending": pending, "quiet": quiet,
+                                                   "parent": parent, "run": run.isEmpty ? "run-" + name : run])
         }
-        check("the largest pending count is accepted", look([row("drex", with: ["pending": 1_000_000])]).pending == 1_000_000)
+        let mixed = [
+            task("Tests", pending: 12), task("Lead", parent: ""), task("Later", "deferred"),
+            task("Same", progress: "waiting", quiet: 200, run: "a"), task("Same", code: "quiet", pending: 2, quiet: 400, run: "b"),
+            task("Offline", "fallback", code: "check_command", pending: 1), task("Handoff", "rule", code: "handoff", pending: 3),
+            task("Ask", "rule", code: "waiting_input", pending: 1), task("Thin", progress: "unknown"),
+            task("Review", progress: "blocked", code: "investigate", pending: 1), task("Loop", progress: "looping"),
+        ]
+        let want = [
+            "Ask | Worker | Needs your input · 1 open command · active 10 sec ago",
+            "Review | Worker | Likely blocked · 1 open command · active 10 sec ago",
+            "Handoff | Worker | Finished with 3 open commands · active 10 sec ago",
+            "Offline | Worker | 1 open command, no update for 2+ min · Drex did not answer · active 10 sec ago",
+            "Same (2) | Worker | Unusually quiet · Making progress · 2 open commands · active 6 min ago",
+            "Loop | Worker | May be repeating itself · active 10 sec ago",
+            "Lead | Main | Making progress · active 10 sec ago",
+            "Later | Worker | Drex check delayed · active 10 sec ago",
+            "Same (1) | Worker | Waiting · active 3 min ago",
+            "Tests | Worker | Making progress · 12 open commands · active 10 sec ago",
+            "Thin | Worker | Not enough evidence · active 10 sec ago",
+        ]
+        // The monitor moves deferred tasks to the front, so its order changes between scans.
+        for shift in 0..<mixed.count { checkMenu("mixed tasks, shift \(shift)", tasks(look(Array(mixed[shift...] + mixed[..<shift]))), want) }
+        checkMenu("attention", look(mixed).tasks.filter(\.needsAttention).map(\.title), ["Ask", "Review", "Handoff", "Offline", "Same (2)", "Loop"])
+        checkMenu("equal titles keep their numbers when urgency changes",
+                  tasks(look([task("Same", code: "quiet", run: "a"), task("Same", run: "b")])).map { String($0.prefix(8)) }, ["Same (1)", "Same (2)"])
+
+        // Every code and Drex estimate has its own words. An unknown one never reads as progress.
+        func state(_ row: [String: Any]) -> String { look([row]).tasks.first?.state(now: now) ?? "" }
+        let codes = ["waiting_input", "investigate", "handoff", "repeat", "duplicate", "check_command", "quiet", "LEAK"]
+        let told = [""] + codes.map { state(task("T", "rule", code: $0)) } + ["advancing", "waiting", "looping", "blocked", "unknown"].map { state(task("T", progress: $0)) }
+        check("each condition has its own words: \(told)", Set(told).count == told.count)
+        check("a new estimate counts as not enough evidence", state(task("T", progress: "LEAK")) == told.last)
+        for source in ["fallback", "rule", "deferred"] {
+            check("\(source) shows no Drex estimate", look([task("T", source, progress: "advancing")]).tasks.first?.progress == nil
+                && !state(task("T", source, progress: "advancing")).contains("progress"))
+        }
+        let detail = look([task("T", progress: "unknown", pending: 1)]).tasks.first?
+            .explanation(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB")) ?? ""
+        for part in ["T\n", "Not enough evidence", "07:59:55", "1 open command", "may no longer be running"] { check("explanation has \(part)", detail.contains(part)) }
+
+        // Up to 200 tasks are all listed. Beyond that, the menu says how many are missing.
+        let many = (100..<301).map { task("Task \($0)") }
+        let full = look(Array(many.dropLast())), over = look(many)
+        checkMenu("200 tasks", full.visibleTasks.map(\.title), (100..<300).map { "Task \($0)" })
+        check("200 tasks hide nothing", full.hiddenTasks == nil)
+        check("201 tasks hide one: \(over.hiddenTasks ?? "nil")", over.tasks.count == 201 && over.hiddenTasks == "1 more task")
+
+        // No tasks without a fresh scan. The last answer time stays.
+        let old = [row("drex", seen: 100, asked: 100)]
+        for (name, status) in [("stale file", look(old, age: 99)), ("old report with a new date", look(old))] {
+            check("\(name) shows no task", status.tasks.isEmpty)
+            checkMenu(name, decisions(status), ["Last Drex answer: 07:58:20 (1 min ago)"])
+        }
+        check("damage and idle show no task", look([task("T"), row("magic")]).tasks.isEmpty && look([]).tasks.isEmpty)
+
+        // Titles are untrusted. They stay readable, on one line, and in their own direction.
+        let hostile = look([row("drex", progress: "LEAK", with: [
+            "name": "Fix\n\t 审查\u{0}\u{1B}\u{202E}\u{2066}\u{2028}\u{200B}$(id) 👩\u{200D}💻", "id": "LEAK", "run": "LEAK", "parent": "LEAK",
+            "advice": "LEAK", "signal": "LEAK", "code": "LEAK"])])
+        check("hostile title: \(tasks(hostile))", hostile.tasks.map(\.title) == ["Fix 审查 $(id) 👩\u{200D}💻"])
+        let shown = (tasks(hostile) + hostile.tasks.map { $0.explanation(now: now) }).joined()
+        check("other report text is not shown", !shown.contains("LEAK"))
+        for blank in ["", " \n\t", "\u{202E}\u{200D}"] { check("a blank title gets a name", look([task(blank)]).tasks.first?.title == "Untitled task") }
+        check("140 characters fit", look([task(String(repeating: "x", count: 140))]).tasks.first?.title == String(repeating: "x", count: 140))
+        check("a longer title is cut", look([task(String(repeating: "x", count: 141))]).tasks.first?.title == String(repeating: "x", count: 140) + "…")
+        var bare = task("T")
+        for field in ["name", "parent", "run"] { bare[field] = nil }
+        checkMenu("a row without name, parent and run", tasks(look([bare])), ["Untitled task | Main | Making progress · active 10 sec ago"])
     }
 }

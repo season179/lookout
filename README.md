@@ -12,7 +12,13 @@ lookout scan        # Take the next disk sample now, using the usual inventory r
 
 ## Menu bar
 
-Click the binoculars to see when Lookout last scanned, when Nace Drex last answered and how many workers Lookout is watching. The menu shows the configured model, the next assessment due, progress estimates, pending commands and signals worth checking. It reads the worker report every five seconds. It makes no network requests and shows no task names.
+Click the binoculars to see which T3 tasks Lookout is watching, when it last scanned and when Nace Drex last answered. The menu reads the local worker report every five seconds. Opening it makes no network requests.
+
+Each task shows its T3 title, the latest progress estimate or reason to check it, and how recently T3 recorded activity. This includes lead threads and their workers. A task may stay visible after reporting a result if commands are still open. The menu lists up to 200 tasks, puts those needing attention first and counts any remaining tasks.
+
+- An open command is one T3 has yet to mark finished. A long test run can have several.
+- Drex may have too little evidence to judge progress. The next assessment can change that estimate.
+- A request for input, a repeated command or a long pause can flag a task for review. Check the task in T3 before intervening.
 
 | Binoculars | Meaning |
 | --- | --- |

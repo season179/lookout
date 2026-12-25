@@ -7,7 +7,7 @@ func readReport() -> (data: Data, modified: Date)? {
     guard file >= 0 else { return nil }
     let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
     var info = stat()
-    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 16_000_000,
+    guard fstat(file, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= 4_000_000,
           let data = try? handle.readToEnd() ?? Data()
     else { return nil }
     let modified = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1e9
@@ -53,32 +53,12 @@ extension Health {
 
 /// A read-only menu row. macOS dims the text of plain menu items that do nothing, but not of views.
 @MainActor
-final class RowView: NSView {
-    enum Style { case title, plain, header, line }
-    private let label = NSTextField(labelWithString: "")
-    private let value = NSTextField(labelWithString: "")
+class RowView: NSView {
+    static let inset: CGFloat = 16
 
-    init(_ style: Style) {
-        let height: CGFloat = style == .title ? 26 : 21
-        super.init(frame: NSRect(x: 0, y: 0, width: 410, height: height))
-        let size = NSFont.menuFont(ofSize: 0).pointSize
-        let left: CGFloat = 16, column: CGFloat = style == .line ? 148 : left
-        // Equal digit widths keep the text still while the times count.
-        value.font = switch style {
-        case .title: .systemFont(ofSize: size + 1, weight: .bold)
-        case .header: .systemFont(ofSize: size - 1, weight: .semibold)
-        case .plain, .line: .monospacedDigitSystemFont(ofSize: size, weight: .regular)
-        }
-        label.font = .systemFont(ofSize: size)
-        label.textColor = .secondaryLabelColor
-        value.textColor = .labelColor
-        for (field, x, end) in [(label, left, column), (value, column, frame.width - left)] {
-            field.lineBreakMode = .byTruncatingTail
-            let line = ceil(field.intrinsicContentSize.height)
-            field.frame = NSRect(x: x, y: ((height - line) / 2).rounded(), width: end - x, height: line)
-            field.setAccessibilityElement(false)
-            addSubview(field)
-        }
+    init(height: CGFloat) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 510, height: height))
+        clipsToBounds = true
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
     }
@@ -86,10 +66,95 @@ final class RowView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used") }
 
+    /// Adds one line of text, centered on `middle`. The row speaks for its fields.
+    func field(_ font: NSFont, _ color: NSColor, from x: CGFloat, to end: CGFloat, middle: CGFloat) -> NSTextField {
+        let field = NSTextField(labelWithString: "")
+        field.font = font
+        field.textColor = color
+        field.lineBreakMode = .byTruncatingTail
+        field.alignment = .left
+        field.baseWritingDirection = .leftToRight
+        let height = ceil(field.intrinsicContentSize.height)
+        field.frame = NSRect(x: x, y: (middle - height / 2).rounded(), width: end - x, height: height)
+        field.setAccessibilityElement(false)
+        addSubview(field)
+        return field
+    }
+}
+
+/// A line of text, or a label and its value.
+final class LineView: RowView {
+    enum Style { case title, plain, header, line }
+    private var label: NSTextField?
+    private var value: NSTextField!
+
+    init(_ style: Style, _ text: String = "") {
+        super.init(height: style == .title ? 26 : 21)
+        let size = NSFont.menuFont(ofSize: 0).pointSize
+        let middle = frame.height / 2, end = frame.width - Self.inset, column: CGFloat = 148
+        // Equal digit widths keep the text still while the times count.
+        let font: NSFont = switch style {
+        case .title: .systemFont(ofSize: size + 1, weight: .bold)
+        case .header: .systemFont(ofSize: size - 1, weight: .semibold)
+        case .plain, .line: .monospacedDigitSystemFont(ofSize: size, weight: .regular)
+        }
+        if style == .line {
+            label = field(.systemFont(ofSize: size), .secondaryLabelColor, from: Self.inset, to: column, middle: middle)
+        }
+        value = field(font, .labelColor, from: style == .line ? column : Self.inset, to: end, middle: middle)
+        show(text)
+    }
+
     func show(_ text: String, label name: String = "") {
-        label.stringValue = name
+        label?.stringValue = name
         value.stringValue = text
         setAccessibilityLabel(name.isEmpty ? text : name + ": " + text)
+    }
+}
+
+/// A task: its title and role, with its state below. A bold reason means that it needs attention.
+final class TaskView: RowView {
+    private var title: NSTextField!
+    private var role: NSTextField!
+    private var state: NSTextField!
+    private let size = NSFont.menuFont(ofSize: 0).pointSize
+
+    init() {
+        super.init(height: 42)
+        let end = frame.width - Self.inset, column = end - 52
+        title = field(.systemFont(ofSize: size), .labelColor, from: Self.inset, to: column - 8, middle: 30)
+        // Long titles often differ, or carry their number, at the end.
+        title.lineBreakMode = .byTruncatingMiddle
+        role = field(.systemFont(ofSize: size - 2), .secondaryLabelColor, from: column, to: end, middle: 30)
+        role.alignment = .right
+        // Equal digit widths keep the text still while the times count.
+        state = field(.monospacedDigitSystemFont(ofSize: size - 1, weight: .regular), .secondaryLabelColor, from: Self.inset, to: end, middle: 12)
+    }
+
+    func show(_ task: MonitoredTask, now: Date) {
+        title.stringValue = task.title
+        role.stringValue = task.role
+        state.attributedStringValue = styled(task.state(now: now), attention: task.needsAttention)
+        let full = task.explanation(now: now)
+        if toolTip != full { toolTip = full }
+        setAccessibilityLabel(full)
+    }
+
+    private func styled(_ text: String, attention: Bool) -> NSAttributedString {
+        let cut = NSMutableParagraphStyle()
+        cut.lineBreakMode = .byTruncatingTail
+        let styled = NSMutableAttributedString(string: text, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: size - 1, weight: .regular),
+            .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: cut,
+        ])
+        if attention {
+            let reason = (text as NSString).range(of: " · ").location
+            styled.addAttributes([
+                .font: NSFont.monospacedDigitSystemFont(ofSize: size - 1, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ], range: NSRange(location: 0, length: reason == NSNotFound ? styled.length : reason))
+        }
+        return styled
     }
 }
 
@@ -97,12 +162,13 @@ final class RowView: NSView {
 final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
-    private let headline = RowView(.title)
-    private let summary = RowView(.plain)
-    /// The items between the summary and Quit, and the sections that they were made for.
+    private let headline = LineView(.title)
+    private let summary = LineView(.plain)
+    /// The items between the summary and Quit.
     private var body: [NSMenuItem] = []
-    private var lines: [RowView] = []
-    private var layout: [String] = []
+    private var tasks: [TaskView] = []
+    private var more: LineView?
+    private var decisions: [LineView] = []
     private var shown: Health?
     private var lastDrex: Date?
     private var timer: Timer?
@@ -146,22 +212,20 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return assess(data: report?.data, modified: report?.modified, now: Date(), lastDrex: lastDrex)
     }
 
-    /// Replaces the section rows, but only when the number of lines changes.
-    private func lay(_ sections: [Section]) {
-        let wanted = sections.map { "\($0.title) \($0.lines.count)" }
-        guard wanted != layout else { return }
+    /// Replaces the rows below the summary, but only when their number changes.
+    private func lay(tasks taskCount: Int, more hasMore: Bool, decisions lineCount: Int) {
+        guard (tasks.count, more != nil, decisions.count) != (taskCount, hasMore, lineCount) else { return }
         body.forEach(menu.removeItem)
+        tasks = (0..<taskCount).map { _ in TaskView() }
+        more = hasMore ? LineView(.plain) : nil
+        decisions = (0..<lineCount).map { _ in LineView(.line) }
         body = []
-        lines = []
-        for section in sections {
-            let header = RowView(.header)
-            header.show(section.title)
-            let added = section.lines.map { _ in RowView(.line) }
-            lines += added
-            body += [.separator()] + ([header] + added).map(menuItem)
+        if taskCount > 0 {
+            let rows: [RowView] = [LineView(.header, "Monitored tasks")] + tasks + (more.map { [$0] } ?? [])
+            body += [.separator()] + rows.map(menuItem)
         }
+        body += [.separator()] + ([LineView(.header, "Decisions")] + decisions).map(menuItem)
         for (index, item) in body.enumerated() { menu.insertItem(item, at: index + 2) }
-        layout = wanted
     }
 
     private func menuItem(_ row: RowView) -> NSMenuItem {
@@ -172,12 +236,14 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func show(_ status: Status, now: Date) {
         lastDrex = status.lastDrex
-        let sections = status.sections(now: now)
+        let visible = status.visibleTasks, hidden = status.hiddenTasks, lines = status.decisions(now: now)
         let overview = status.summary(now: now)
         headline.show(status.headline)
         summary.show(overview)
-        lay(sections)
-        for (row, line) in zip(lines, sections.flatMap(\.lines)) { row.show(line.value, label: line.label) }
+        lay(tasks: visible.count, more: hidden != nil, decisions: lines.count)
+        for (row, task) in zip(tasks, visible) { row.show(task, now: now) }
+        more?.show(hidden ?? "")
+        for (row, line) in zip(decisions, lines) { row.show(line.value, label: line.label) }
 
         guard let button = item.button else { return }
         if shown != status.health {
