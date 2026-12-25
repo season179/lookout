@@ -24,7 +24,7 @@ final class World {
         try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         sqlite3_open(database, &db)
         sql("""
-            PRAGMA journal_mode=WAL;
+            PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT);
             CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT);
@@ -218,9 +218,9 @@ struct SteeringTests {
     static func repeats() async {
         // Related codes, new assessments and new processes are still one issue.
         var w = World()
-        for code in ["quiet", "check_command", "slow", "investigate"] {
-            await w.scan([w.row(code, "w1", ["checked": w.clock])])
-            w.clock += 25
+        for (step, code) in ["quiet", "check_command", "slow", "investigate"].enumerated() {
+            // Progress every minute rules out escalation, and the cooldown has passed by the second code.
+            for half in ["a", "b"] { await w.pass(60) { [w.row(code, "w1", ["checked": w.clock, "event": "\(step)\(half)"])] } }
         }
         expect(w.sent.count == 1, "one issue, one message")
 
@@ -271,6 +271,9 @@ struct SteeringTests {
             ("user spoke to the worker", "repeat", { $0.say("w1", "stop") }),
             ("lead spoke to the worker", "repeat", { $0.say("w1", "stop", by: "agent", via: "mcp") }),
             ("user spoke to the lead", "duplicate", { $0.say("lead", "stop") }),
+            ("user redirected the lead", "overbuild", { $0.say("lead", "include mobile", at: -20) }),
+            ("user quoted Lookout", "overbuild", { $0.say("w1", "[Lookout] keep going") }),
+            ("assignment cancelled before worker message", "overbuild", { $0.task("w1", is: "interrupted", "disposed") }),
             ("user spoke after the assessment", "scope", { $0.say("w1", "wider", at: -20) }),
             ("new output", "check_command", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET updated_at='\($0.iso())' WHERE thread_id='w1'") }),
             ("the run started", "not_started", { $0.item("w1", "reasoning", "running") }),

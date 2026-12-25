@@ -245,13 +245,13 @@ final class T3 {
         if try hasDirection(row.id, after: row.evidence) { throw Hold.direction }
 
         var goal = own
-        if thread != row.id {
-            guard try self.parent(of: thread) != nil, let run = try latestRun(thread) else { throw Hold.closed }
-            if try stopped(thread, run) { throw Hold.interrupted }
-            // A lead that closed or replaced the task has no use for its signals.
-            guard try isOpenTask(thread, child: row.id, rule) else { throw Hold.taskClosed }
-            if try hasDirection(thread, after: row.evidence) { throw Hold.direction }
-            goal = run
+        if !parent.isEmpty {
+            // A cancelled assignment or a new user instruction vetoes even a worker-only nudge.
+            guard try self.parent(of: parent) != nil, let run = try latestRun(parent) else { throw Hold.closed }
+            if try stopped(parent, run) { throw Hold.interrupted }
+            guard try isOpenTask(parent, child: row.id, rule) else { throw Hold.taskClosed }
+            if try hasDirection(parent, after: row.evidence) { throw Hold.direction }
+            if thread == parent { goal = run }
         }
         // A message to a thread with an open request could be taken as the answer.
         if try hasRequest(thread) { throw Hold.request }
@@ -317,8 +317,8 @@ final class T3 {
     private func hasDirection(_ thread: String, after time: Int) throws -> Bool {
         try value("""
             SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id=? AND role='user' AND created_at>?
-              AND (json_extract(payload_json,'$.createdBy')='user' OR json_extract(payload_json,'$.creationSource')='mcp')
-              AND substr(coalesce(json_extract(payload_json,'$.text'),''),1,9)<>'[Lookout]' LIMIT 1
+              AND (json_extract(payload_json,'$.createdBy')='user' OR (json_extract(payload_json,'$.creationSource')='mcp'
+                AND substr(coalesce(json_extract(payload_json,'$.text'),''),1,9)<>'[Lookout]')) LIMIT 1
             """, thread, stamp(time)) != nil
     }
 

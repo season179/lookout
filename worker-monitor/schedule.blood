@@ -21,6 +21,7 @@ priv struct Report {
     signal: str
     revision: str = ""
     event: str = ""
+    assessed_event: str = ""
     approval_age: u64 = 0
     approvals: u64 = 0
     command_elapsed: u64 = 0
@@ -85,7 +86,7 @@ priv fn advice_for(code: str) -> str {
 priv fn same_evidence(p: Report, now: u64, signal: str, o: Options, s: Sample, probe: Observation) -> bool {
     o.provider == "drex" && p.provider == o.provider && p.model == o.model &&
         (p.source == "drex" || p.source == "rule") && p.signal == signal && p.checked <= now &&
-        p.revision == s.revision && p.parent == s.parent && p.event == s.event &&
+        p.revision == s.revision && p.parent == s.parent && p.assessed_event == s.event &&
         p.pending == s.pending && p.cpu == probe.cpu && p.process_matches == probe.matches &&
         p.due >= p.checked && p.due - p.checked == p.judgment.seconds && accepted(p.judgment)
 }
@@ -97,7 +98,7 @@ priv fn reuse(old: Report, now: u64, signal: str, o: Options, s: Sample) -> bool
     if old.signal.is_empty() && (!old.code.is_empty() || old.source == "rule") && old.event != s.event {
         // Streaming output from the same open command should not cause a call on every scan.
         let .Ok(at) = try old.event.find(":active@") else { return false }
-        if old.source != "drex" || !s.event.starts_with(old.event[0..at+8]) { return false }
+        if old.source == "rule" || !s.event.starts_with(old.event[0..at+8]) { return false }
     }
     old.source != "deferred" && old.provider == o.provider && old.model == o.model && old.signal == signal &&
         old.checked <= now && now < old.due && old.due - old.checked == old.judgment.seconds && accepted(old.judgment)
@@ -137,8 +138,8 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
         let permissions_sent: u64 = 0
         if s.approvals >= APPROVAL_LIMIT {
             for p in prev {
-                if p.run != s.run { continue }
-                if p.permissions_sent > 0 || (p.code == "permissions" && (p.delivery == "steered" || p.delivery == "notified")) {
+                if p.id != s.id { continue }
+                if p.permissions_sent > 0 || (p.code == "permissions" && (p.delivery == "steered" || p.delivery == "notified" || p.delivery == "uncertain")) {
                     permissions_sent = 1
                     if code == "permissions" { code = "" }
                 }
@@ -177,8 +178,10 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             r.approval_age = s.approval_age
             r.command_elapsed = s.command_elapsed
             r.baseline = s.baseline
-            if !signal.is_empty() { r.event = s.event.clone() }
-            else if r.event != s.event { r.code = "" }
+            // Forward live progress for escalation. Keep the original evidence marker
+            // so that new output gets assessed when the chosen interval expires.
+            if r.event != s.event && r.code == "investigate" { r.code = "" }
+            r.event = s.event.clone()
             r.delivery = ""
             r.permissions_sent = permissions_sent
             r.advice = advice_for(r.code)
@@ -212,7 +215,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             id: s.id.clone(), parent: s.parent.clone(), run: s.run.clone(), name: s.name.clone(), code: code, advice: advice,
             quiet: s.quiet, pending: s.pending, process_matches: n, provider: o.provider.clone(), model: o.model.clone(),
             source: source, judgment: j, observed: now, checked: now, due: due, signal: signal,
-            revision: s.revision.clone(), event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
+            revision: s.revision.clone(), event: s.event.clone(), assessed_event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
             command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone(), permissions_sent: permissions_sent
         })
     }
@@ -276,7 +279,7 @@ test "an unchanged Drex assessment does not need another call at expiry" {
     let old = Report {
         id: s.id.clone(), run: s.run.clone(), parent: s.parent.clone(), name: "task", code: "", advice: "",
         quiet: 0, pending: 0, process_matches: 0, provider: "drex", model: o.model.clone(), source: "drex",
-        judgment: j, checked: 10, due: 25, observed: 10, signal: "", event: s.event.clone()
+        judgment: j, checked: 10, due: 25, observed: 10, signal: "", event: s.event.clone(), assessed_event: s.event.clone()
     }
     let obs = Observation {}
     assert !reuse(old, 25, "", o, s)
@@ -291,6 +294,14 @@ test "an unchanged Drex assessment does not need another call at expiry" {
     s.event = "file:4"
     old.source = "fallback"
     assert !same_evidence(old, 25, "", o, s, obs)
+    old.source = "drex"
+    old.event = "command_execution:11:active@old"
+    s.event = "command_execution:11:active@new"
+    assert reuse(old, 20, "", o, s)
+    assert !same_evidence(old, 25, "", o, s, obs)
+    s.event = "command_execution:12:active@new"
+    assert !reuse(old, 20, "", o, s)
+    s.event = old.event.clone()
     s.revision = "new request"
     assert !reuse(old, 20, "", o, s)
 }
