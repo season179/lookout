@@ -8,19 +8,20 @@ case $part in all|basics|regressions) ;; *) echo 'use basics or regressions' >&2
 root=$PWD
 realhome=$HOME
 testroot=$(cd "$(mktemp -d)" && pwd -P)
-trap 'rm -rf "$testroot"' EXIT
+server=
+trap '[[ -z $server ]] || kill "$server" 2>/dev/null; rm -rf "$testroot"' EXIT
 
 if [[ $part != regressions ]]; then
 export HOME="$testroot"
-# Redirect the notification sink only in this isolated copy.
-sed 's@timeout 5 osascript@./notify@' lookout > "$HOME/lookout"
-chmod +x "$HOME/lookout"
+# HOME is isolated, so the script finds only this fake app.
+cp lookout "$HOME/lookout"
 cd "$HOME"
-cat > notify <<'SH'
+mkdir -p Applications/Lookout.app/Contents/MacOS
+cat > Applications/Lookout.app/Contents/MacOS/Lookout <<'SH'
 #!/bin/bash
-printf '%s\n' "${!#}" >> notifications
+echo "$*" >> "$HOME/notifications"
 SH
-chmod +x notify
+chmod +x Applications/Lookout.app/Contents/MacOS/Lookout
 cat > lookout-disk <<'SH'
 #!/bin/bash
 set -eu
@@ -46,7 +47,7 @@ jq '.events=[range(0;50) | {now:.,alerts:["test"]}]' "$file" > saved
 cp saved "$file"
 touch alert
 ./lookout scan
-[[ $(cat notifications) == "pressure growth" ]]
+[[ $(cat notifications) == "--notify $(jq -r '.events[-1].id' "$file")" ]]
 jq -e '(.events|length)==50 and .events[0].now==1 and .events[-1].alerts==["pressure","growth"]' "$file" >/dev/null
 cp "$file" saved
 touch fail
@@ -83,6 +84,8 @@ cat > "$testroot/profile" <<EOF
 (version 1)(allow default)(deny network*)
 (deny process-exec (literal "/bin/launchctl") (literal "/usr/bin/osascript")
   (subpath "/usr/local") (subpath "/opt/homebrew") (subpath "/Applications"))
+(allow network-outbound (literal "$testroot/d/.orbstack/run/docker.sock")
+  (literal "$testroot/d/moved/run/docker.sock") (literal "$testroot/d/moved/docker.sock") (literal "$testroot/d/moved"))
 (deny file-read* (subpath "$realhome"))
 (deny file-write*)(allow file-write* (subpath "$testroot") (literal "/dev/null"))
 EOF
@@ -97,16 +100,28 @@ mode() { [[ $(stat -f %Lp "$2") == "$1" ]]; }
 absent() { [[ ! -e $1 && ! -L $1 ]]; }
 has() { grep -F -- "$1" "$2"; }
 
-# A new home with the real scripts. Only the notifier and launchctl are redirected.
+# A new home with the real scripts and a fake app. Only launchctl is redirected.
 case_home() {
   export HOME="$testroot/$1"
   mkdir -p "$HOME/src/disk-monitor"
-  sed -E "s@(/usr/bin/)?osascript@$HOME/notify@g" "$root/lookout" > "$HOME/src/lookout"
+  cp "$root/lookout" "$HOME/src/lookout"
+  app="$HOME/Applications/Lookout.app/Contents/MacOS/Lookout"
+  mkdir -p "${app%/*}"
   sed -E "s@(/bin/)?launchctl@$HOME/launchd@g" "$root/service.sh" > "$HOME/src/service.sh"
-  cat > "$HOME/notify" <<'SH'
+  cat > "$app" <<'SH'
 #!/bin/bash
-printf '%s\n' "${!#}" >> "$HOME/notifications"
-[[ ! -e "$HOME/notify-fails" ]]
+case $1 in
+  --recent)
+    echo "$*" >> "$HOME/recent.log"
+    if [[ -e "$HOME/recent-hangs" ]]; then trap '' TERM; while :; do sleep 1; done; fi
+    cat "$HOME/recent" 2>/dev/null ;;
+  --notify)
+    # The event must already be saved when the app is asked to show it.
+    jq -r --arg id "$2" '.events[] | select(.id == $id) | .alerts | join(" ")' \
+      "$HOME/.local/state/lookout/latest.json" >> "$HOME/notifications"
+    [[ ! -e "$HOME/notify-fails" ]] ;;
+  *) exit 64 ;;
+esac
 SH
   cat > "$HOME/launchd" <<'SH'
 #!/bin/bash
@@ -125,7 +140,7 @@ SH
 #!/bin/bash
 cat "$HOME/sample"
 SH
-  chmod 700 "$HOME/notify" "$HOME/launchd" "$HOME/src/lookout" "$HOME/src/service.sh" "$HOME/src/disk-monitor/lookout-disk"
+  chmod 700 "$app" "$HOME/launchd" "$HOME/src/lookout" "$HOME/src/service.sh" "$HOME/src/disk-monitor/lookout-disk"
   sample 400000000000 ok '[]'
   state="$HOME/.local/state/lookout"
   file="$state/latest.json"
@@ -157,6 +172,58 @@ check 'stop: the plist of an unloaded job is gone' absent "$plist"
 check 'start: it works after an unloaded stop' service start
 touch "$HOME/stuck"
 check 'stop: a job that cannot be stopped is reported' refused "$HOME/src/service.sh" stop
+
+case_home no-app
+rm "$app"
+check 'start: it is refused without the app' refused "$HOME/src/service.sh" start
+check 'start: a refusal without the app installs nothing' absent "$bin"
+check 'start: a refusal without the app loads no job' absent "$HOME/loaded"
+touch "$HOME/loaded"
+check 'stop: it works without the app' service stop
+
+# Upgrade of an installed command.
+upgrade() { box "$HOME/src/disk-app/upgrade-command.sh" "$@"; }
+unchanged() { # The command, its neighbours and the loaded job are as before.
+  cmp "$bin/lookout" "$HOME/before" && [[ $(cat "$bin/lookout-disk") == engine && -e "$HOME/loaded" ]] &&
+    absent "$HOME/launchd.log" && [[ $(find "$bin" -mindepth 1 | wc -l) -eq 2 ]]
+}
+upgrade_home() {
+  case_home "$1"
+  mkdir -p "$HOME/src/disk-app" "$bin" "$state"
+  cp "$root/disk-app/upgrade-command.sh" "$HOME/src/disk-app/"
+  git -C "$root" show ea05dae:lookout > "$bin/lookout"
+  echo engine > "$bin/lookout-disk"
+  chmod 700 "$bin/lookout" "$bin/lookout-disk"
+  cp "$bin/lookout" "$HOME/before"
+  touch "$HOME/loaded"
+}
+upgrade_home upgrade
+check 'upgrade: the previous command is replaced' upgrade
+cp "$root/lookout" "$HOME/before"
+check 'upgrade: only the command changes' unchanged
+check 'upgrade: the command is 0700' mode 700 "$bin/lookout"
+inode=$(stat -f %i "$bin/lookout")
+check 'upgrade: a second run succeeds' upgrade
+check 'upgrade: a second run replaces nothing' test "$(stat -f %i "$bin/lookout")" = "$inode"
+for problem in argument no-app modified hard-link busy; do
+  upgrade_home "upgrade-$problem"
+  extra=()
+  case $problem in
+    argument) extra=(extra) ;;
+    no-app) rm "$app" ;;
+    modified) echo '# local edit' >> "$bin/lookout"; cp "$bin/lookout" "$HOME/before" ;;
+    hard-link) ln "$bin/lookout" "$HOME/second-link" ;;
+    busy) exec 8>>"$state/lock"; /usr/bin/lockf -s -t 0 8 ;;
+  esac
+  check "upgrade: $problem is refused" refused "$HOME/src/disk-app/upgrade-command.sh" ${extra[@]+"${extra[@]}"}
+  check "upgrade: $problem changes nothing" unchanged
+  if [[ $problem == busy ]]; then exec 8>&-; check 'upgrade: it works after the scan ends' upgrade; fi
+done
+upgrade_home upgrade-link
+mv "$bin/lookout" "$HOME/elsewhere"
+ln -s "$HOME/elsewhere" "$bin/lookout"
+check 'upgrade: a symlink is refused' refused "$HOME/src/disk-app/upgrade-command.sh"
+check 'upgrade: a symlink and its target stay' test -L "$bin/lookout" -a "$(shasum < "$HOME/elsewhere")" = "$(shasum < "$HOME/before")"
 
 # Matching executables with unsafe modes must become 0700, or the installer must refuse.
 for old in 600 777; do
@@ -220,6 +287,188 @@ cp "$file" "$HOME/last-good"
 cat "$HOME/last-good" "$HOME/last-good" > "$HOME/sample"
 check 'history: duplicate engine output fails' refused "$HOME/src/lookout" scan
 check 'history: duplicate output leaves previous report intact' cmp "$HOME/last-good" "$file"
+
+# Event snapshots.
+case_home snapshot
+spike() { # spike NOW FREE ALERTS
+  jq -nc --argjson now "$1" --argjson free "$2" --argjson alerts "$3" '{$now,scanned:$now,$free,level:"ok",$alerts,spike:true,items:[
+    {name:"cache",status:"ok",bytes:7,growth:3,comparable:true,reason:"why"},
+    {name:"gone",status:"missing",bytes:0,growth:0,comparable:false,reason:""}]}' > "$HOME/sample"
+}
+event() { jq -e ".events[-1] | $1" "$file"; }
+groups='{"groups":[{"name":"~/Downloads","bytes":12000000000}],"partial":true}'
+echo "$groups" > "$HOME/recent"
+spike 1000 400000000000 '["first"]'
+check 'snapshot: a first alert is saved' lookout scan
+check 'snapshot: no prior sample gives null previous values' \
+  event 'has("previousNow") and .previousNow==null and .previousFree==null and .previousScanned==null and .recent==null'
+check 'snapshot: no prior sample asks for no recent files' absent "$HOME/recent.log"
+jq -c '.events[0]' "$file" > "$HOME/event-1"
+spike 1300 380000000000 '["second"]'
+check 'snapshot: a spike alert is saved' lookout scan
+check 'snapshot: previous sample is recorded' event '.previousNow==1000 and .previousFree==400000000000 and .previousScanned==1000'
+check 'snapshot: items are compact' event '.spike and .items==[
+  {name:"cache",status:"ok",bytes:7,growth:3,comparable:true},
+  {name:"gone",status:"missing",bytes:0,growth:0,comparable:false}]'
+check 'snapshot: finished is wall time' event "(.finished|type)==\"number\" and .finished <= $(date +%s) and .finished > $(date +%s) - 60"
+check 'snapshot: recent files are saved' event ".recent==$groups"
+check 'snapshot: the app is asked once for the exact window' test "$(cat "$HOME/recent.log")" = '--recent 1000 1300'
+check 'snapshot: identifiers are unique UUIDs' jq -e \
+  '[.events[].id] | length==2 and (unique|length)==2 and all(.[]; test("^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"))' "$file"
+spike 1600 360000000000 '[]'
+check 'snapshot: a continuing spike saves no event' lookout scan
+check 'snapshot: a continuing spike asks for no recent files' test "$(wc -l < "$HOME/recent.log" | tr -d ' ')" = 1
+check 'snapshot: old events never change' test "$(jq -c '.events[0]' "$file")" = "$(cat "$HOME/event-1")"
+sample 150000000000 warning '["pressure"]'
+check 'snapshot: an alert without a spike is saved' lookout scan
+check 'snapshot: an alert without a spike has no recent files' event '.spike==false and .recent==null and .previousNow==1600'
+spike 1700 340000000000 '["rollback"]'
+check 'snapshot: a sample after clock rollback is saved' lookout scan
+check 'snapshot: a future prior sample is not used' event '.alerts==["rollback"] and .previousNow==null and .recent==null'
+now=1700
+for bad in '' '{' '{} {}' '{"groups":[],"partial":"no"}' '{"groups":[{"name":1,"bytes":1}],"partial":false}' \
+  '{"groups":[{"name":"x","bytes":-1}],"partial":false}' '{"groups":[{"name":"x","bytes":1.5}],"partial":false}' \
+  '{"groups":{},"partial":false}' "{\"groups\":[{\"name\":\"$(printf '%070000d' 0)\",\"bytes\":1}],\"partial\":false}"; do
+  now=$((now + 300))
+  echo "$bad" > "$HOME/recent"
+  spike "$now" 300000000000 '["bad recent"]'
+  check "snapshot: a scan accepts recent = ${bad:0:60}" lookout scan
+  check "snapshot: recent = ${bad:0:60} becomes null" event ".now==$now and .recent==null"
+done
+touch "$HOME/recent-hangs"
+now=$((now + 300)); spike "$now" 300000000000 '["hang"]'
+SECONDS=0
+check 'snapshot: a hung app does not block the report' lookout scan
+check 'snapshot: a hung app is stopped within the budget' test "$SECONDS" -lt 12
+check 'snapshot: a hung app gives null' event '.alerts==["hang"] and .recent==null'
+rm "$app"
+now=$((now + 300)); spike "$now" 300000000000 '["no app"]'
+check 'snapshot: a missing app does not fail the scan' lookout scan
+check 'snapshot: a missing app keeps the event' event '.alerts==["no app"] and .recent==null'
+check 'snapshot: no temporary files remain' test -z "$(find "$state" -name '.sample*')"
+# Events larger than the argument limit must still be saved and read.
+jq '.events=[range(50) | {now:., alerts:["\("x"*40000)"]}]' "$file" > "$HOME/large"
+cp "$HOME/large" "$file"
+now=$((now + 300)); spike "$now" 300000000000 '["after large"]'
+check 'snapshot: a scan accepts a large history' lookout scan
+lookout --json > "$HOME/readout" 2>/dev/null || true
+check 'snapshot: a large history stays readable' \
+  jq -e '(.disk.events|length)==50 and .disk.events[0].now==1 and .disk.events[-1].alerts==["after large"]' "$HOME/readout"
+
+# Docker growth. A fake API answers on a real socket in the test home. Socket paths must stay short.
+case_home d
+mkdir -p "$HOME/.orbstack/run"
+cat > "$HOME/api.py" <<'PY'
+import os, socketserver, time
+from http.server import BaseHTTPRequestHandler
+class Api(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def address_string(self): return "test"
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with open("api.log", "a") as f: f.write(self.requestline + "\n")
+        if os.path.exists("api-hangs"): time.sleep(5)
+        body = open("api", "rb").read()
+        self.send_response(500 if os.path.exists("api-fails") else 200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try: self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body))
+        except OSError: pass
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer): daemon_threads = True
+Server(".orbstack/run/docker.sock", Api).serve_forever()
+PY
+(cd "$HOME" && exec /usr/bin/python3 -I api.py) >/dev/null 2>&1 &
+server=$!
+for (( n = 0; n < 50; n++ )); do [[ ! -S "$HOME/.orbstack/run/docker.sock" ]] || break; sleep 0.1; done
+check 'docker: the fake API started' test -S "$HOME/.orbstack/run/docker.sock"
+containers() { # containers ID:NAME:CREATED:BYTES... where ID is one hex digit
+  jq -nc '[$ARGS.positional[] | split(":") | {Id:(.[0]*64),Names:["/"+.[1]],Created:(.[2]|tonumber),
+    SizeRw:(.[3]|tonumber),SizeRootFs:9,Command:"secret",Labels:{token:"secret"}}]' --args "$@" > "$HOME/api"
+}
+alert() { sample 400000000000 ok '["alert"]'; lookout scan; }
+start=$(date +%s)
+containers a:old:5:100 b:shrinks:5:900 c:same:5:7
+check 'docker: a first sample is saved' alert
+check 'docker: a first sample has no comparison' event 'has("docker") and .docker==null'
+# jq reads its own variables here.
+# shellcheck disable=SC2016
+check 'docker: the baseline holds only checked fields' jq -e --argjson s "$start" '.docker |
+  (keys==["containers","end","start"]) and .start>=$s and .end>=.start and
+  .containers[0]=={id:("a"*64),name:"old",created:5,bytes:100}' "$file"
+check 'docker: the raw answer is not saved' refused grep -rq secret "$state"
+check 'docker: one local request is made' test "$(cat "$HOME/api.log")" = 'GET /containers/json?size=1 HTTP/1.1'
+base=$(jq .docker.start "$file")
+containers a:old:5:150 b:shrinks:5:100 c:same:5:7 "d:new:$(date +%s):1400000000" e:restarted:5:5000
+check 'docker: a second sample is saved' alert
+check 'docker: growth covers the same and new containers only' event \
+  ".docker.groups==[{name:\"new\",bytes:1400000000},{name:\"old\",bytes:50}]"
+# jq reads its own variables here.
+# shellcheck disable=SC2016
+check 'docker: the window runs from the old reading to the new one' \
+  jq -e --argjson s "$base" '.events[-1].docker.start==$s and .events[-1].docker.end==.docker.end' "$file"
+sample 400000000000 ok '[]'
+containers a:old:5:99999999999
+sent=$(wc -l < "$HOME/notifications")
+check 'docker: growth without a disk alert is saved' lookout scan
+check 'docker: growth alone makes no event' jq -e '(.events|length)==2 and .docker.containers[0].bytes==99999999999' "$file"
+check 'docker: growth alone sends no notification' test "$(wc -l < "$HOME/notifications")" = "$sent"
+many=()
+for n in 0 1 2 3 4 5 6 7 8 9 a b; do many+=("$n:n$n:$(date +%s):$((16#$n + 1))"); done
+containers # An empty list is a successful reading.
+check 'docker: an empty list is saved' alert
+check 'docker: an empty list compares' event '.docker.groups==[]'
+containers "${many[@]}"
+check 'docker: many containers are saved' alert
+check 'docker: only the ten largest are kept' event '(.docker.groups|map(.bytes))==[range(12;2;-1)]'
+containers a:zero:5:0
+jq -c 'map(del(.SizeRw))' "$HOME/api" > "$HOME/zero"; cp "$HOME/zero" "$HOME/api"
+check 'docker: an omitted zero size is saved' alert
+check 'docker: an omitted zero size is zero' jq -e '.docker.containers[0].bytes==0' "$file"
+
+# Each failed reading removes the baseline, so the next sample cannot compare either.
+bad_docker() { # bad_docker LABEL
+  check "docker: a scan survives $1" alert
+  check "docker: $1 gives null" jq -e '.docker==null and .events[-1].docker==null and .events[-1].alerts==["alert"]' "$file"
+}
+good() { containers a:old:5:"$1"; alert; }
+check 'docker: a good reading is saved before failures' good 1
+for edit in '.[0].Id="abc"' '.[0].Id+="\n"' '.[0].Names=[]' '.[0].Names=["/a/b"]' '.[0].Names=["/a\u001b"]' \
+  '.[0].SizeRw=-1' '.[0].SizeRw=1.5' '.[0].SizeRw="1"' '.[0].SizeRw=null' '.[0].SizeRw=1e17' 'del(.[0].SizeRw,.[0].SizeRootFs)' \
+  '.[0].Created="now"' '.+.' '.[0]' '{message:"no"}'; do
+  containers a:old:5:2
+  jq -c "$edit" "$HOME/api" > "$HOME/edited"; cp "$HOME/edited" "$HOME/api"
+  bad_docker "$edit"
+done
+containers a:old:5:2; cat "$HOME/api" "$HOME/api" > "$HOME/edited"; cp "$HOME/edited" "$HOME/api"
+bad_docker 'two documents'
+echo '[{' > "$HOME/api"; bad_docker 'a cut answer'
+(printf '['; head -c 5000000 /dev/zero | tr '\0' ' '; printf ']') > "$HOME/api"; bad_docker 'an answer over the size limit'
+containers a:old:5:2
+touch "$HOME/api-fails"; bad_docker 'an HTTP error'; rm "$HOME/api-fails"
+# The time limit is shortened only in this copy.
+sed -i '' 's/--max-time 12/--max-time 1/' "$HOME/src/lookout"
+touch "$HOME/api-hangs"; bad_docker 'a timeout'; rm "$HOME/api-hangs"
+check 'docker: a reading after a failure is saved' good 500
+check 'docker: a reading after a failure has no comparison' event '.docker==null'
+check 'docker: the next reading is saved' good 600
+check 'docker: the next reading compares again' event '.docker.groups==[{name:"old",bytes:100}]'
+for damage in '.docker.end=99999999999' '.docker="text"' '.docker.containers=[1]' '.docker=null' 'del(.docker)' '.now=99999999999'; do
+  check 'docker: a baseline is saved' good 1
+  jq "$damage" "$file" > "$HOME/damaged"; cp "$HOME/damaged" "$file"
+  check "docker: a scan survives a prior $damage" good 2
+  check "docker: a prior $damage is not compared" event '.docker==null'
+done
+for link in .orbstack .orbstack/run .orbstack/run/docker.sock; do
+  mv "$HOME/$link" "$HOME/moved"; ln -s "$HOME/moved" "$HOME/$link"
+  bad_docker "a symlink at $link"
+  rm "$HOME/$link"; mv "$HOME/moved" "$HOME/$link"
+done
+kill "$server"; wait "$server" 2>/dev/null || true; server=
+bad_docker 'a stopped service'
+rm -r "$HOME/.orbstack"
+bad_docker 'a missing service'
+check 'docker: no temporary files remain' test -z "$(find "$state" -name '.sample*')"
 
 # Rounding must not hide that free space is below a limit.
 case_home rounding

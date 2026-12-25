@@ -1,0 +1,192 @@
+// Run through verify.sh. The first argument is a report that the real lookout command saved.
+// Checks saved alerts, exact routing and the separation of evidence. It opens no window and posts nothing.
+import Foundation
+
+private let first = "11111111-AAAA-4AAA-8AAA-111111111111"
+private let second = "22222222-BBBB-4BBB-8BBB-222222222222"
+private let gone = "33333333-CCCC-4CCC-8CCC-333333333333"
+
+/// A sudden drop: 5 minutes between samples, but 20 hours since the previous inventory.
+private let drop = """
+{"now":1800000000,"free":387654321099,"level":"ok","alerts":["Free space fell by at least 10 GB within 15 minutes."],
+ "id":"\(first)","previousNow":1799999700,"previousFree":400000000000,"previousScanned":1799928000,
+ "finished":1800000060,"spike":true,"items":[
+  {"name":"Go build cache","status":"ok","bytes":3000000000,"growth":1200000000,"comparable":true},
+  {"name":"Clove clones","status":"ok","bytes":17000000000,"growth":6000000000,"comparable":true},
+  {"name":"npm cache","status":"ok","bytes":900000000,"growth":0,"comparable":true},
+  {"name":"New cache","status":"ok","bytes":8000000000,"growth":0,"comparable":false},
+  {"name":"Docker build cache","status":"unavailable","bytes":0,"growth":0,"comparable":false},
+  {"name":"Playwright browsers","status":"missing","bytes":0,"growth":0,"comparable":false}],
+ "recent":{"groups":[{"name":"~/Projects/video","bytes":9000000000}],"partial":true},
+ "docker":{"start":1799999400,"end":1800000030,"groups":[
+  {"name":"idle","bytes":0},{"name":"small","bytes":2000000000},{"name":"build","bytes":7000000000}]}}
+"""
+/// The same second and text as `drop`. Only the ID and free space differ.
+private let twin = """
+{"now":1800000000,"free":150000000000,"level":"warning","alerts":["Free space fell by at least 10 GB within 15 minutes."],
+ "id":"\(second)","previousNow":null,"previousFree":null,"previousScanned":null,"finished":1800000001,"spike":false,
+ "items":[],"recent":null,"docker":null}
+"""
+/// The form that Lookout saved before alerts had IDs.
+private let old = #"{"now":1798212061,"free":448694325248,"level":"ok","alerts":["Free space fell by at least 10 GB within 15 minutes."]}"#
+
+private func history(_ events: String...) -> History { .parse(Data("{\"events\":[\(events.joined(separator: ","))]}".utf8)) }
+
+@main
+@MainActor
+struct ReportTests {
+    static var passed = 0, failed = 0
+    static func check(_ label: String, _ ok: Bool, _ detail: Any = "") {
+        if ok { passed += 1 } else { failed += 1; print("FAIL: \(label) \(detail)") }
+    }
+
+    static func main() throws {
+        evidence()
+        oldAlerts()
+        routing()
+        damagedFields()
+        try files()
+        if CommandLine.arguments.count > 1, CommandLine.arguments[1].hasPrefix("/") { produced(CommandLine.arguments[1]) }
+        print("Report checks: \(passed) passed, \(failed) failed")
+        exit(failed == 0 ? 0 : 1)
+    }
+
+    static func evidence() {
+        guard let event = history(drop).events.first else { return check("a new alert is read", false) }
+        check("the drop is exact", event.drop == 12_345_678_901, event.drop as Any)
+        check("the title gives the drop, rounded down", event.title == "Free space fell by 12.34 GB", event.title)
+        check("the sample window is 5 minutes", event.window.hasSuffix("(5 min)"), event.window)
+        check("inventory growth has its own, longer period", event.growthPeriod?.hasSuffix("(20 hr, 1 min)") == true, event.growthPeriod as Any)
+        check("growth is ranked and holds no new files or unchanged items", event.growth.map(\.name) == ["Clove clones", "Go build cache"])
+        check("new files hold no inventory items", event.recent?.groups == [.init(name: "~/Projects/video", bytes: 9_000_000_000)])
+        check("the growth note says that growth can be older", event.growthNote?.contains("may be older") == true)
+        check("an incomplete list says so", event.recentNote?.hasPrefix("This list is incomplete.") == true)
+        check("unmeasured items stay visible", event.unmeasured == [
+            "Could not be measured: Docker build cache", "Not on this Mac: Playwright browsers", "No earlier measurement: New cache",
+        ], event.unmeasured)
+
+        check("Docker growth is ranked and omits containers that did not grow", event.dockerGrowth.map(\.name) == ["build", "small"])
+        check("Docker growth has its own period", event.dockerPeriod?.hasSuffix("(10 min, 30 sec)") == true, event.dockerPeriod as Any)
+        check("each source stays separate", Set(event.dockerGrowth.map(\.name)).isDisjoint(with: event.growth.map(\.name) + event.recent!.groups.map(\.name)))
+        let quiet = history(drop.replacing("7000000000", with: "0").replacing("2000000000", with: "0")).events.first
+        let unknown = history(drop.replacing("\"docker\":", with: "\"other\":")).events.first
+        check("unmeasured Docker is not the same as no growth", quiet?.dockerGap != nil && unknown?.dockerGap != nil && quiet?.dockerGap != unknown?.dockerGap)
+        check("a reversed Docker period is not used", history(drop.replacing("1799999400", with: "1800000031")).events.first?.docker == nil)
+
+        let none = history(drop.replacing("{\"name\":\"~/Projects/video\",\"bytes\":9000000000}", with: "")).events.first
+        check("an incomplete empty list is not a clean result", none?.recentGap?.contains("incomplete") == true)
+        let failedSearch = history(drop.replacing("\"recent\":{", with: "\"other\":{")).events.first
+        check("a failed search is not an empty result", failedSearch?.recentGap?.hasPrefix("Not available") == true && failedSearch?.recent == nil)
+        check("an alert without a drop says that nothing was searched", history(twin).events.first?.recentGap?.hasPrefix("Not checked") == true)
+        for (bytes, text) in [(199_999_999_999, "199.99 GB"), (99_999_999_999, "99.99 GB"), (999_999_999, "999.9 MB"), (0, "0 bytes")] as [(Int64, String)] {
+            check("\(bytes) bytes rounds down", size(bytes) == text, size(bytes))
+        }
+    }
+
+    static func oldAlerts() {
+        guard let event = history(old).events.first else { return check("an old alert is read", false) }
+        check("an old alert keeps its text and free space", event.alerts == ["Free space fell by at least 10 GB within 15 minutes."] && event.remaining == "448.69 GB · Normal", event.remaining)
+        check("an old alert invents no drop, window or period", event.drop == nil && event.change == "Not recorded"
+            && event.window == "Not recorded" && event.growthPeriod == nil && event.growth.isEmpty)
+        check("an old alert claims no source", event.recent == nil && event.items == nil && event.docker == nil && event.dockerGrowth.isEmpty)
+        let same = history(old, old, old).events
+        check("equal old alerts stay separate rows", same.count == 3 && Set(same.map(\.key)).count == 3)
+    }
+
+    static func routing() {
+        var saved = history(old, drop, twin)
+        let reports = Reports { saved }
+        func shownID() -> String? { if case .event(let event) = reports.shown { event.id } else { nil } }
+
+        reports.show(id: first)
+        check("an ID opens its own alert, not the newest", shownID() == first)
+        reports.show(id: second)
+        check("another alert from the same second opens by its ID", shownID() == second)
+        reports.show(id: first.lowercased())
+        check("the letter case of an ID does not matter", shownID() == first)
+        reports.showLatest()
+        check("opening the app keeps the alert from a notification", shownID() == first)
+        saved = history(twin)
+        reports.reload()
+        check("a shown alert survives its removal from history", shownID() == first)
+        for id in [gone, first, "", "newest", "\(second) "] {
+            reports.show(id: id)
+            check("an unknown ID '\(id)' shows no other alert", reports.shown == .missing, reports.shown)
+        }
+        reports.selection = saved.events.first?.key
+        check("the list still works after a missing alert", shownID() == second)
+        for state in [History.absent, .unreadable, .events([])] {
+            saved = state
+            let empty = Reports { saved }
+            empty.showLatest()
+            check("\(state): opening the app shows nothing", empty.shown == .nothing && empty.history == state)
+            empty.show(id: first)
+            check("\(state): a notification reports a missing alert", empty.shown == .missing)
+        }
+        saved = history(old, drop, twin)
+        let fresh = Reports { saved }
+        fresh.showLatest()
+        check("without a notification, the newest alert opens", fresh.selection == second)
+    }
+
+    /// Replaces each field with each wrong value. Only a bad time or text may hide the alert, and never its neighbor.
+    static func damagedFields() {
+        let wrong: [Any] = [NSNull(), "x", -1, 1.5, true, [1], ["a": 1], 1e300]
+        let base = try! JSONSerialization.jsonObject(with: Data(drop.utf8)) as! [String: Any]
+        for field in base.keys.sorted() {
+            for value in wrong {
+                var event = base
+                event[field] = value
+                let text = String(decoding: try! JSONSerialization.data(withJSONObject: event), as: UTF8.self)
+                let events = history(text, twin).events
+                let label = "\(field) = \(value)"
+                check("\(label): the next alert stays", events.first?.id == second)
+                if field != "now" && field != "alerts" { check("\(label): the alert stays", events.count == 2) }
+                guard events.count == 2 else { continue }
+                if field.hasPrefix("previous"), !(value is Double) {
+                    check("\(label): no drop is claimed", events[1].drop == nil && events[1].window == "Not recorded")
+                }
+                if field == "items" { check("\(label): no growth is claimed", events[1].growth.isEmpty && events[1].growthGap != nil) }
+                if field == "recent" { check("\(label): no files are claimed", events[1].recent == nil && events[1].recentGap != nil) }
+                if field == "docker" { check("\(label): no container is claimed", events[1].docker == nil && events[1].dockerGrowth.isEmpty) }
+                if field == "id" { check("\(label): the alert cannot be routed to", events[1].id == nil) }
+            }
+        }
+        let future = history(drop.replacing("1799999700", with: "1800000001")).events.first
+        check("a previous sample from the future is not used", future != nil && future?.previous == nil)
+    }
+
+    static func files() throws {
+        let top = NSTemporaryDirectory() + "lookout-report-" + UUID().uuidString
+        try FileManager.default.createDirectory(atPath: top, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: top) }
+        func load(_ name: String, _ text: String) throws -> History {
+            try Data(text.utf8).write(to: URL(fileURLWithPath: "\(top)/\(name)"))
+            return .load("\(top)/\(name)")
+        }
+        check("a missing file is absent", History.load(top + "/none") == .absent)
+        check("a good file is read", try load("good", "{\"events\":[\(drop)]}").events.count == 1)
+        check("a report without history has no alerts", try load("first", "{\"now\":1}") == .events([]))
+        for (name, text) in [("empty", ""), ("cut", "{\"events\":[" + drop), ("double", "{\"events\":[]} {\"events\":[]}"), ("array", "[]"), ("text", "{\"events\":\"x\"}")] {
+            check("\(name): damage is unreadable, not empty", try load(name, text) == .unreadable)
+        }
+        check("an oversized file is refused", try load("large", String(repeating: " ", count: 8_000_001)) == .unreadable)
+        try FileManager.default.createSymbolicLink(atPath: top + "/link", withDestinationPath: top + "/good")
+        check("a link is refused", History.load(top + "/link") == .unreadable)
+        check("a folder is refused", History.load(top) == .unreadable)
+        mkfifo(top + "/pipe", 0o600)
+        check("a pipe is refused without waiting", History.load(top + "/pipe") == .unreadable)
+    }
+
+    /// verify.sh made this file with the real command: 400 GB, then 380 GB after 300 seconds.
+    static func produced(_ path: String) {
+        let events = History.load(path).events
+        guard events.count == 2 else { return check("the app reads both alerts from the real command", false, events) }
+        check("the app reads both alerts from the real command", true)
+        check("real alerts have IDs that open them", events.allSatisfy { event in event.id.map { History.load(path).event(id: $0) == event } ?? false })
+        check("the real drop is exact", events[0].drop == 20_000_000_000 && events[0].window.hasSuffix("(5 min)"), events[0].change)
+        check("the real new files arrive", events[0].recent == .init(groups: [.init(name: "~/new", bytes: 5)], partial: false), events[0].recent as Any)
+        check("the real inventory arrives", events[0].growth.map(\.name) == ["cache"])
+        check("the first real alert has no previous sample", events[1].previous == nil && events[1].recent == nil)
+    }
+}
