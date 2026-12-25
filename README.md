@@ -47,9 +47,23 @@ The disk job samples the Data volume every five minutes while the Mac is awake. 
 | Free space falls at least 10 GB between successive samples up to 15 minutes apart | Check for a spike. Consecutive spikes share one warning. |
 | A measured item grows by at least 5 GB since the last inventory | Flag the item by name. |
 
-Lookout groups new disk alerts in one macOS notification per scan. Delivery depends on notification settings. The local history keeps the report even if delivery fails. Worker signals remain available through the command in shadow mode.
+Lookout groups new disk alerts in one macOS notification per scan. Click it to open that alert's report in Lookout.app. Choose **Disk Alerts…** in the menu to browse saved alerts. Notifications need permission for Lookout in System Settings. The local history keeps the last 50 alerts even if delivery fails. Worker signals remain available through the command in shadow mode.
 
 Amounts use decimal GB. Growth is a positive change between two successful measurements. Missing and inaccessible items have no baseline. An absent or sleeping service can miss short bursts. Small consecutive drops may only surface at the next inventory. The desktop command marks worker data stale after a minute and disk data after eleven minutes.
+
+### Alert reports
+
+Each report shows free space before and after, then three kinds of evidence. Each has its own period, so the amounts may not add up to the drop.
+
+- **Docker container growth** compares the writable layers of running containers in local OrbStack between two samples and lists up to 10 that grew. Containers are matched by ID. One created since the earlier sample counts in full, from zero. One that existed but was not running then has no earlier size and is left out. Each sample asks the OrbStack socket directly, with a 12-second limit. If either sample fails, the report says the comparison is not available. Images, volumes, build cache and stopped containers are excluded. Sizes come from inside Docker and can differ from the space used on the Mac.
+- **New files by folder** appears only for a new alert after a sudden drop. It uses macOS file-event history to find files created between the two samples in your home and temporary folders. It lists up to 10 folders within a 5-second budget and reads file attributes, never contents.
+- **Growth since the previous inventory** covers the sources below. It can start up to a day before the drop.
+
+The new-file search skips Desktop, Documents, Downloads, Movies, Music, Pictures, Trash and the Library folders that hold private app data, such as Mail, Messages, Containers and CloudStorage. This avoids privacy prompts but can miss the cause. It also leaves out deleted files, growth of older files, swap, snapshots and other volumes. The report says when it knows the list is incomplete. The exclusions and limits are fixed in `disk-app/Recent.swift`; change them there and run the installer again.
+
+Alerts saved by older versions stay in the list. They show their original text and free space, with a note that no other evidence was saved.
+
+### Inventory and storage
 
 The inventory covers 25 sources including developer caches, browser data, T3 scratch folders and worktrees, Orca bot runs, Hermes cache, local OrbStack build cache and Clove storage. Docker images, containers and volumes are outside the build cache total. The pnpm row counts package files without links or indexes. Lookout runs Clove’s disk report with writes and network access blocked. If macOS cannot apply those restrictions, Clove usage shows as unavailable. The inventory gives its commands a combined 100-second budget. A timeout shows as unavailable. Growth comparisons restart after any missing or unavailable reading.
 
@@ -61,12 +75,38 @@ The disk job stores the latest report and bounded event history together under `
 
 The [worker guide](worker-monitor/README.md) describes the independent 15-second T3 job, local rules and optional decision models. The disk collector uses fixed rules. It needs no model, network service or Full Disk Access.
 
-From this folder with Blood 0.0.23 and macOS tools installed, build the disk monitor and check the two components independently.
+From this folder with Blood 0.0.23, the Xcode command line tools and macOS tools installed, build the monitors and check each component independently.
 
 ```sh
 (cd disk-monitor && blood test && blood check && blood lint && blood build -o lookout-disk && ./verify.sh)
 ./check-service.sh
+./disk-app/verify.sh
 (cd worker-monitor && blood test && blood check && blood lint && blood build -o monitor && ./verify.sh)
+```
+
+For a new installation, install the app first. The disk service refuses to start without it.
+
+```sh
+./disk-app/install.sh
+./service.sh start
+```
+
+`./disk-app/install.sh` builds and signs `~/Applications/Lookout.app` on this Mac, then opens it to ask for notification permission. Run it again to upgrade. It refuses to replace an app that it did not install or that has changed. Quit Lookout.app before an upgrade, because an open copy keeps running the old version. To build without installing, run `./disk-app/build.sh OUTPUT.app` with a new path.
+
+To upgrade an existing installation from before Lookout.app, update the app and the command. The disk job can stay loaded.
+
+```sh
+./disk-app/install.sh
+./disk-app/upgrade-command.sh
+```
+
+`upgrade-command.sh` replaces only `~/.local/bin/lookout`, and only if it is the version from commit `ea05dae`. It refuses any other version and exits if a scan is running. The disk binary stays as it is.
+
+If the menu is already installed, restart it to build the version with **Disk Alerts…**.
+
+```sh
+./menu-bar/service.sh stop
+./menu-bar/service.sh start
 ```
 
 The root `./service.sh start` installs the command, disk binary and a per-user LaunchAgent. It refuses conflicting binaries and existing jobs. Use `./service.sh status` to inspect the disk job and `./service.sh stop` to disable it. The existing worker job has its own service script in `worker-monitor`. Stopping one leaves the other running.

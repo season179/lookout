@@ -166,7 +166,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let headline = LineView(.title)
     private let summary = LineView(.plain)
-    /// The items between the summary and Quit.
+    /// The items between the summary and the actions.
     private var body: [NSMenuItem] = []
     private var tasks: [TaskView] = []
     private var more: LineView?
@@ -181,6 +181,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         for row in [headline, summary] { menu.addItem(menuItem(row)) }
         menu.addItem(.separator())
+        menu.addItem(withTitle: "Disk Alerts…", action: #selector(openDiskAlerts), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quit Lookout Menu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
         refresh()
@@ -195,6 +196,26 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) { refresh() }
+
+    @objc private func openDiskAlerts() {
+        let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        let app = URL(fileURLWithPath: home + "/Applications/Lookout.app")
+        guard Bundle(url: app)?.bundleIdentifier == "local.lookout.diskreport" else {
+            return explain("The Lookout app is not installed. Run ./disk-app/install.sh in the Lookout folder.")
+        }
+        NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            guard let reason = error?.localizedDescription else { return }
+            Task { @MainActor in self.explain(reason) }
+        }
+    }
+
+    private func explain(_ reason: String) {
+        let alert = NSAlert()
+        alert.messageText = "Disk Alerts cannot open"
+        alert.informativeText = reason
+        NSApp.activate()
+        alert.runModal()
+    }
 
     @objc private func refresh() {
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(retryRead), object: nil)

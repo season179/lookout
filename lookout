@@ -12,6 +12,7 @@ if (( $# > 1 )); then echo 'Expected one Lookout command' >&2; exit 2; fi
 here=$(cd "$(dirname "$0")" && pwd)
 dir="$HOME/.local/state/lookout"
 disk="$dir/latest.json"
+app="$HOME/Applications/Lookout.app/Contents/MacOS/Lookout"
 workers="$HOME/.local/state/t3-worker-monitor/latest.json"
 
 sample() {
@@ -25,27 +26,102 @@ sample() {
   if [[ ! -x "$engine" ]]; then engine="$here/disk-monitor/lookout-disk"; fi
   local args=(--sample)
   if [[ -e "$disk" ]]; then args+=("$disk"); fi
+  # Measured first, so that these times never cover writes made after the free space reading.
+  local docker
+  docker=$(docker_usage) || docker=null
   # File descriptors inherited by the probes must not extend the lock.
   result=$("$engine" "${args[@]}" 9>&-)
   local past=/dev/null
   if [[ -f "$disk" ]]; then past="$disk"; fi
+  local finished defs window id
+  finished=$(date +%s)
+  # A prior sample counts only when all its values are usable and it is not from the future.
+  # jq reads its own variables here.
+  # shellcheck disable=SC2016
+  defs='
+    def time_ok: type=="number" and .>=0 and .<253402300800;
+    def previous($now): if length == 1 then (.[0] | select(type=="object" and (.now|time_ok) and .now <= $now and
+      (.free|type=="number" and .>=0) and (.scanned|time_ok))) // null else null end;
+    def usage: select(type=="object" and (.start|time_ok) and (.end|time_ok) and .start <= .end and
+      (.containers|type=="array" and all(.[]; type=="object" and (.id|type=="string") and
+        (.bytes|type=="number" and .>=0 and .<=9007199254740991 and .==floor)))) // null;
+    # A container missing from the old list counts only if it was created since then.
+    def docker_growth($old; $new): if $old == null or $new == null or $old.end > $new.start or
+      any($new.containers[]; .created > $new.end) then null else
+      ($old.containers | map({key:.id,value:.bytes}) | from_entries) as $was |
+      {start:$old.start, end:$new.end, groups:([$new.containers[] | .id as $id |
+        {name, bytes:(if $was|has($id) then .bytes - $was[$id]
+          elif .created >= $old.start then .bytes else 0 end)} |
+        select(.bytes > 0)] | sort_by(-.bytes)[:10])} end;'
+  # Prints the sample window only for a new alert during a spike.
+  window=$(jq -rs --slurpfile prior "$past" "$defs"'
+    select(length == 1) | .[0] | select(.spike == true and (.alerts|length > 0)) | .now as $now |
+    $prior | previous($now) | select(. != null) | "\(.now|floor) \($now|floor)"' <<<"$result")
   tmp=$(mktemp "$dir/.sample.XXXXXXXX")
-  trap 'rm -f "$tmp"' EXIT
-  jq -cse --slurpfile prior "$past" '
+  trap 'rm -f "$tmp" "$tmp.recent" "$tmp.raw" "$tmp.docker"' EXIT
+  echo null >"$tmp.recent"
+  printf '%s\n' "$docker" >"$tmp.docker"
+  if [[ -n "$window" ]]; then recent_files "${window% *}" "${window#* }"; fi
+  id=$(uuidgen)
+  # Large values travel through files or stdin because arguments have a size limit.
+  jq -cse --slurpfile prior "$past" --slurpfile recent "$tmp.recent" --slurpfile docker "$tmp.docker" \
+    --arg id "$id" --argjson finished "$finished" "$defs"'
     select(length == 1) | .[0] |
-    select((.now | type=="number" and .>=0 and .<253402300800) and (.alerts | type=="array" and all(.[];type=="string"))) |
+    select((.now | time_ok) and (.alerts | type=="array" and all(.[];type=="string"))) |
+    .now as $now | ($prior | previous($now)) as $previous |
     ($prior[0].events | if type == "array" then map(select(type=="object" and
-      (.now|type=="number" and .>=0 and .<253402300800) and
+      (.now|time_ok) and
       (.alerts|type=="array" and all(.[];type=="string")))) else [] end) as $history |
-    .events = (($history + [select(.alerts|length > 0) | {now,free,level,alerts}])[-50:])
+    .docker = $docker[0] |
+    .events = (($history + [select(.alerts|length > 0) | {
+      now,free,level,alerts,id:$id,
+      previousNow:$previous.now, previousFree:$previous.free, previousScanned:$previous.scanned,
+      finished:$finished, spike:(.spike == true),
+      items:[.items[]? | {name,status,bytes,growth,comparable}],
+      recent:$recent[0],
+      docker:docker_growth($previous.docker | usage; $docker[0])}])[-50:])
   ' <<<"$result" >"$tmp"
   mv -f "$tmp" "$disk"
+  rm -f "$tmp.recent" "$tmp.raw" "$tmp.docker"
   trap - EXIT
   if jq -e '.alerts | length > 0' <<<"$result" >/dev/null; then
-    # Fixed AppleScript. Alert text is always a positional argument.
-    message=$(jq -r '.alerts | join(" ")' "$disk")
-    timeout 5 osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "Lookout · Disk"' -e 'end run' -- "$message" 9>&- || echo 'Notification unavailable. See lookout alerts.' >&2
+    # The app reads the saved event by its identifier.
+    timeout -k 1 5 "$app" --notify "$id" </dev/null >/dev/null 9>&- || echo 'Notification unavailable. See lookout alerts.' >&2
   fi
+}
+
+# Prints the bytes that each running local container has written, or fails.
+# The raw answer can hold commands and labels, so only checked fields leave the pipe.
+docker_usage() {
+  local orb="$HOME/.orbstack" start end containers
+  local socket="$orb/run/docker.sock"
+  [[ -d "$orb" && ! -L "$orb" && -d "$orb/run" && ! -L "$orb/run" && -S "$socket" && ! -L "$socket" ]] || return 1
+  start=$(date +%s)
+  # Docker omits SizeRw when it is zero. SizeRootFs shows that it did measure the container.
+  containers=$(timeout -k 1 13 /usr/bin/curl -q --unix-socket "$socket" --noproxy '*' --proto '=http' -fsS \
+    --max-time 12 --max-filesize 4194304 'http://localhost/containers/json?size=1' </dev/null 2>/dev/null 9>&- |
+    jq -cse '
+      def whole: type=="number" and .>=0 and .<=9007199254740991 and .==floor;
+      select(length == 1) | .[0] | select(type=="array") |
+      map({id:.Id, name:(.Names[0] | ltrimstr("/")), created:.Created,
+        bytes:(if has("SizeRw") then .SizeRw elif .SizeRootFs|whole then 0 else null end)}) |
+      select(all(.[]; (.id|type=="string" and test("\\A[0-9a-f]{64}\\z")) and
+        (.name|type=="string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]{0,254}\\z")) and
+        (.created|whole) and (.bytes|whole)) and (map(.id)|unique|length) == length) |
+      map(.created |= floor | .bytes |= floor)' 2>/dev/null) || return 1
+  end=$(date +%s)
+  (( end >= start )) || return 1
+  printf '{"start":%s,"end":%s,"containers":%s}\n' "$start" "$end" "$containers"
+}
+
+# Saves the app's list of new files, or leaves null if it is late, too large or invalid.
+recent_files() {
+  timeout -k 1 7 "$app" --recent "$1" "$2" </dev/null >"$tmp.raw" 2>/dev/null 9>&- || return 0
+  (( $(stat -f %z "$tmp.raw") <= 65536 )) || return 0
+  jq -cse 'select(length == 1) | .[0] | select(type=="object" and (.partial|type=="boolean") and
+    (.groups|type=="array" and all(.[]; type=="object" and (.name|type=="string") and
+      (.bytes|type=="number" and .>=0 and .<=9007199254740991 and .==floor)))) |
+    {groups:[.groups[]|{name,bytes}],partial}' "$tmp.raw" >"$tmp.recent" 2>/dev/null || echo null >"$tmp.recent"
 }
 
 # Missing or interrupted snapshots on one side must not hide the other.

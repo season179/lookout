@@ -1,0 +1,192 @@
+// Lookout.app: shows saved disk alerts and posts their notifications.
+import AppKit
+import UserNotifications
+
+/// One category gives every disk alert a View Report button. A click on the notification itself does the same.
+private let category = "disk-report", viewReport = "view-report"
+
+private func registerCategory() {
+    let view = UNNotificationAction(identifier: viewReport, title: "View Report", options: [.foreground])
+    UNUserNotificationCenter.current().setNotificationCategories(
+        [UNNotificationCategory(identifier: category, actions: [view], intentIdentifiers: [])])
+}
+
+private func fail(_ message: String, _ code: Int32 = 1) -> Never {
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+    exit(code)
+}
+
+/// Posts one saved alert. It never asks for permission, because it runs without a window.
+private func notify(_ id: String) async -> Never {
+    guard let event = History.load().event(id: id), let id = event.id else { fail("No saved disk alert has this ID.") }
+    let center = UNUserNotificationCenter.current()
+    let status = await center.notificationSettings().authorizationStatus
+    guard status == .authorized || status == .provisional else { fail("Notifications are off for Lookout. Open Lookout to allow them.") }
+    registerCategory()
+    let content = UNMutableNotificationContent()
+    content.title = "Lookout · Disk"
+    content.body = event.notificationBody
+    content.categoryIdentifier = category
+    do {
+        try await center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+    } catch { fail("macOS refused the notification: \(error.localizedDescription)") }
+    exit(0)
+}
+
+@MainActor
+final class Lookout: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private let setup: Bool
+    private let reports = Reports()
+    private lazy var window = makeReportWindow(reports)
+    private var opened = false
+
+    init(setup: Bool) { self.setup = setup }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        registerCategory()
+        reports.fixPermission = { [weak self] in self?.fixPermission() }
+        let launch = notification.userInfo ?? [:]
+        if let response = launch[NSApplication.launchUserNotificationUserInfoKey] as? UNNotificationResponse {
+            open(response.notification.request.identifier, response.actionIdentifier)
+        } else if setup {
+            askPermission { [weak self] in self?.endSetup() }
+            // Without an answer, the window can still ask later.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in self?.endSetup() }
+        } else if launch[NSApplication.launchIsDefaultUserInfoKey] as? Bool == false {
+            // Something else started the app, perhaps a click that has not arrived. Do not flash the wrong alert.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                if let self, !self.opened { self.openLatest() }
+            }
+        } else {
+            openLatest()
+        }
+    }
+
+    private func endSetup() { if !opened { NSApp.terminate(nil) } }
+
+    // MARK: Opening reports
+
+    /// A click can arrive before or after launch ends. It always wins over the newest alert.
+    private func open(_ id: String, _ action: String) {
+        guard [UNNotificationDefaultActionIdentifier, viewReport].contains(action) else { return }
+        reports.show(id: id)
+        present()
+    }
+
+    private func openLatest() {
+        reports.showLatest()
+        present()
+    }
+
+    private func present() {
+        opened = true
+        NSApp.setActivationPolicy(.regular)
+        checkPermission()
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        openLatest()
+        return false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard opened else { return }
+        reports.reload()
+        checkPermission()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    // MARK: Notifications
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                            withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .list])
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                            withCompletionHandler done: @escaping () -> Void) {
+        let id = response.notification.request.identifier, action = response.actionIdentifier
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { self.open(id, action) }
+            done()
+        }
+    }
+
+    private func checkPermission() {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let permission: Permission = switch settings.authorizationStatus {
+            case .authorized, .provisional: .allowed
+            case .notDetermined: .undecided
+            case .denied: .denied
+            default: .unknown
+            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.reports.permission = permission } }
+        }
+    }
+
+    private func askPermission(then done: @escaping @MainActor () -> Void) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { _, _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated(done) }
+        }
+    }
+
+    /// macOS asks only once. After a refusal, only System Settings can allow notifications.
+    private func fixPermission() {
+        guard reports.permission == .denied else { return askPermission { [weak self] in self?.checkPermission() } }
+        let pane = "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id="
+        if let url = URL(string: pane + (Bundle.main.bundleIdentifier ?? "")) { NSWorkspace.shared.open(url) }
+    }
+}
+
+@MainActor
+private func makeMenu() -> NSMenu {
+    let bar = NSMenu()
+    func add(_ title: String, _ items: [(String, Selector, String)]) {
+        let menu = NSMenu(title: title)
+        for (name, action, key) in items { menu.addItem(withTitle: name, action: action, keyEquivalent: key) }
+        bar.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+    }
+    add("Lookout", [("Hide Lookout", #selector(NSApplication.hide(_:)), "h"),
+                    ("Quit Lookout", #selector(NSApplication.terminate(_:)), "q")])
+    add("Edit", [("Copy", #selector(NSText.copy(_:)), "c"), ("Select All", #selector(NSText.selectAll(_:)), "a")])
+    add("Window", [("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
+                   ("Close", #selector(NSWindow.performClose(_:)), "w")])
+    return bar
+}
+
+@MainActor
+private func runApp(setup: Bool) {
+    let app = NSApplication.shared
+    let lookout = Lookout(setup: setup)
+    app.setActivationPolicy(setup ? .accessory : .regular)
+    app.mainMenu = makeMenu()
+    app.delegate = lookout
+    // Set before launch ends, or macOS drops the click that started the app.
+    UNUserNotificationCenter.current().delegate = lookout
+    // Both keep only weak references to their delegate.
+    withExtendedLifetime(lookout) { app.run() }
+}
+
+private let arguments = Array(CommandLine.arguments.dropFirst())
+switch arguments.first {
+case "--recent":
+    guard arguments.count == 3, let start = Int64(arguments[1]), let end = Int64(arguments[2]) else { fail("Usage: --recent START END", 64) }
+    guard let data = recentFiles(start: start, end: end) else { fail("Cannot list recent files.") }
+    do { try FileHandle.standardOutput.write(contentsOf: data) } catch { exit(1) }
+case "--notify":
+    guard arguments.count == 2 else { fail("Usage: --notify ID", 64) }
+    // Lookout stops this program after 5 seconds. End first, with a reason.
+    DispatchQueue.global().asyncAfter(deadline: .now() + 4) { fail("macOS did not answer in time.") }
+    Task.detached { await notify(arguments[1]) }
+    dispatchMain()
+case "--setup" where arguments.count == 1:
+    MainActor.assumeIsolated { runApp(setup: true) }
+case let option? where option.hasPrefix("--"):
+    fail("Unknown option \(option)", 64)
+default:
+    MainActor.assumeIsolated { runApp(setup: false) }
+}

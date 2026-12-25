@@ -41,6 +41,12 @@ if launchctl print "$domain/$label" >/dev/null 2>&1 || [[ -e "$plist" || -L "$pl
   echo 'Check existing Lookout job or state before installing.' >&2
   exit 1
 fi
+app="$HOME/Applications/Lookout.app"
+program="$app/Contents/MacOS/Lookout"
+if [[ -L "$app" || -L "$program" || ! -f "$program" || ! -x "$program" ]]; then
+  echo 'Run disk-app/install.sh first. Disk alerts need Lookout.app.' >&2
+  exit 1
+fi
 private_state
 mkdir -p "$bin" "$HOME/Library/LaunchAgents"
 for src in lookout disk-monitor/lookout-disk; do
