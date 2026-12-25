@@ -163,7 +163,8 @@ priv fn query(at: str) -> str {
          OR ends GLOB '*is running*' OR ends GLOB '*are running*' OR ends GLOB '*in progress*' OR ends GLOB '*report back*'
          OR ends GLOB '*i''ll *' OR ends GLOB '*i’ll *' OR ends GLOB '*i will *' OR ends GLOB '*once it *' OR ends GLOB '*once they *' OR ends GLOB '*once the *'
          OR ends GLOB '*when it finish*' OR ends GLOB '*when they finish*' OR ends GLOB '* continues.*' OR ends GLOB '* continue.*'
-         OR ends GLOB '*in the background*' OR ends GLOB '* so far*' AS interim,
+         OR ends GLOB '*in the background*' OR ends GLOB '* so far*'
+         OR substr(msg,-140) GLOB '*started *run.' OR substr(msg,-140) GLOB '*started *tests.' AS interim,
        ends GLOB '* now[ .,:]*' OR ends GLOB '* now running*' OR ends GLOB '*i am *ing *' OR ends GLOB '*i''m *ing *' OR ends GLOB '*i’m *ing *'
          OR ends GLOB '*next i *' OR ends GLOB '*next, i *' AS busy
      FROM (SELECT *,substr(msg,1,600)||' ' AS head,substr(msg,1,600)||' '||substr(msg,-600)||' ' AS ends

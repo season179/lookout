@@ -26,6 +26,8 @@ priv struct Report {
     command_elapsed: u64 = 0
     baseline: u64 = 0
     cpu: str = "unknown"
+    delivery: str = ""
+    permissions_sent: u64 = 0
 }
 
 priv fn state_path(home: str) -> str {
@@ -92,7 +94,11 @@ priv fn same_evidence(p: Report, now: u64, signal: str, o: Options, s: Sample, p
 priv fn reuse(old: Report, now: u64, signal: str, o: Options, s: Sample) -> bool {
     if old.revision != s.revision || old.parent != s.parent { return false }
     // New work invalidates advice immediately. Healthy work still gets its full interval.
-    if old.signal.is_empty() && (!old.code.is_empty() || old.source == "rule") && old.event != s.event { return false }
+    if old.signal.is_empty() && (!old.code.is_empty() || old.source == "rule") && old.event != s.event {
+        // Streaming output from the same open command should not cause a call on every scan.
+        let .Ok(at) = try old.event.find(":active@") else { return false }
+        if old.source != "drex" || !s.event.starts_with(old.event[0..at+8]) { return false }
+    }
     old.source != "deferred" && old.provider == o.provider && old.model == o.model && old.signal == signal &&
         old.checked <= now && now < old.due && old.due - old.checked == old.judgment.seconds && accepted(old.judgment)
 }
@@ -127,6 +133,18 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
         let s = rows[index]
         let code = diagnose(s)
         if code.is_empty() && duplicate(s,rows) { code = "duplicate" }
+        // A delivered permissions notice must not hide a later scope problem for ten minutes.
+        let permissions_sent: u64 = 0
+        if s.approvals >= APPROVAL_LIMIT {
+            for p in prev {
+                if p.run != s.run { continue }
+                if p.permissions_sent > 0 || (p.code == "permissions" && (p.delivery == "steered" || p.delivery == "notified")) {
+                    permissions_sent = 1
+                    if code == "permissions" { code = "" }
+                }
+                break
+            }
+        }
         let signal = code.clone()
         let probe = if s.pending > 0 { observe(s.command, processes) } else { Observation {} }
         let n = probe.matches
@@ -160,6 +178,9 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             r.command_elapsed = s.command_elapsed
             r.baseline = s.baseline
             if !signal.is_empty() { r.event = s.event.clone() }
+            else if r.event != s.event { r.code = "" }
+            r.delivery = ""
+            r.permissions_sent = permissions_sent
             r.advice = advice_for(r.code)
             results.push(move r)
             continue
@@ -192,7 +213,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             quiet: s.quiet, pending: s.pending, process_matches: n, provider: o.provider.clone(), model: o.model.clone(),
             source: source, judgment: j, observed: now, checked: now, due: due, signal: signal,
             revision: s.revision.clone(), event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
-            command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone()
+            command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone(), permissions_sent: permissions_sent
         })
     }
     results

@@ -172,6 +172,8 @@ db=$tmp/rules.sqlite label='rule fixture'
   # The worker ended but its assignment stayed open (cases 11 and 19).
   assigned done running completed 'PASS. No findings.'
   assigned broke running failed 'The provider stopped.'
+  assigned rerunning running completed 'I fixed the code and started the focused unit test rerun.'
+  cmd rerunning 0 running 07:12:00 '' 'make rerunning' ''
   assigned closed completed completed 'PASS. No findings.'
   # Ended its turn to wait for a background command, which will wake it.
   assigned parked running completed 'There was no failure so far. I will report the counts when the run ends.'
@@ -214,6 +216,7 @@ for id in later undecided phase tally digging planning; do want $id ''; done
 for id in done broke; do reconciled $id 1; done
 for id in closed parked resumed leftover; do reconciled $id 0; done
 want leftover handoff
+want rerunning check_command
 want verdict handoff; advised verdict
 want stalled slow; advised stalled
 want chatty ''
