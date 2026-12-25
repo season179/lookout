@@ -8,18 +8,28 @@ private func check(_ name: String, _ ok: Bool) {
     if ok { passed += 1 } else { failed += 1; print("FAIL: \(name)") }
 }
 
-/// One report row. `seen` and `asked` are ages in seconds.
-private func row(_ source: String, _ provider: String = "drex", seen: Int = 5, asked: Int = 5) -> [String: Any] {
+/// One report row. `seen` and `asked` are ages in seconds. `with` replaces fields.
+private func row(_ source: String, _ provider: String = "drex", seen: Int = 5, asked: Int = 5,
+                 progress: String = "unknown", with changes: [String: Any] = [:]) -> [String: Any] {
     let t = Int(now.timeIntervalSince1970)
     return ["id": "t", "parent": "", "run": "r", "name": "审查 \"x\"", "code": "", "advice": "", "quiet": 1, "pending": 0,
             "process_matches": 0, "provider": provider, "model": "m", "source": source, "signal": "",
-            "judgment": ["progress": "unknown", "seconds": 195, "confidence": 0.5],
-            "observed": t - seen, "checked": t - asked, "due": t - asked + 195]
+            "judgment": ["progress": progress, "seconds": 195, "confidence": 0.5],
+            "observed": t - seen, "checked": t - asked, "due": t - asked + 195].merging(changes) { $1 }
 }
 private func json(_ rows: [[String: Any]]) -> Data { try! JSONSerialization.data(withJSONObject: rows) }
 private func ago(_ seconds: Double) -> Date { now.addingTimeInterval(-seconds) }
 private func look(_ rows: [[String: Any]], age: Double = 3, lastDrex: Date? = nil) -> Status {
     assess(data: json(rows), modified: ago(age), now: now, lastDrex: lastDrex)
+}
+/// The menu sections as "label: value" lines. The test time is 08:00:00 UTC.
+private func menu(_ status: Status, at time: Date = now) -> [String] {
+    status.sections(now: time, timeZone: .gmt, locale: Locale(identifier: "en_GB")).flatMap { section in
+        ["# " + section.title] + section.lines.map { "\($0.label): \($0.value)" }
+    }
+}
+private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
+    check("\(name): want \(want), got \(got)", got == want)
 }
 
 @main enum StatusChecks {
@@ -91,6 +101,8 @@ private func look(_ rows: [[String: Any]], age: Double = 3, lastDrex: Date? = ni
         check("recovery and failure have different headlines", back.headline != down.headline)
         check("fallback count", back.fallbacks == 1 && back.workers == 2)
 
+        checkSections()
+
         // Any mix and order of valid rows: fallback wins, then Drex, then waiting.
         var seed: UInt64 = 20_261_225
         func next(_ n: Int) -> Int { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Int(seed >> 33) % n }
@@ -107,5 +119,76 @@ private func look(_ rows: [[String: Any]], age: Double = 3, lastDrex: Date? = ni
         check("random mixes finished", true)
         print("Menu status checks: \(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
+    }
+
+    static func checkSections() {
+        let none = "Last Drex answer: None since this icon started"
+        let t = Int(now.timeIntervalSince1970)
+        let busy = look([
+            row("drex", asked: 65, progress: "advancing", with: ["model": "drex-max-v2.5", "pending": 2, "due": t + 10]),
+            row("drex", progress: "advancing", with: ["code": "quiet"]),
+            row("drex", progress: "blocked", with: ["code": "investigate", "pending": 1]),
+            row("drex", progress: "unknown"),
+            row("drex", progress: "waiting", with: ["code": "quiet"]),
+            row("fallback", asked: 35, with: ["code": "check_command", "pending": 1]),
+            // Only Drex answers count as progress.
+            row("rule", progress: "looping", with: ["code": "handoff", "pending": 3]),
+        ])
+        let busyMenu = [
+            "# Decisions", "Drex model: drex-max-v2.5", "Last Drex answer: 07:59:55 (5 sec ago)",
+            "Last Drex failure: 07:59:25 (35 sec ago)", "Next decision: 08:00:10 (in 10 sec)",
+            "By source: 5 Drex, 1 fallback, 1 rule",
+            "# Worker activity", "Drex progress: 2 advancing, 1 waiting, 1 blocked", ": 1 unclear", "Pending commands: 7",
+            "Signals: 1 may be stuck", ": 1 done, commands still open", ": 1 command silent 2+ min", ": 2 quiet 3+ min",
+        ]
+        checkMenu("busy scan", menu(busy), busyMenu)
+        check("summary", busy.summary(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))
+            == "7 workers, last scan: 07:59:57 (3 sec ago)")
+        check("an open menu moves a passed due time to due now",
+              menu(busy, at: now.addingTimeInterval(10)).contains("Next decision: Due now"))
+
+        checkMenu("fallback only", menu(look([row("fallback", progress: "advancing")])), [
+            "# Decisions", "Drex model: m", none, "Last Drex failure: 07:59:55 (5 sec ago)",
+            "Next decision: 08:03:10 (in 3 min)", "By source: 1 fallback",
+            "# Worker activity", "Pending commands: None", "Signals: None",
+        ])
+        checkMenu("idle", menu(look([], lastDrex: ago(900))), [
+            "# Decisions", "Drex model: Unknown while idle", "Last Drex answer: 07:45:00 (15 min ago)",
+            "# Worker activity", "Pending commands: None", "Signals: None",
+        ])
+        check("local rules show no Drex model", !menu(look([row("local", "local")])).contains { $0.hasPrefix("Drex model") })
+        check("a deferred worker is due now", menu(look([row("deferred"), row("drex")])).contains("Next decision: Due now"))
+        for due in [t - 6, t + 311] {
+            check("an impossible due time is not shown",
+                  !menu(look([row("drex", with: ["due": due])])).contains { $0.hasPrefix("Next decision") })
+        }
+
+        // An old or copied report may keep the last answer time, but no current values.
+        let rows = [row("drex", seen: 100, asked: 100, progress: "advancing", with: ["code": "quiet", "pending": 4])]
+        for (name, status) in [("stale file", look(rows, age: 99)), ("old report with a new date", look(rows))] {
+            checkMenu(name, menu(status), ["# Decisions", "Last Drex answer: 07:58:20 (1 min ago)"])
+        }
+
+        // Report text never reaches the menu. Only a short plain model name does.
+        let bad = "LEAK\u{202E}\n$(id)"
+        let hostile = look([row("drex", progress: bad, with: [
+            "id": bad, "run": bad, "name": bad, "advice": bad, "signal": bad, "code": bad, "model": bad])])
+        let shown = menu(hostile)
+        check("hostile text is not shown", !(shown + [hostile.headline, hostile.summary(now: now)]).joined().contains("LEAK"))
+        for line in ["Drex model: unrecognized name", "Drex progress: 1 unclear", "Signals: 1 other"] {
+            check("hostile text becomes \(line)", shown.contains(line))
+        }
+        let longest = String(repeating: "a", count: 40)
+        for (model, want) in [(longest, longest), (longest + "a", "unrecognized name"), ("", "unrecognized name"),
+                              ("dréx", "unrecognized name"), ("a b", "unrecognized name")] {
+            check("model \(model)", menu(look([row("drex", with: ["model": model])])).contains("Drex model: " + want))
+        }
+
+        for pending: Any in [-1, 1_000_001, Int.max, 1.5, "3", NSNull()] {
+            let status = look([row("drex"), row("drex", with: ["pending": pending])])
+            check("pending \(pending) is unavailable", status.health == .unavailable)
+            checkMenu("pending \(pending)", menu(status), ["# Decisions", none])
+        }
+        check("the largest pending count is accepted", look([row("drex", with: ["pending": 1_000_000])]).pending == 1_000_000)
     }
 }

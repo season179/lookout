@@ -51,21 +51,67 @@ extension Health {
     }
 }
 
+/// A read-only menu row. macOS dims the text of plain menu items that do nothing, but not of views.
+@MainActor
+final class RowView: NSView {
+    enum Style { case title, plain, header, line }
+    private let label = NSTextField(labelWithString: "")
+    private let value = NSTextField(labelWithString: "")
+
+    init(_ style: Style) {
+        let height: CGFloat = style == .title ? 26 : 21
+        super.init(frame: NSRect(x: 0, y: 0, width: 410, height: height))
+        let size = NSFont.menuFont(ofSize: 0).pointSize
+        let left: CGFloat = 16, column: CGFloat = style == .line ? 148 : left
+        // Equal digit widths keep the text still while the times count.
+        value.font = switch style {
+        case .title: .systemFont(ofSize: size + 1, weight: .bold)
+        case .header: .systemFont(ofSize: size - 1, weight: .semibold)
+        case .plain, .line: .monospacedDigitSystemFont(ofSize: size, weight: .regular)
+        }
+        label.font = .systemFont(ofSize: size)
+        label.textColor = .secondaryLabelColor
+        value.textColor = .labelColor
+        for (field, x, end) in [(label, left, column), (value, column, frame.width - left)] {
+            field.lineBreakMode = .byTruncatingTail
+            let line = ceil(field.intrinsicContentSize.height)
+            field.frame = NSRect(x: x, y: ((height - line) / 2).rounded(), width: end - x, height: line)
+            field.setAccessibilityElement(false)
+            addSubview(field)
+        }
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    func show(_ text: String, label name: String = "") {
+        label.stringValue = name
+        value.stringValue = text
+        setAccessibilityLabel(name.isEmpty ? text : name + ": " + text)
+    }
+}
+
 @MainActor
 final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
-    private let headline = NSMenuItem()
-    private var details: [NSMenuItem] = []
+    private let headline = RowView(.title)
+    private let summary = RowView(.plain)
+    /// The items between the summary and Quit, and the sections that they were made for.
+    private var body: [NSMenuItem] = []
+    private var lines: [RowView] = []
+    private var layout: [String] = []
     private var shown: Health?
     private var lastDrex: Date?
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        item.autosaveName = "Lookout"
         menu.autoenablesItems = false
         menu.delegate = self
-        headline.isEnabled = false
-        menu.addItem(headline)
+        for row in [headline, summary] { menu.addItem(menuItem(row)) }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit Lookout Menu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
@@ -100,39 +146,54 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return assess(data: report?.data, modified: report?.modified, now: Date(), lastDrex: lastDrex)
     }
 
-    /// Full-strength text. The menu dims plain titles of items that do nothing.
-    private func legible(_ text: String, _ font: NSFont) -> NSAttributedString {
-        NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+    /// Replaces the section rows, but only when the number of lines changes.
+    private func lay(_ sections: [Section]) {
+        let wanted = sections.map { "\($0.title) \($0.lines.count)" }
+        guard wanted != layout else { return }
+        body.forEach(menu.removeItem)
+        body = []
+        lines = []
+        for section in sections {
+            let header = RowView(.header)
+            header.show(section.title)
+            let added = section.lines.map { _ in RowView(.line) }
+            lines += added
+            body += [.separator()] + ([header] + added).map(menuItem)
+        }
+        for (index, item) in body.enumerated() { menu.insertItem(item, at: index + 2) }
+        layout = wanted
+    }
+
+    private func menuItem(_ row: RowView) -> NSMenuItem {
+        let item = NSMenuItem()
+        item.view = row
+        return item
     }
 
     private func show(_ status: Status, now: Date) {
         lastDrex = status.lastDrex
-        let lines = status.details(now: now)
-        headline.attributedTitle = legible(status.headline, .boldSystemFont(ofSize: NSFont.systemFontSize))
-        while details.count < lines.count {
-            let line = NSMenuItem()
-            line.isEnabled = false
-            details.append(line)
-            menu.insertItem(line, at: details.count)
-        }
-        for (index, line) in details.enumerated() {
-            line.isHidden = index >= lines.count
-            if index < lines.count { line.attributedTitle = legible(lines[index], .menuFont(ofSize: 0)) }
-        }
+        let sections = status.sections(now: now)
+        let overview = status.summary(now: now)
+        headline.show(status.headline)
+        summary.show(overview)
+        lay(sections)
+        for (row, line) in zip(lines, sections.flatMap(\.lines)) { row.show(line.value, label: line.label) }
 
         guard let button = item.button else { return }
         if shown != status.health {
             button.image = status.health.icon
             shown = status.health
         }
-        button.toolTip = (["Lookout: " + status.headline] + lines).joined(separator: "\n")
+        button.toolTip = "Lookout: " + status.headline + "\n" + overview
         button.setAccessibilityLabel("Lookout: " + status.headline)
-        button.setAccessibilityHelp(lines.joined(separator: ". "))
+        button.setAccessibilityHelp(overview)
     }
 }
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared
+    // Hint at a visible first position on crowded menu bars. A saved user position wins.
+    UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position Lookout": 320.0])
     let menuBar = MenuBar()
     app.setActivationPolicy(.accessory)
     app.delegate = menuBar

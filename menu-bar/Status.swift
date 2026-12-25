@@ -18,6 +18,35 @@ enum Health: String, CaseIterable {
     case unavailable
 }
 
+/// Who made a worker's current decision. The raw value is the menu wording.
+enum Decider: String, CaseIterable {
+    case drex = "Drex", fallback, rule, local, adapter = "other model", deferred
+}
+
+/// Drex's view of a worker. An unknown label counts as unclear, never as progress.
+enum Progress: String, CaseIterable {
+    case advancing, waiting, looping, blocked, unclear
+}
+
+/// The monitor's signal codes, most urgent first. A new code counts as other, and its text is never shown.
+enum Signal: String, CaseIterable {
+    case waitingInput = "waiting_input", investigate, handoff, repeated = "repeat", duplicate
+    case checkCommand = "check_command", quiet, other
+
+    var label: String {
+        switch self {
+        case .waitingInput: return "waiting for input"
+        case .investigate: return "may be stuck"
+        case .handoff: return "done, commands still open"
+        case .repeated: return "repeating a command"
+        case .duplicate: return "same command as another"
+        case .checkCommand: return "command silent 2+ min"
+        case .quiet: return "quiet 3+ min"
+        case .other: return "other"
+        }
+    }
+}
+
 struct Status: Equatable {
     var health: Health
     /// Nil unless the scan is fresh.
@@ -28,13 +57,46 @@ struct Status: Equatable {
     /// When Drex last really answered. Reused answers keep their original time.
     var lastDrex: Date?
     var lastFallback: Date?
+
+    // Everything below is empty unless the scan is fresh.
+    var model: String?
+    /// The earliest due time. A deferred worker is always due.
+    var nextDue: Date?
+    var deciders: [Decider: Int] = [:]
+    /// Drex answers only.
+    var progress: [Progress: Int] = [:]
+    var signals: [Signal: Int] = [:]
+    var pending = 0
 }
 
 private struct Row: Decodable {
+    struct Judgment: Decodable { let progress: String }
+    let model: String
+    let code: String
+    let pending: Int
+    let due: Int
+    let judgment: Judgment
     let provider: String
     let source: String
     let observed: Int
     let checked: Int
+
+    var decider: Decider {
+        switch source {
+        case "drex": return .drex
+        case "fallback": return .fallback
+        case "rule": return .rule
+        case "local": return .local
+        case "deferred": return .deferred
+        default: return .adapter
+        }
+    }
+
+    /// Nil when the due time breaks the monitor's own limits.
+    var dueTime: Int? {
+        if source == "deferred" { return observed }
+        return due >= checked && due <= checked + longestReuse ? due : nil
+    }
 }
 
 /// The monitor scans every 15 seconds. Its report is stale after a minute, as in `lookout`.
@@ -55,16 +117,16 @@ func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? 
           rows.allSatisfy({ valid($0, latest: latest) })
     else { return Status(health: .unavailable, lastDrex: known) }
 
-    func newest(_ rows: [Row]) -> Date? {
-        rows.map(\.checked).max().map { Date(timeIntervalSince1970: TimeInterval($0)) }
-    }
+    func date(_ seconds: Int) -> Date { Date(timeIntervalSince1970: TimeInterval(seconds)) }
+    func newest(_ rows: [Row]) -> Date? { rows.map(\.checked).max().map(date) }
+    func count<Key: Hashable>(_ keys: [Key]) -> [Key: Int] { keys.reduce(into: [:]) { $0[$1, default: 0] += 1 } }
     let answered = rows.filter { $0.source == "drex" }
     let failed = rows.filter { $0.source == "fallback" && $0.provider == "drex" }
     var status = Status(health: .stale, scanned: modified)
     status.lastDrex = [known, newest(answered)].compactMap { $0 }.max()
 
     // A copied or touched file has a new date but old rows.
-    let oldest = rows.map(\.observed).min().map { Date(timeIntervalSince1970: TimeInterval($0)) }
+    let oldest = rows.map(\.observed).min().map(date)
     guard now.timeIntervalSince(modified) <= staleAfter,
           now.timeIntervalSince(oldest ?? now) <= staleAfter + scanTime
     else { return status }
@@ -72,6 +134,12 @@ func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? 
     status.workers = rows.count
     status.fallbacks = failed.count
     status.lastFallback = newest(failed)
+    status.model = rows.first { $0.provider == "drex" }.map { printable($0.model) }
+    status.nextDue = rows.compactMap(\.dueTime).min().map(date)
+    status.deciders = count(rows.map(\.decider))
+    status.progress = count(answered.map { Progress(rawValue: $0.judgment.progress) ?? .unclear })
+    status.signals = count(rows.filter { !$0.code.isEmpty }.map { Signal(rawValue: $0.code) ?? .other })
+    status.pending = rows.reduce(0) { $0 + $1.pending }
     if rows.isEmpty { status.health = .idle }
     else if !failed.isEmpty { status.health = .fallback }
     else if !answered.isEmpty { status.health = .drex }
@@ -80,10 +148,23 @@ func assess(data: Data?, modified: Date?, now: Date, lastDrex remembered: Date? 
     return status
 }
 
+/// The model name is the only report text in the menu, so only a short plain name passes.
+private func printable(_ model: String) -> String {
+    let plain = model.utf8.allSatisfy { byte in
+        switch byte {
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+             UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "-"), UInt8(ascii: "_"): return true
+        default: return false
+        }
+    }
+    return plain && (1...40).contains(model.utf8.count) ? model : "unrecognized name"
+}
+
 private func valid(_ row: Row, latest: Date) -> Bool {
     let times = 1...253_402_300_799
     guard times.contains(row.checked), times.contains(row.observed),
           row.checked <= row.observed, row.observed - row.checked <= longestReuse,
+          (0...1_000_000).contains(row.pending),
           TimeInterval(row.observed) <= latest.timeIntervalSince1970
     else { return false }
     switch row.source {
@@ -115,34 +196,70 @@ extension Status {
         }
     }
 
-    /// The menu's detail lines, top to bottom.
-    func details(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> [String] {
+    /// One line under the headline. Also the tooltip.
+    func summary(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+        let scan = scanned.map { stamp($0, now: now, timeZone: timeZone, locale: locale) } ?? "unknown"
+        guard let workers, workers > 0 else { return "Last scan: " + scan }
+        return "\(workers) \(workers == 1 ? "worker" : "workers"), last scan: " + scan
+    }
+
+    /// The menu below the summary. The number of lines has a fixed limit, whatever the report holds.
+    func sections(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> [Section] {
         func time(_ date: Date) -> String { stamp(date, now: now, timeZone: timeZone, locale: locale) }
-        var lines = ["Last scan: " + (scanned.map(time) ?? "unknown")]
-        lines.append("Last Drex answer: " + (lastDrex.map(time) ?? "none seen since this icon started"))
-        if let lastFallback { lines.append("Last Drex failure: " + time(lastFallback)) }
-        if let workers { lines.append("Workers watched: \(workers)") }
-        if let workers, fallbacks > 0 { lines.append("Using fallback: \(fallbacks) of \(workers)") }
-        return lines
+        var decisions: [Line] = []
+        if let model { decisions.append(Line("Drex model", model)) }
+        else if health == .idle { decisions.append(Line("Drex model", "Unknown while idle")) }
+        decisions.append(Line("Last Drex answer", lastDrex.map(time) ?? "None since this icon started"))
+        if let lastFallback { decisions.append(Line("Last Drex failure", time(lastFallback))) }
+        if let nextDue { decisions.append(Line("Next decision", nextDue <= now ? "Due now" : time(nextDue))) }
+        decisions += list("By source", Decider.allCases.map { ($0.rawValue, deciders[$0] ?? 0) }, perLine: 3)
+        guard workers != nil else { return [Section(title: "Decisions", lines: decisions)] }
+
+        var activity = list("Drex progress", Progress.allCases.map { ($0.rawValue, progress[$0] ?? 0) }, perLine: 3)
+        activity.append(Line("Pending commands", pending == 0 ? "None" : "\(pending)"))
+        let raised = list("Signals", Signal.allCases.map { ($0.label, signals[$0] ?? 0) }, perLine: 1)
+        activity += raised.isEmpty ? [Line("Signals", "None")] : raised
+        return [Section(title: "Decisions", lines: decisions), Section(title: "Worker activity", lines: activity)]
     }
 }
 
-/// The actual time plus its age, with the date when it was not today.
+struct Section: Equatable {
+    let title: String
+    let lines: [Line]
+}
+
+/// An empty label continues the line above.
+struct Line: Equatable {
+    let label: String
+    let value: String
+    init(_ label: String, _ value: String) { self.label = label; self.value = value }
+}
+
+/// "3 advancing, 1 blocked", without zeros, wrapped after `perLine` counts.
+private func list(_ label: String, _ counts: [(name: String, count: Int)], perLine: Int) -> [Line] {
+    let words = counts.filter { $0.count > 0 }.map { "\($0.count) \($0.name)" }
+    return stride(from: 0, to: words.count, by: perLine).map { start in
+        Line(start == 0 ? label : "", words[start..<min(start + perLine, words.count)].joined(separator: ", "))
+    }
+}
+
+/// The actual time plus its distance from now, with the date when it is not today.
 private func stamp(_ date: Date, now: Date, timeZone: TimeZone, locale: Locale) -> String {
     var calendar = Calendar(identifier: .gregorian)
     calendar.timeZone = timeZone
     let formatter = DateFormatter()
     formatter.locale = locale
     formatter.timeZone = timeZone
-    formatter.dateStyle = calendar.isDate(date, inSameDayAs: now) ? .none : .medium
+    formatter.dateStyle = calendar.isDate(date, inSameDayAs: now) ? .none : .short
     formatter.timeStyle = .medium
-    let age = max(0, Int(now.timeIntervalSince(date)))
-    let ago: String
-    switch age {
-    case ..<60: ago = "\(age) sec ago"
-    case ..<3600: ago = "\(age / 60) min ago"
-    case ..<86400: ago = "\(age / 3600) hr ago"
-    default: ago = age < 172_800 ? "1 day ago" : "\(age / 86400) days ago"
+    let gap = Int(now.timeIntervalSince(date).rounded(.down))
+    let size = abs(gap)
+    let distance: String
+    switch size {
+    case ..<60: distance = "\(size) sec"
+    case ..<3600: distance = "\(size / 60) min"
+    case ..<86400: distance = "\(size / 3600) hr"
+    default: distance = size < 172_800 ? "1 day" : "\(size / 86400) days"
     }
-    return "\(formatter.string(from: date)) (\(ago))"
+    return "\(formatter.string(from: date)) (\(gap < 0 ? "in \(distance)" : "\(distance) ago"))"
 }

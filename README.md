@@ -12,7 +12,7 @@ lookout scan        # Take the next disk sample now, using the usual inventory r
 
 ## Menu bar
 
-Click the binoculars to see when Lookout last scanned, when Nace Drex last answered and how many workers Lookout is watching. The icon reads the worker report every five seconds. It makes no network requests and shows no task names.
+Click the binoculars to see when Lookout last scanned, when Nace Drex last answered and how many workers Lookout is watching. The menu shows the configured model, the next assessment due, progress estimates, pending commands and signals worth checking. It reads the worker report every five seconds. It makes no network requests and shows no task names.
 
 | Binoculars | Meaning |
 | --- | --- |
@@ -22,7 +22,7 @@ Click the binoculars to see when Lookout last scanned, when Nace Drex last answe
 | Clock | The report is stale. Lookout expects a new scan within a minute. |
 | X | The report is missing or unreadable. |
 
-The last answer time reflects the most recent Drex decision the menu has seen since it opened. It stays visible when no workers are active.
+The last answer time reflects the most recent Drex decision the menu has seen since it started. It stays visible when no workers are active. Local checks run on every scan, even when Drex supplies the decision.
 
 With the Xcode command line tools installed, run `./menu-bar/service.sh start` once to build the icon and start it at login. **Quit Lookout Menu** hides it until the next login or start. Use `./menu-bar/service.sh stop` to disable it, then start again to install a new build. The worker and disk jobs run independently. Run `./menu-bar/verify.sh` to check the menu without changing the installed jobs.
 
