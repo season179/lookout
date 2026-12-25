@@ -152,7 +152,7 @@ final class MCPClient {
     private enum Failure: Error { case http(Int), rpc(Int), tool(String), invalidReply }
 
     private let origin: String, token: String
-    private var session: String?, version = "2025-06-18", lastID = 0
+    private var session: String?, version: String?, lastID = 0
 
     init(origin: String, token: String) {
         self.origin = origin
@@ -184,7 +184,7 @@ final class MCPClient {
                                         "thread_not_found", "thread_not_sendable"]
 
     private func open() async throws {
-        let hello = try await call("initialize", ["protocolVersion": version, "capabilities": [String: Any](),
+        let hello = try await call("initialize", ["protocolVersion": "2025-06-18", "capabilities": [String: Any](),
                                                   "clientInfo": ["name": "t3-worker-monitor", "version": "1"]])
         guard let agreed = hello["protocolVersion"] as? String, ["2025-06-18", "2025-11-25"].contains(agreed) else {
             throw Failure.invalidReply
@@ -266,10 +266,9 @@ final class MCPClient {
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
-        if let session {
-            request.setValue(session, forHTTPHeaderField: "Mcp-Session-Id")
-            request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version")
-        }
+        // Both are nil until T3 answers `initialize`. A server without sessions still needs the version.
+        request.setValue(session, forHTTPHeaderField: "Mcp-Session-Id")
+        request.setValue(version, forHTTPHeaderField: "MCP-Protocol-Version")
         let (bytes, response) = try await Direct.web.bytes(for: request, delegate: Direct.Delegate())
         guard let http = response as? HTTPURLResponse else { throw Failure.invalidReply }
         guard 200..<300 ~= http.statusCode else { throw Failure.http(http.statusCode) }
@@ -374,7 +373,7 @@ final class CallbackServer: @unchecked Sendable { // Immutable after init.
             }
         }
         port = address.sin_port.byteSwapped
-        guard ready else { close(fd); throw LoginError("Could not listen for the login.") }
+        guard ready else { throw LoginError("Could not listen for the login.") } // deinit closes the socket.
     }
 
     deinit { close(listener) }

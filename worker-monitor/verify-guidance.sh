@@ -162,6 +162,9 @@ db=$tmp/rules.sqlite label='rule fixture'
   # A verdict while the command still runs is ready to read. These other openings are not verdicts.
   claims says-pass 'PASS. No findings.'
   claims says-bold '**Verdict: PASS** at abc123.'
+  claims says-pending 'Verdict: PASS, pending command does not block.'
+  claims says-twice 'Nothing is pending in the diff. Verdict: PASS. No questions are pending.'
+  claims says-running 'Verdict: PASS. The full suite is still running in the background and does not block this verdict.'
   claims later 'Verdict will follow once the tests finish.'
   claims undecided 'Verdict: pending. Waiting for the full suite.'
   claims phase 'Pass 1 is done. Running pass 2 now.'
@@ -180,6 +183,24 @@ db=$tmp/rules.sqlite label='rule fixture'
   assigned resumed running completed 'PASS. No findings.'
   run resumed 2 07:23:00 07:23:01 '' running; msg resumed 2 07:24:50 working 2
   assigned leftover running completed 'PASS. No findings.'; cmd leftover 0 running 07:12:00 '' 'make leftover' ''
+
+  # Ended its turn with a command still open, but without a result.
+  assigned launched running completed 'Launched the full suite (task 42); awaiting completion notification.'
+  cmd launched 0 running 07:12:00 '' 'make launched' 'step 9' 07:24:50
+
+  # Both edits and changing results break a repeated-command streak.
+  for id in edited told-again looped improving; do
+    thread $id root 07:00:00 project-3; run $id 1 07:00:00 07:00:01 '' running
+    cmd $id 1 failed 07:23:00 07:23:10 "test $id" 'Tests: 3 failed, 925 passed'
+    result='Tests: 3 failed, 925 passed'
+    [ "$id" != improving ] || result='Tests: 1 failed, 927 passed'
+    cmd $id 3 failed 07:23:40 07:23:50 "test $id" "$result"
+    cmd $id 5 running 07:24:40 '' "test $id" ''
+  done
+  for n in 2 4; do
+    item edited $n file_change completed 07:2$((n / 2 + 2)):20 07:2$((n / 2 + 2)):21 '{"fileName":"a.swift"}'
+    ask told-again $n 07:2$((n / 2 + 2)):20 steer 'try again'
+  done
 
   # A verdict sat unread while a duplicate suite ran (case 01).
   thread verdict root 07:00:00; run verdict 1 07:00:00 07:00:01 07:20:00 completed
@@ -211,13 +232,15 @@ want twice ''
 want spread ''
 want pending waiting_input
 want split permissions
-for id in says-pass says-bold; do want $id handoff; done
+for id in says-pass says-bold says-pending says-twice says-running; do want $id handoff; done
+want launched ''
 for id in later undecided phase tally digging planning; do want $id ''; done
 for id in done broke; do reconciled $id 1; done
 for id in closed parked resumed leftover; do reconciled $id 0; done
 want leftover handoff
 want rerunning check_command
 want verdict handoff; advised verdict
+want edited ''; want told-again ''; want improving ''; want looped repeat
 want stalled slow; advised stalled
 want chatty ''
 want unknown check_command
@@ -234,6 +257,17 @@ at 07:22:00; want stalled check_command
 at 07:26:00; want friction permissions
 at 07:27:00; want friction ''
 same 'database hash' "$(shasum -a 256 "$db")" "$before"
+
+# One damaged old error row in another project must not stop every scan.
+db=$tmp/damaged.sqlite label='damaged fixture'
+{
+  schema
+  thread sound '' 07:00:00; run sound 1 07:00:00 07:00:01 '' running; msg sound 1 07:24:50 working
+  thread waits '' 07:20:00; run waits 1 07:20:00 '' '' starting
+  thread old '' 06:00:00 project-9; run old 1 06:00:00 06:00:01 06:01:00 failed; limit old 1 06:01:00 ''
+  echo "UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-01T06:01:00.000Z',payload_json='not-json' WHERE turn_item_id='old-i1';"
+} | load
+at 07:25:00; want sound ''; want waits not_started
 }
 
 # A fake model. It answers from answers/TASK, logs each call and keeps the evidence it was given.
@@ -275,6 +309,14 @@ labels='scope overbuild enough delegation review_scope risk'
     payload_json=json_set(payload_json,'\$.startedAt',$(t -400),'\$.completedAt',$(t -400)) WHERE turn_item_id='hidden-i2';"
   busy steered; ask steered 3 -4 steer 'PRIVATE-new-direction'; msg steered 4 -3 PRIVATE-work-after
   busy hostile; ask hostile 3 -4 steer "\$(touch $tmp/pwned) \`touch $tmp/pwned\` '; DROP TABLE orchestration_v2_projection_runs;-- 审查"
+  # Ordinary words about credentials stay readable. Values that look like credentials do not.
+  for id in plain header field cut pem; do busy $id; done
+  ask plain 3 -4 steer 'Review the OAuth \"token\" handling in Transport.swift: check expiry'
+  ask plain 4 -4 steer 'Rename the \"secret\" and \"password\" labels in Form.swift: use sentence case'
+  ask header 3 -4 steer 'Header X-API-Key: supersecret99999999'
+  item field 3 command_execution completed -4 -4 '{"input":"cat field","output":"{\"password\": \"supersecret99999999\"}"}'
+  cmd cut 3 completed -4 -4 'cat cut' "token=$(printf 'supersecret%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)"
+  cmd pem 3 completed -4 -4 'cat pem' "-----BEGIN EXAMPLE----- $(printf 'supersecret%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) -----END EXAMPLE-----"
   busy long; ask long 3 -4 steer PRIVATE-long
   echo "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'\$.text',
     replace(hex(zeroblob(100000)),'00','审查')) WHERE turn_item_id IN ('long-i1','long-i3');"
@@ -301,6 +343,9 @@ told scope work PRIVATE-work-scope
 told steered brief PRIVATE-brief-steered
 told steered direction PRIVATE-new-direction
 told hostile direction 审查
+told plain direction Transport.swift
+told plain direction Form.swift
+for id in header field cut pem; do same "$id credential in evidence" "$(grep -c supersecret "$tmp/evidence.$id")" 0; done
 if [ ! -e "$tmp/pwned" ]; then pass; else fail "$label: an instruction ran as a shell command"; fi
 same 'long evidence is valid JSON' "$(evidence long 'json_valid(e)')" 1
 size=$(wc -c <"$tmp/evidence.long" 2>/dev/null | tr -d ' ')
@@ -361,6 +406,56 @@ rescan 'settled again'
 want changed ''; want worked ''; want idle scope
 called ''
 "$bin" --status >"$out" 2>/dev/null; label='saved status'; want idle scope; clean
+
+# Drex answered 30s ago and its chosen 15s interval has passed. Keep the original
+# answer and timestamp without another call until new evidence or the age limit.
+db=$tmp/expiry.sqlite label='expiry fixture'; rm -f "$saved"
+{ schema; busy healthy ''; busy unresolved ''; } | load
+answer healthy advancing 0.95 15; answer unresolved overbuild 0.95 15
+rescan 'before expiry'
+stamp=$(($(date +%s)-30))
+sqlite3 :memory: "SELECT json_group_array(json_set(value,'\$.provider','drex','\$.source','drex','\$.model','fake',
+  '\$.checked',$stamp,'\$.due',$stamp+15)) FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/seed" && cp "$tmp/seed" "$saved" || fail 'expiry seed'
+offline() {
+  label=$1
+  NACE_API_KEY=$'invalid\nkey' "$bin" --db "$db" --provider drex --model fake --record --json >"$out" 2>/dev/null || fail "$label: monitor failed"
+}
+offline 'unchanged past chosen interval'
+for id in healthy unresolved; do
+  same "$id assessment" "$(field $id source)" drex
+  same "$id checked" "$(field $id checked)" "$stamp"
+  same "$id due" "$(field $id due)" "$((stamp+315))"
+done
+want unresolved overbuild
+msg healthy 3 -1 more-work | load
+offline 'new work after chosen interval'
+same 'healthy rechecked' "$(field healthy source)" fallback
+want unresolved overbuild
+sqlite3 :memory: "SELECT json_group_array(json_set(value,'\$.checked',$stamp-315,'\$.due',$stamp))
+  FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/seed" && cp "$tmp/seed" "$saved" || fail 'age limit seed'
+offline 'warning reached age limit'
+same 'unresolved rechecked' "$(field unresolved source)" fallback
+
+# New output from the same open command keeps a Drex alert until its next assessment. A new command does not.
+# Drex cannot be called here: the key is invalid, so the monitor stops before the request.
+db=$tmp/stream.sqlite label='stream fixture'; rm -f "$saved"
+{ schema; for id in loop drift moved; do busy $id ''; cmd $id 3 running -4 '' "make $id" one; done; } | load
+answer loop looping 0.95; answer drift overbuild 0.95; answer moved looping 0.95
+rescan 'before streaming'
+want loop investigate; want drift overbuild; want moved investigate
+sqlite3 :memory: "SELECT json_group_array(json_set(value,'\$.provider','drex','\$.source','drex','\$.model','fake'))
+  FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/seed" && cp "$tmp/seed" "$saved" || fail "$label: cannot seed"
+for n in 1 2 3; do
+  {
+    echo "UPDATE orchestration_v2_projection_turn_items SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+      payload_json=json_set(payload_json,'\$.output','line $n') WHERE turn_item_id IN ('loop-i3','drift-i3');"
+    [ $n != 1 ] || { echo "UPDATE orchestration_v2_projection_turn_items SET status='completed' WHERE turn_item_id='moved-i3';"; cmd moved 4 running -0 '' 'make other' ''; }
+  } | load
+  label="streamed line $n"
+  NACE_API_KEY=$'invalid\nkey' "$bin" --db "$db" --provider drex --model fake --record --json >"$out" 2>/dev/null || fail "$label: exit was not 0"
+  want loop investigate; same 'loop source' "$(field loop source)" drex
+  want drift overbuild; want moved ''
+done
 }
 
 case $only in all|rules) rules ;; esac

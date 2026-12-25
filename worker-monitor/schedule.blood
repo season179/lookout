@@ -62,7 +62,9 @@ priv fn duplicate(s: Sample, all: Vec<Sample>) -> bool {
 priv fn guidance_code(s: Sample, j: Judgment) -> str {
     if j.confidence < 0.85 { return "" }
     if j.progress == "blocked" || j.progress == "looping" { return "investigate" }
-    // Never infer the user's intent from the task title alone.
+    // Missing or redacted instructions can change what counts as scope.
+    let withheld = "[withheld: possible credential]"
+    if s.brief.contains(withheld) || s.direction.contains(withheld) || s.goal.contains(withheld) { return "" }
     if !guidance(j.progress) || (s.brief.is_empty() && s.direction.is_empty() && s.goal.is_empty()) ||
         (s.work.is_empty() && s.activity.is_empty()) { return "" }
     j.progress.clone()
@@ -88,7 +90,14 @@ priv fn same_evidence(p: Report, now: u64, signal: str, o: Options, s: Sample, p
         (p.source == "drex" || p.source == "rule") && p.signal == signal && p.checked <= now &&
         p.revision == s.revision && p.parent == s.parent && p.assessed_event == s.event &&
         p.pending == s.pending && p.cpu == probe.cpu && p.process_matches == probe.matches &&
-        p.due >= p.checked && p.due - p.checked == p.judgment.seconds && accepted(p.judgment)
+        p.due >= p.checked && (p.due - p.checked == p.judgment.seconds || p.due - p.checked == MAX_DELAY) &&
+        accepted(p.judgment)
+}
+
+/// Retain the original check time. Once the chosen interval expires, any new
+/// evidence should cause a call, even before the maximum age shown in the menu.
+priv fn hold_unchanged(p: Report, now: u64) -> bool {
+    p.source == "drex" && now >= p.checked && now - p.checked < MAX_DELAY
 }
 
 /// The model chooses the next assessment. Each scan still checks hard signals.
@@ -142,8 +151,8 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
                 if p.permissions_sent > 0 || (p.code == "permissions" && (p.delivery == "steered" || p.delivery == "notified" || p.delivery == "uncertain")) {
                     permissions_sent = 1
                     if code == "permissions" { code = "" }
+                    break
                 }
-                break
             }
         }
         let signal = code.clone()
@@ -162,8 +171,18 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
                 prior = p.judgment.progress.clone()
                 silence = p.quiet
                 unchanged = same_evidence(p, now, signal, o, s, probe)
-                if reuse(p, now, signal, o, s) || (unchanged && !p.code.is_empty() &&
-                    p.source == "drex" && now - p.checked < MAX_DELAY) { cached = .Some(p.clone()) }
+                if reuse(p, now, signal, o, s) {
+                    cached = .Some(p.clone())
+                } else if unchanged && p.source == "drex" {
+                    if hold_unchanged(p, now) {
+                        let kept = p.clone()
+                        kept.due = p.checked + MAX_DELAY
+                        cached = .Some(move kept)
+                    } else if !p.code.is_empty() {
+                        // Reassess an unresolved warning at the safety limit.
+                        unchanged = false
+                    }
+                }
                 break
             }
         }
@@ -180,7 +199,6 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             r.baseline = s.baseline
             // Forward live progress for escalation. Keep the original evidence marker
             // so that new output gets assessed when the chosen interval expires.
-            if r.event != s.event && r.code == "investigate" { r.code = "" }
             r.event = s.event.clone()
             r.delivery = ""
             r.permissions_sent = permissions_sent
@@ -284,6 +302,16 @@ test "an unchanged Drex assessment does not need another call at expiry" {
     let obs = Observation {}
     assert !reuse(old, 25, "", o, s)
     assert same_evidence(old, 25, "", o, s, obs)
+    assert hold_unchanged(old, 25)
+    old.due = 325
+    assert same_evidence(old, 40, "", o, s, obs)
+    assert hold_unchanged(old, 324)
+    assert !hold_unchanged(old, 325)
+    s.event = "changed"
+    assert !reuse(old, 40, "", o, s)
+    assert !same_evidence(old, 40, "", o, s, obs)
+    old.due = 25
+    s.event = "file:4"
     assert !same_evidence(old, 25, "quiet", o, s, obs)
     assert !same_evidence(old, 25, "", o, s, Observation { matches: 1, cpu: "active" })
     s.event = "file:5"
@@ -311,6 +339,8 @@ test "scope advice requires both direction and evidence of actual work" {
     let j = Judgment { progress: "overbuild", seconds: 75, confidence: 0.99 }
     assert guidance_code(s, j) == ""
     s.activity = "new dependency"
+    assert guidance_code(s, j) == ""
+    s.brief = "[withheld: possible credential]"
     assert guidance_code(s, j) == ""
     s.brief = "fix a spelling mistake"
     assert guidance_code(s, j) == "overbuild"

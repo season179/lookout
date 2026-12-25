@@ -64,7 +64,7 @@ The local default is a small rules-based decision tree. It sets the next delay a
 1. What best describes progress against the request, including whether intervention would help?
 2. When should Lookout check again?
 
-Local signals take priority without a Drex call. The first answer alone supplies the confidence for intervention. A new instruction invalidates a saved judgment. New activity invalidates old guidance. Unchanged evidence, including Lookout's own messages, does not need another assessment.
+Local signals take priority without a Drex call. The first answer alone supplies the confidence for intervention. A new instruction invalidates a saved judgment. New activity invalidates old guidance. If nothing changes, Lookout retains the answer for up to 315 seconds and checks again sooner if new evidence arrives after the chosen interval. At that limit, Lookout reassesses an unresolved warning and retires a healthy answer. Lookout’s own messages do not count as progress.
 
 The adapter uses the system curl. The default model is pinned to drex-max-v2.5.
 

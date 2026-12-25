@@ -150,7 +150,11 @@ struct TransportTests {
         check("steer steps", steps == ["initialize", "notifications/initialized", "t3_thread_read", "t3_thread_send", "DELETE"], steps)
         check("path and login", requests.allSatisfy { $0.path == "/mcp" && $0.headers["authorization"] == "Bearer tok" })
         check("session", requests.map { $0.headers["mcp-session-id"] ?? "" } == ["", "s1", "s1", "s1", "s1"])
-        check("version header", requests.dropFirst().allSatisfy { $0.headers["mcp-protocol-version"] == "2025-06-18" })
+        check("version header", requests.map { $0.headers["mcp-protocol-version"] ?? "" } == [""] + Array(repeating: "2025-06-18", count: 4))
+        let (stateless, statelessSteps, statelessRequests) = await deliver(on("initialize") { result($0, ["protocolVersion": "2025-11-25"]) })
+        check("no session", stateless == "steered" && statelessSteps == steps.dropLast(), statelessSteps)
+        check("version without session", statelessRequests.map { $0.headers["mcp-protocol-version"] ?? "" } == [""] + Array(repeating: "2025-11-25", count: 3)
+              && statelessRequests.allSatisfy { $0.headers["mcp-session-id"] == nil })
         check("steer arguments", arguments(requests[3]) as? [String: String]
               == ["threadId": "t1", "message": "检查 \"x\"\u{2028}y", "mode": "steer", "clientRequestId": "q1"], arguments(requests[3]))
         let (notified, leadSteps, leadRequests) = await deliver(run: nil)

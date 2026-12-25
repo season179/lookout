@@ -14,6 +14,8 @@ enum Check {
     case openRequest
     /// The run has ended with no command or worker left, yet its lead still counts the task as open.
     case endedRun
+    /// T3 has recorded no start for the run.
+    case unstarted
 }
 
 struct Rule {
@@ -40,10 +42,10 @@ let rules: [Rule] = [
     Rule(code: "reconcile", family: "reconcile", leadFirst: true, solo: false, checks: [.silence, .endedRun],
          what: "A worker's run has ended, but its assignment is still open.",
          next: "Read the worker's last result, and check for work or children that it left pending, before you consider a replacement. A failed run can still hold a usable result. Then close the assignment or continue it."),
-    Rule(code: "quota", family: "quota", leadFirst: true, solo: false, checks: [.silence],
+    Rule(code: "quota", family: "quota", leadFirst: true, solo: false, checks: [.silence, .unstarted],
          what: "A delegated task has not started, and its provider recently reported a usage limit, possibly to another worker.",
          next: "Check the provider's limit and whether an account switch let this worker start. Account for this attempt before you use another account or provider that your instructions allow."),
-    Rule(code: "not_started", family: "not_started", leadFirst: true, solo: false, checks: [.silence],
+    Rule(code: "not_started", family: "not_started", leadFirst: true, solo: false, checks: [.silence, .unstarted],
          what: "A delegated task was accepted, but its worker shows no sign of starting.",
          next: "Check the worker's status and its provider limit. Account for this attempt before you assign a replacement."),
     Rule(code: "permissions", family: "permissions", leadFirst: true,
@@ -238,6 +240,7 @@ final class T3 {
             // An ended run cannot be steered, but its lead can still act on a command that it left open.
             throw Hold.ended
         }
+        if rule.checks.contains(.unstarted), try hasStarted(row.run) { throw Hold.resolved }
         if rule.checks.contains(.openCommand), try !hasOpenCommand(row.run) { throw Hold.resolved }
         if rule.checks.contains(.openRequest), try !hasRequest(row.id) { throw Hold.resolved }
         if rule.checks.contains(.silence), try hasActivity(row.run, after: row.observed - 5) { throw Hold.activity }
@@ -251,6 +254,7 @@ final class T3 {
             if try stopped(parent, run) { throw Hold.interrupted }
             guard try isOpenTask(parent, child: row.id, rule) else { throw Hold.taskClosed }
             if try hasDirection(parent, after: row.evidence) { throw Hold.direction }
+            if let root = try root(of: row.id), root != parent, try hasDirection(root, after: row.evidence) { throw Hold.direction }
             if thread == parent { goal = run }
         }
         // A message to a thread with an open request could be taken as the answer.
@@ -267,6 +271,13 @@ final class T3 {
             SELECT CASE WHEN json_extract(payload_json,'$.lineage.relationshipToParent')='subagent'
               THEN json_extract(payload_json,'$.lineage.parentThreadId') END
             FROM orchestration_v2_projection_threads WHERE thread_id=? AND archived_at IS NULL AND deleted_at IS NULL
+            """, thread)?[0]
+    }
+
+    /// The top lead, where the user gives direction to nested workers.
+    private func root(of thread: String) throws -> String? {
+        try value("""
+            SELECT json_extract(payload_json,'$.lineage.rootThreadId') FROM orchestration_v2_projection_threads WHERE thread_id=?
             """, thread)?[0]
     }
 
@@ -287,6 +298,14 @@ final class T3 {
             SELECT 1 FROM orchestration_v2_projection_turn_items
             WHERE thread_id=? AND run_id=? AND type='run_interrupt_request' LIMIT 1
             """, thread, run.id) != nil
+    }
+
+    /// A run can be marked running before its provider starts, so the status alone proves nothing.
+    private func hasStarted(_ run: String) throws -> Bool {
+        try value("""
+            SELECT 1 FROM orchestration_v2_projection_runs
+            WHERE run_id=? AND json_extract(payload_json,'$.startedAt') IS NOT NULL
+            """, run) != nil
     }
 
     private func hasOpenCommand(_ run: String) throws -> Bool {
@@ -314,10 +333,12 @@ final class T3 {
     }
 
     /// A new message from the user or another agent. Lookout's own messages and T3's notices do not count.
+    /// Lookout sends through MCP, and T3 can record that login as the user.
     private func hasDirection(_ thread: String, after time: Int) throws -> Bool {
         try value("""
             SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id=? AND role='user' AND created_at>?
-              AND (json_extract(payload_json,'$.createdBy')='user' OR (json_extract(payload_json,'$.creationSource')='mcp'
+              AND (json_extract(payload_json,'$.createdBy')='user' AND json_extract(payload_json,'$.creationSource') IS NOT 'mcp'
+                OR (json_extract(payload_json,'$.creationSource')='mcp'
                 AND substr(coalesce(json_extract(payload_json,'$.text'),''),1,9)<>'[Lookout]')) LIMIT 1
             """, thread, stamp(time)) != nil
     }
@@ -353,7 +374,7 @@ func message(_ rule: Rule, to target: String, _ rows: [(row: Row, earlier: Incid
         var line = "- \(row.id == target ? "This run" : "Worker \(shortID(row.id))"): \(facts(row, now: now))."
         if let earlier, earlier.stage == .worker, row.id != target {
             line += earlier.reached
-                ? " Lookout messaged this worker \(duration(now - earlier.sent)) ago and sees no progress since."
+                ? " Lookout messaged this worker \(duration(now - earlier.sent)) ago and sees no new step since."
                 : " Lookout could not confirm that its message reached this worker."
         }
         lines.append(line)
@@ -367,7 +388,7 @@ private func facts(_ row: Row, now: Int) -> String {
     let open = "\(row.pending) open command\(row.pending == 1 ? "" : "s")"
     switch row.code {
     case "waiting_input": return "request open for \(duration(row.approvalAge))"
-    case "permissions": return "\(row.approvals) permission requests in this run"
+    case "permissions": return "\(row.approvals) permission requests in the last 10 minutes"
     case "reconcile": return "run ended, no open commands, last activity \(duration(row.quiet)) ago"
     case "handoff": return "result reported, \(open)"
     case "duplicate": return "the same command is open in a related run"
@@ -410,8 +431,9 @@ struct Steering {
     private var stateFile: URL { folder.appending(path: "steering.json") }
 
     private struct Group {
-        let rule: Rule, target: String, stage: Stage
-        var rows: [Int]
+        let rule: Rule, target: String
+        /// A lead can share a signal with its workers. It gets one message about all of them.
+        var rows: [(index: Int, stage: Stage)]
     }
 
     func deliver() async throws {
@@ -441,14 +463,14 @@ struct Steering {
             for (index, row) in rows.enumerated() {
                 guard let row, row.code == rule.code else { continue }
                 let key = key(row, rule)
-                track(row, key, start, &state)
+                track(row, step(row, rule), key, start, &state)
                 do {
                     guard let (stage, target) = try plan(row, rule, state.incidents[key], start, resumed: state.resumed) else { continue }
                     if rule.checks.contains(.silence), pausedTogether(row, rows) { throw Hold.sharedPause }
-                    if let group = groups.firstIndex(where: { $0.rule.code == rule.code && $0.target == target && $0.stage == stage }) {
-                        groups[group].rows.append(index)
+                    if let group = groups.firstIndex(where: { $0.rule.code == rule.code && $0.target == target }) {
+                        groups[group].rows.append((index, stage))
                     } else {
-                        groups.append(Group(rule: rule, target: target, stage: stage, rows: [index]))
+                        groups.append(Group(rule: rule, target: target, rows: [(index, stage)]))
                     }
                 } catch let reason as Hold { held[index] = reason }
             }
@@ -458,9 +480,9 @@ struct Steering {
         let t3 = groups.isEmpty ? nil : try? T3(path: database)
         for group in groups {
             await deliver(group, rows, t3, &state, &held)
-            if group.stage == .worker, group.rule.checks.contains(.openCommand), let index = group.rows.first,
-               held[index] == .ended, let lead = rows[index]?.parent {
-                await deliver(Group(rule: group.rule, target: lead, stage: .lead, rows: [index]), rows, t3, &state, &held)
+            for (index, stage) in group.rows where stage == .worker && held[index] == .ended && group.rule.checks.contains(.openCommand) {
+                guard let lead = rows[index]?.parent else { continue }
+                await deliver(Group(rule: group.rule, target: lead, rows: [(index, .lead)]), rows, t3, &state, &held)
             }
         }
         try annotate(&report, rows, state, held, original)
@@ -468,7 +490,7 @@ struct Steering {
 
     private func deliver(_ group: Group, _ rows: [Row?], _ t3: T3?, _ state: inout State, _ held: inout [Int: Hold]) async {
         let time = now()
-        var ready: [(index: Int, row: Row)] = []
+        var ready: [(index: Int, stage: Stage, row: Row)] = []
         var run: String?
         do {
             guard !state.incidents.values.contains(where: { $0.target == group.target && time - $0.sent < Limit.cooldown }) else {
@@ -477,38 +499,38 @@ struct Steering {
             guard state.incidents.count + group.rows.count <= Limit.incidents else { throw Hold.full }
             guard let t3 else { throw Hold.unreadable }
             try t3.snapshot {
-                for index in group.rows {
+                for (index, stage) in group.rows {
                     guard let row = rows[index] else { continue }
                     do {
                         guard isFresh(row) else { throw Hold.stale }
                         run = try t3.target(group.target, for: row, group.rule)
-                        ready.append((index, row))
+                        ready.append((index, stage, row))
                     } catch let reason as Hold { held[index] = reason }
                 }
             }
         } catch {
-            for index in group.rows { held[index] = error as? Hold ?? .unreadable }
+            for (index, _) in group.rows { held[index] = error as? Hold ?? .unreadable }
             return
         }
         guard !ready.isEmpty else { return }
 
         let request = "lookout-\(UUID().uuidString.lowercased())"
         let text = message(group.rule, to: group.target, ready.map { ($0.row, state.incidents[key($0.row, group.rule)]) }, now: time)
-        for (_, row) in ready {
+        for (_, stage, row) in ready {
             let key = key(row, group.rule)
-            let earlier = state.incidents[key].flatMap { $0.stage == group.stage ? $0.attempts : nil } ?? 0
+            let earlier = state.incidents[key].flatMap { $0.stage == stage ? $0.attempts : nil } ?? 0
             state.incidents[key] = Incident(
-                stage: group.stage, target: group.target, outcome: "reserved", sent: time, since: time, seen: time,
-                event: row.event, revision: row.revision, attempts: earlier + 1, request: request)
+                stage: stage, target: group.target, outcome: "reserved", sent: time, since: time, seen: time,
+                event: step(row, group.rule), revision: row.revision, attempts: earlier + 1, request: request)
         }
         // No record, no message.
         do { try save(state) } catch {
-            for (index, _) in ready { held[index] = .unreadable }
+            for (index, _, _) in ready { held[index] = .unreadable }
             return
         }
         let answer = await send(group.target, run, text, request)
         let outcome = ["steered", "notified", "unavailable", "refused"].contains(answer) ? answer : "uncertain"
-        for (_, row) in ready { state.incidents[key(row, group.rule)]?.outcome = outcome }
+        for (_, _, row) in ready { state.incidents[key(row, group.rule)]?.outcome = outcome }
         // If this write fails, the reservation stays on disk and counts as uncertain.
         try? save(state)
     }
@@ -517,16 +539,22 @@ struct Steering {
 
     private func key(_ row: Row, _ rule: Rule) -> String { "\(row.run)|\(rule.family)" }
 
+    /// The run's latest step. The scanner stamps an open command with the time of its last output. That output is
+    /// progress for a run that seemed silent, but not for one that should stop or change what it is doing.
+    private func step(_ row: Row, _ rule: Rule) -> String {
+        rule.family == "scope" ? row.event.replacing(#/^(command_execution:\d+:active)@.*$/#) { $0.output.1 } : row.event
+    }
+
     /// Notes progress on a known issue, and forgets it once the same signal can only mean a new one.
-    private func track(_ row: Row, _ key: String, _ time: Int, _ state: inout State) {
+    private func track(_ row: Row, _ step: String, _ key: String, _ time: Int, _ state: inout State) {
         guard var incident = state.incidents[key] else { return }
-        let returned = incident.event != row.event && time - incident.seen >= Limit.cleared
+        let returned = incident.event != step && time - incident.seen >= Limit.cleared
         if time - incident.sent >= Limit.rearm, returned || incident.revision != row.revision {
             state.incidents[key] = nil
             return
         }
-        if incident.event != row.event {
-            incident.event = row.event
+        if incident.event != step {
+            incident.event = step
             incident.since = time
         }
         incident.seen = time

@@ -3,17 +3,23 @@ namespace monitor
 /// Selects `shown`, a SQL expression over `x`, unless `text` looks like it holds a credential.
 /// `text` must reach further than `shown`, so that a cut cannot hide the name before a value.
 priv fn guarded(text: str, shown: str) -> str {
+    // Match a delimiter next to the name after removing quotes. A later colon in prose is unrelated.
     let long = "[a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-]*"
+    let address = ""
+    for scheme in ["postgres://", "postgresql://", "mysql://", "mongodb://", "mongodb+srv://", "redis://", "rediss://"] {
+        // A password in an address sits before the first space.
+        address.push(" OR (instr(z,'$scheme')>0 AND substr(z,instr(z,'$scheme'),instr(substr(z,instr(z,'$scheme')),' ')) GLOB '*://*:*@*')")
+    }
     """
     (SELECT CASE WHEN y GLOB '*-----begin *' OR y GLOB '*[^a-z0-9]sk-$long' OR y GLOB '*[^a-z0-9]sk_live_*' OR y GLOB '*[^a-z0-9]sk_test_*'
         OR y GLOB '*gh[pousr]_$long' OR y GLOB '*github_pat_*' OR y GLOB '*glpat-*' OR y GLOB '*npm_$long' OR y GLOB '*xox[abprs]-*'
-        OR y GLOB '*akia$long' OR y GLOB '*aiza$long' OR y GLOB '*bearer $long' OR y GLOB '*authorization: [^ ]*' OR y GLOB '*eyj$long'
-        OR y GLOB '*passw*d[=:][^ ]*' OR y GLOB '*secret[=:][^ ]*' OR y GLOB '*token[=:][^ ]*' OR y GLOB '*[_-]key[=:][^ ]*' OR y GLOB '*apikey[=:][^ ]*'
-        OR y GLOB '*password["'']*[=:]*' OR y GLOB '*secret["'']*[=:]*' OR y GLOB '*token["''][ :]*' OR y GLOB '*[_-]key["''][ :]*' OR y GLOB '*apikey["''][ :]*'
-        OR y GLOB '*password: $long' OR y GLOB '*token: $long' OR y GLOB '*secret: $long' OR y GLOB '*_key: $long'
-        OR y GLOB '*password = *' OR y GLOB '*token = *' OR y GLOB '*secret = *' OR y GLOB '*_key = *' OR y GLOB '*--password [^ ]*' OR y GLOB '*--token [^ ]*'
-        OR y GLOB '*postgres*://*:*@*' OR y GLOB '*mysql://*:*@*' OR y GLOB '*mongodb*://*:*@*' OR y GLOB '*redis*://*:*@*'
-      THEN '[withheld: possible credential]' ELSE $shown END FROM (SELECT x,' '||lower(x) AS y FROM (SELECT $text AS x)))
+        OR y GLOB '*akia$long' OR y GLOB '*aiza$long' OR y GLOB '*eyj$long'$address
+        OR z GLOB '*authorization: basic *' OR z GLOB '*authorization: bearer *' OR z GLOB '*authorization: token *'
+        OR z GLOB '*bearer $long' OR z GLOB '*--password *' OR z GLOB '*--token *' OR z GLOB '*--api-key *'
+        OR EXISTS(SELECT 1 FROM names WHERE instr(z,n)>0 AND (z GLOB '*'||n||'[=:]*' OR z GLOB '*'||n||' [=:]*'))
+      THEN '[withheld: possible credential]' ELSE $shown END
+     FROM (SELECT x,y,replace(replace(y,char(34),''),char(39),'') AS z
+       FROM (SELECT x,' '||replace(replace(replace(replace(lower(x),char(92),''),char(10),' '),char(13),' '),char(9),' ')||' ' AS y FROM (SELECT $text AS x))))
     """
 }
 
@@ -36,6 +42,13 @@ priv fn query(at: str) -> str {
              WHERE i.run_id=orchestration_v2_projection_runs.run_id AND i.type='command_execution' AND (i.updated_at>ts OR i.status IN ('pending','running','waiting'))))
         """
     }
+    // "Verdict: pending" is not a verdict, but "Verdict: PASS, pending command does not block" is.
+    let undecided = "head GLOB '*verdict will *' OR head GLOB '*verdict is pending*'"
+    let gap = ""
+    for _ in 0..6 {
+        gap.push("[^a-z]")
+        undecided.push(" OR head GLOB '*verdict${gap}pending*'")
+    }
     // A person may also write "[Lookout]". Only a message that an agent sent is Lookout's own.
     let own = "(coalesce(ltrim(json_extract(i.payload_json,'$.text')),'') LIKE '[Lookout]%' AND (json_extract(i.payload_json,'$.creationSource') IS 'mcp' OR json_extract(i.payload_json,'$.createdBy') IS 'agent'))"
     let ask = guarded("substr(trim(json_extract(i.payload_json,'$.text')),1,1800)", "substr(x,1,1500)")
@@ -51,6 +64,8 @@ priv fn query(at: str) -> str {
     let remark = guarded("substr(v.msg,1,600)", "substr(x,1,100)")
     """
     WITH
+    names(n) AS (VALUES ('password'),('passwd'),('secret'),('token'),('apikey'),('api_key'),('api-key'),('access_key'),('access-key'),
+      ('private_key'),('private-key'),('secret_key'),('secret-key')),
     clock(ts,day_ago,hour_ago,ten_ago,minute_ago) AS (
       SELECT ts,strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-1 day'),strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-1 hour'),strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-10 minutes'),
              strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-60 seconds') FROM (SELECT $clock AS ts)
@@ -150,46 +165,49 @@ priv fn query(at: str) -> str {
      FROM visible v LEFT JOIN waits w ON w.run_id=v.run_id GROUP BY v.run_id
     ),
     -- Providers end turns with "waiting for the tests", sometimes marked as a final answer. An ended
-    -- run has a result if it gives a verdict or promises nothing more. An active run needs both.
+    -- run has a result if it gives a verdict or promises nothing more. An active run needs both, unless
+    -- it says that the work still running does not block the verdict.
     messages AS (
      SELECT run_id,started,finished,ended,phase,
        (head GLOB 'pass[^a-z0-9 ]*' OR head GLOB 'pass [^a-z0-9]*' OR head GLOB 'pass no *' OR head GLOB 'pass with *'
          OR head GLOB 'fail[^a-z0-9 ]*' OR head GLOB 'fail [^a-z0-9]*' OR head GLOB 'verdict[^a-z]*' OR head GLOB '*verdict:*'
          OR head GLOB 'approved[^a-z ]*' OR head GLOB 'approved [^a-z]*' OR head GLOB 'approved with*' OR head GLOB 'changes requested*'
          OR head GLOB 'blockers[^a-z]*' OR substr(head,1,200) GLOB '*no blocking *' OR substr(head,1,200) GLOB '*no findings*')
-         AND NOT (head GLOB '*verdict[^a-z]*pending*' AND instr(head,'pending')-instr(head,'verdict')<16)
-         AND head NOT GLOB '*verdict will *' AND ends NOT GLOB '* so far*' AS verdict,
+         AND NOT ($undecided) AND ends NOT GLOB '* so far*' AS verdict,
        head GLOB 'running *' OR ends GLOB '*waiting for *' OR ends GLOB '*waiting on *' OR ends GLOB '*still running*' OR ends GLOB '*still going*'
          OR ends GLOB '*is running*' OR ends GLOB '*are running*' OR ends GLOB '*in progress*' OR ends GLOB '*report back*'
          OR ends GLOB '*i''ll *' OR ends GLOB '*i’ll *' OR ends GLOB '*i will *' OR ends GLOB '*once it *' OR ends GLOB '*once they *' OR ends GLOB '*once the *'
          OR ends GLOB '*when it finish*' OR ends GLOB '*when they finish*' OR ends GLOB '* continues.*' OR ends GLOB '* continue.*'
          OR ends GLOB '*in the background*' OR ends GLOB '* so far*'
-         OR substr(msg,-140) GLOB '*started *run.' OR substr(msg,-140) GLOB '*started *tests.' AS interim,
+         OR substr(msg,-140) GLOB '*started *run.' OR substr(msg,-140) GLOB '*started *tests.'
+         OR ends GLOB '*awaiting *' OR ends GLOB '*wait for *' OR head GLOB 'launched *' OR ends GLOB '*kicked off *'
+         OR EXISTS(SELECT 1 FROM visible v JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item WHERE v.run_id=m.run_id
+              AND v.type='dynamic_tool' AND json_extract(i.payload_json,'$.toolName') LIKE '%background_wait') AS interim,
+       ends GLOB '*not block*' OR ends GLOB '*n''t block*' OR ends GLOB '*n’t block*' OR ends GLOB '*not affect*' AS harmless,
        ends GLOB '* now[ .,:]*' OR ends GLOB '* now running*' OR ends GLOB '*i am *ing *' OR ends GLOB '*i''m *ing *' OR ends GLOB '*i’m *ing *'
          OR ends GLOB '*next i *' OR ends GLOB '*next, i *' AS busy
      FROM (SELECT *,substr(msg,1,600)||' ' AS head,substr(msg,1,600)||' '||substr(msg,-600)||' ' AS ends
-           FROM visible WHERE type='assistant_message' AND NOT open AND length(msg)>0)
+           FROM visible WHERE type='assistant_message' AND NOT open AND length(msg)>0) m
     ),
     results AS (
      SELECT m.run_id,max(m.finished) AS finished FROM messages m
      WHERE CASE WHEN m.ended THEN m.verdict OR (NOT m.interim AND m.phase IS NOT 'commentary')
-                ELSE (m.verdict OR m.phase='final_answer') AND NOT m.interim AND NOT m.busy END
+                ELSE (m.verdict OR m.phase='final_answer') AND (NOT m.interim OR (m.verdict AND m.harmless)) AND NOT m.busy END
        AND NOT EXISTS(SELECT 1 FROM visible v WHERE v.run_id=m.run_id AND v.started>m.started AND v.type NOT IN ('assistant_message','reasoning'))
      GROUP BY m.run_id
     ),
-    -- A failure repeats if only its numbers differ. A successful poll repeats if nothing differs.
     commands AS (
      SELECT run_id,cmd,open,ordinal,item,status,code,started,finished,
-       CASE WHEN open THEN NULL WHEN status='completed' AND coalesce(code,0)=0 THEN 'ok '||coalesce(output,'')
-            ELSE 'failed '||replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(
-              substr(coalesce(output,''),instr(coalesce(output,''),' ')+1),'0',''),'1',''),'2',''),'3',''),'4',''),'5',''),'6',''),'7',''),'8',''),'9','') END AS outcome,
+       CASE WHEN open THEN NULL WHEN status='completed' AND coalesce(code,0)=0 THEN 'ok '||coalesce(output,'') ELSE 'failed '||coalesce(output,'') END AS outcome,
        row_number() OVER(PARTITION BY run_id ORDER BY ordinal DESC) AS n
      FROM visible WHERE type='command_execution'
     ),
+    -- A repeat needs the same command and the same output, with no edit or instruction in between.
     last_cmd AS (
      SELECT c.run_id,c.cmd,CASE WHEN EXISTS(SELECT 1 FROM visible v WHERE v.run_id=c.run_id AND v.ordinal>c.ordinal AND v.type IN ('file_change','user_message')) THEN 0
         ELSE coalesce(min(x.n) FILTER(WHERE x.cmd IS NOT c.cmd OR (NOT x.open AND x.outcome IS NOT
-          (SELECT f.outcome FROM commands f WHERE f.run_id=c.run_id AND NOT f.open ORDER BY f.n LIMIT 1)))-1,count(*)) END AS repeats
+          (SELECT f.outcome FROM commands f WHERE f.run_id=c.run_id AND NOT f.open ORDER BY f.n LIMIT 1))
+          OR EXISTS(SELECT 1 FROM visible v WHERE v.run_id=c.run_id AND v.ordinal>x.ordinal AND v.ordinal<c.ordinal AND v.type IN ('file_change','user_message')))-1,count(*)) END AS repeats
      FROM commands c JOIN commands x ON x.run_id=c.run_id AND x.n<=10
      WHERE c.n=1 GROUP BY c.run_id
     ),
@@ -242,8 +260,11 @@ priv fn query(at: str) -> str {
     faults AS MATERIALIZED (
      SELECT json_extract(t.payload_json,'$.projectId') AS project,i.thread_id,coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS hit,
         json_extract(i.payload_json,'$.failure.class')||CASE json_extract(i.payload_json,'$.failure.retryable') WHEN 0 THEN ', not retryable' ELSE '' END AS kind,$fault AS text
-     FROM orchestration_v2_projection_turn_items i JOIN orchestration_v2_projection_threads t ON t.thread_id=i.thread_id
-     WHERE i.type='error' AND i.status='failed'
+     FROM (
+       SELECT thread_id,updated_at,CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS payload_json
+       FROM orchestration_v2_projection_turn_items
+       WHERE type='error' AND status='failed' AND updated_at>=(SELECT strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-2 hours') FROM clock)
+     ) i JOIN orchestration_v2_projection_threads t ON t.thread_id=i.thread_id
     )
     SELECT r.thread_id AS id,r.parent,r.run_id AS run,r.name,
            coalesce(w.cmd,l.cmd,'') AS command,

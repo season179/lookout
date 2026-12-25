@@ -26,7 +26,7 @@ final class World {
         sql("""
             PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
-            CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT);
+            CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, payload_json TEXT DEFAULT '{}');
             CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT);
             CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT, status TEXT);
             CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
@@ -61,11 +61,11 @@ final class World {
     }
 
     /// A thread with one running run, one old open command and, for a worker, an active task.
-    func thread(_ id: String, under lead: String? = nil) {
-        let lineage = lead.map { #"{"lineage":{"parentThreadId":"\#($0)","relationshipToParent":"subagent"}}"# } ?? #"{"lineage":{"parentThreadId":null}}"#
+    func thread(_ id: String, under lead: String? = nil, root: String = "lead") {
+        let lineage = lead.map { #"{"lineage":{"parentThreadId":"\#($0)","relationshipToParent":"subagent","rootThreadId":"\#(root)"}}"# } ?? #"{"lineage":{"parentThreadId":null}}"#
         sql("""
             INSERT INTO orchestration_v2_projection_threads VALUES('\(id)',NULL,NULL,'\(lineage)');
-            INSERT INTO orchestration_v2_projection_runs VALUES('\(id)-r1','\(id)',1,'running');
+            INSERT INTO orchestration_v2_projection_runs VALUES('\(id)-r1','\(id)',1,'running','{"startedAt":"\(iso(-1000))"}');
             """)
         item(id, "command_execution", "running", at: -900)
         if let lead {
@@ -160,7 +160,10 @@ struct SteeringTests {
             w.sql("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='w1'")
             w.run("w1", is: "failed")
         }
-        if code == "quota" || code == "not_started" { w.run("w1", is: "starting") }
+        if code == "quota" || code == "not_started" {
+            w.run("w1", is: "starting")
+            w.sql("UPDATE orchestration_v2_projection_runs SET payload_json='{\"startedAt\":null}' WHERE thread_id='w1'")
+        }
         return w
     }
 
@@ -186,6 +189,9 @@ struct SteeringTests {
         let w = World()
         await w.scan([w.row("slow", "w1", ["cpu": "active", "command_elapsed": 3725, "quiet": 130])])
         expect(w.text(0).contains("no visible activity for 2m 10s, 1 open command, running for 1h 2m, similar runs take about 3m 20s, the process is using CPU."), w.text(0))
+        let asks = World()
+        await asks.scan([asks.row("permissions")])
+        expect(asks.text().contains("3 permission requests in the last 10 minutes."), asks.text())
         let lead = "thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-000000000001%3Adelegate-task%3A01234567-89ab-4cde-8f01-23456789abcd"
         expect(shortID(lead) == "01234567" && shortID("a\nb;$(x) é") == "abx" && shortID("é") == "unknown", "short IDs")
     }
@@ -209,6 +215,23 @@ struct SteeringTests {
         expect(w.sent.count == 1, "progress prevents escalation")
         await w.pass(120) { [w.row("repeat", "w1", ["event": "step 20"])] }
         expect(w.sent.count == 2, "progress stopped")
+        // More output from the same command is not a new step for work that should stop. For silence, it is progress.
+        for code in workerFirst {
+            let w = World(), extra = ["enough", "scope", "overbuild"].contains(code)
+            let output = { [w.row(code, "w1", ["event": "command_execution:7:active@\(w.iso())"])] }
+            await w.scan(output())
+            await w.pass(105, output)
+            expect(w.sent.count == 1, "\(code) with output waits for the worker")
+            await w.pass(495, output)
+            expect(w.sent.map(\.thread) == (extra ? ["w1", "lead"] : ["w1"]), "\(code) with output: \(w.sent.map(\.thread))")
+        }
+        for next in ["command_execution:7:completed@x", "command_execution:8:active@x", "assistant_message:8:active"] {
+            let w = World()
+            await w.scan([w.row("overbuild", "w1", ["event": "command_execution:7:active@a"])])
+            await w.pass(105) { [w.row("overbuild", "w1", ["event": "command_execution:7:active@\(w.iso())"])] }
+            await w.pass(105) { [w.row("overbuild", "w1", ["event": next])] }
+            expect(w.sent.count == 1, "\(next) is a new step")
+        }
         let unmarked = World()
         await unmarked.scan([unmarked.row("repeat", "w1", ["event": ""])])
         await unmarked.pass(600) { [unmarked.row("repeat", "w1", ["event": ""])] }
@@ -251,11 +274,19 @@ struct SteeringTests {
         expect(w.sent.count == 2 && w.text(1).contains("Worker w1") && w.text(1).contains("Worker w2"), "grouped")
         await w.pass(900, rows)
         expect(w.sent.count == 2, "each worker counts as informed")
+
+        // A lead that shares the problem with its worker reads about both at once.
+        w = World()
+        let pair = { [w.row("duplicate", "lead"), w.row("duplicate", "w1")] }
+        await w.scan(pair())
+        await w.pass(900, pair)
+        expect(w.sent.count == 1 && w.text().contains("- This run: ") && w.text().contains("- Worker w1: "), "\(w.sent)")
+        expect(w.status(0) == "steered" && w.status(1) == "steered", "both rows show the delivery")
     }
 
     static func vetoes() async {
         typealias Case = (note: String, code: String, change: (World) -> Void)
-        let subagents = "orchestration_v2_projection_subagents", runs = "orchestration_v2_projection_runs", threads = "orchestration_v2_projection_threads"
+        let subagents = "orchestration_v2_projection_subagents", runs = "orchestration_v2_projection_runs(run_id,thread_id,ordinal,status)", threads = "orchestration_v2_projection_threads"
         let cases: [Case] = [
             ("archived worker", "repeat", { $0.sql("UPDATE \(threads) SET archived_at='x' WHERE thread_id='w1'") }),
             ("deleted lead", "duplicate", { $0.sql("UPDATE \(threads) SET deleted_at='x' WHERE thread_id='lead'") }),
@@ -276,7 +307,9 @@ struct SteeringTests {
             ("assignment cancelled before worker message", "overbuild", { $0.task("w1", is: "interrupted", "disposed") }),
             ("user spoke after the assessment", "scope", { $0.say("w1", "wider", at: -20) }),
             ("new output", "check_command", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET updated_at='\($0.iso())' WHERE thread_id='w1'") }),
-            ("the run started", "not_started", { $0.item("w1", "reasoning", "running") }),
+            ("the run started without output", "not_started", { $0.sql("UPDATE orchestration_v2_projection_runs SET status='running',payload_json='{\"startedAt\":\"\($0.iso())\"}' WHERE thread_id='w1'") }),
+            ("the limited run started", "quota", { $0.sql("UPDATE orchestration_v2_projection_runs SET payload_json='{\"startedAt\":\"\($0.iso())\"}' WHERE thread_id='w1'") }),
+            ("the unstarted run shows work", "not_started", { $0.item("w1", "reasoning", "running") }),
             ("the command finished", "check_command", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'") }),
             ("the command finished", "handoff", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'") }),
             ("the request was answered", "waiting_input", { $0.sql("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved'") }),
@@ -300,6 +333,8 @@ struct SteeringTests {
         // The same kinds of change that must not block a message.
         let harmless: [Case] = [
             ("Lookout's own message", "repeat", { $0.say("w1", "[Lookout]\nx", by: "agent", via: "mcp") }),
+            ("Lookout's own message under the user's login", "repeat", { $0.say("w1", "[Lookout]\nx", via: "mcp") }),
+            ("a run marked running without a start", "not_started", { $0.run("w1", is: "running") }),
             ("a T3 notice in the lead", "duplicate", { $0.say("lead", "Task done", by: "agent", via: "server") }),
             ("direction before the scan", "repeat", { $0.say("w1", "go", at: -20) }),
             ("direction before the assessment", "scope", { $0.say("w1", "go", at: -60) }),
@@ -313,6 +348,15 @@ struct SteeringTests {
             change(w)
             await w.scan([w.row(code)])
             expect(w.sent.count == 1, "\(note): \(w.advice())")
+        }
+        // The user redirects the top lead, two levels above the worker.
+        for (from, sends) in [("web", false), ("server", true)] {
+            let w = World()
+            w.thread("mid", under: "lead")
+            w.thread("leaf", under: "mid")
+            w.say("lead", "change", by: from == "web" ? "user" : "agent", via: from)
+            await w.scan([w.row("overbuild", "leaf", ["parent": "mid"])])
+            expect(w.sent.isEmpty != sends, "\(from) message to the top lead: \(w.advice())")
         }
         let early: [[String: Any]] = [["code": "waiting_input", "approval_age": 59], ["code": "permissions", "approvals": 2],
                                       ["code": "check_command", "cpu": "active"], ["code": "quiet", "cpu": "active"], ["code": "unknown"], ["code": ""]]
@@ -340,7 +384,7 @@ struct SteeringTests {
         for status in ["completed", "failed"] {
             let w = World()
             w.run("lead", is: status)
-            w.sql("INSERT INTO orchestration_v2_projection_runs VALUES('lead-r2','lead',2,'queued')")
+            w.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('lead-r2','lead',2,'queued')")
             await w.scan([w.row("duplicate")])
             expect(w.sent.isEmpty, "a \(status) lead with a queued turn")
         }
@@ -517,7 +561,7 @@ struct SteeringTests {
                 expect(message.time - last[to, default: 0] >= 120, "cooldown, \(note)")
                 expect(!message.text.contains("CANARY") && message.text.hasPrefix("[Lookout]\n"), "text, \(note)")
                 last[to] = message.time
-                let about = message.text.contains("- This run") ? [to] : threads.filter { message.text.contains("- Worker \($0):") }
+                let about = threads.filter { message.text.contains($0 == to ? "- This run:" : "- Worker \($0):") }
                 expect(!about.isEmpty, "subject, \(note)")
                 for thread in about {
                     let code = codes[thread]!, key = "\(thread) \(family(code))", stage = to == thread ? "self" : "lead"
