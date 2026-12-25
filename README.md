@@ -16,6 +16,8 @@ Click the binoculars to see which T3 tasks Lookout is watching, when it last sca
 
 Each task shows its T3 title, the latest progress estimate or reason to check it, and how recently T3 recorded activity. This includes lead threads and their workers. A task may stay visible after reporting a result if commands are still open. The menu lists up to 200 tasks, puts those needing attention first and counts any remaining tasks.
 
+The countdown beside each task shows when its next Drex assessment is due. Lookout picks up due tasks on the next 15-second scan. A change in the task's warning can bring the check forward. Local rules handle requests for input and handoffs without asking Drex. If a request fails, the menu shows when Lookout will retry.
+
 - An open command is one T3 has yet to mark finished. A long test run can have several.
 - Drex may have too little evidence to judge progress. The next assessment can change that estimate.
 - A request for input, a repeated command or a long pause can flag a task for review. Check the task in T3 before intervening.

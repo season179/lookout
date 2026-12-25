@@ -29,6 +29,21 @@ enum Signal: String, CaseIterable {
     case checkCommand = "check_command", quiet, other
 }
 
+/// When the monitor plans to ask Drex about a task again.
+enum DrexCheck: Equatable {
+    case at(Date)
+    /// Drex failed, and the monitor asks again at this time.
+    case retry(Date)
+    /// The last scan ran out of time. The task goes first in the next one.
+    case nextScan
+    /// A fixed rule decides, so Drex is not asked while the rule applies.
+    case notPlanned
+    /// The monitor is not set to use Drex.
+    case off
+    /// The report holds an impossible time.
+    case unknown
+}
+
 /// One T3 thread in a fresh scan.
 struct MonitoredTask: Equatable {
     /// Safe to show. Equal titles are numbered.
@@ -44,6 +59,7 @@ struct MonitoredTask: Equatable {
     let openCommands: Int
     let lastActive: Date
     let checked: Date
+    let drexCheck: DrexCheck
 }
 
 struct Status: Equatable {
@@ -89,12 +105,19 @@ private struct Row: Decodable {
         case "deferred" where provider == "drex": "Drex check delayed"
         default: "Not checked by Drex"
         }
+        let drexCheck: DrexCheck = switch source {
+        case _ where provider != "drex": .off
+        case "drex": dueTime.map { .at(date($0)) } ?? .unknown
+        case "fallback": dueTime.map { .retry(date($0)) } ?? .unknown
+        case "deferred": .nextScan
+        default: .notPlanned
+        }
         return MonitoredTask(
             title: clean(name ?? ""), isWorker: !(parent ?? "").isEmpty,
             signal: code.isEmpty ? nil : Signal(rawValue: code) ?? .other,
             progress: source == "drex" ? Progress(rawValue: judgment.progress) ?? .unclear : nil,
             withoutDrex: withoutDrex, openCommands: pending,
-            lastActive: date(observed - quiet), checked: date(checked))
+            lastActive: date(observed - quiet), checked: date(checked), drexCheck: drexCheck)
     }
 
     /// Nil when the due time breaks the monitor's own limits.
@@ -318,12 +341,47 @@ extension MonitoredTask {
         return parts.joined(separator: " · ")
     }
 
+    /// The short countdown beside the role.
+    func nextCheck(now: Date) -> String {
+        func countdown(_ due: Date) -> String {
+            let left = Int(due.timeIntervalSince(now).rounded(.up))
+            if left <= 0 { return "due now" }
+            return left < 60 ? "in \(left)s" : "in \(left / 60)m \(left % 60)s"
+        }
+        switch drexCheck {
+        case .at(let due): return "Drex " + countdown(due)
+        case .retry(let due): return "Drex retry " + countdown(due)
+        case .nextScan: return "Drex next scan"
+        case .notPlanned: return "No Drex check"
+        case .off: return "Not using Drex"
+        case .unknown: return "Drex time unknown"
+        }
+    }
+
+    private func nextCheckInFull(_ time: (Date) -> String, now: Date) -> String {
+        func plan(_ name: String, _ due: Date) -> String {
+            due <= now
+                ? "\(name): due since \(time(due)), waiting for the next scan."
+                : "\(name): \(time(due)), or sooner if the task's signal changes."
+        }
+        switch drexCheck {
+        case .at(let due): return plan("Next Drex check", due)
+        case .retry(let due): return plan("Drex retry", due)
+        case .nextScan: return "Next Drex check: next scan. The last scan ran out of time."
+        case .notPlanned: return "Next Drex check: none planned while a fixed rule applies."
+        case .off: return "Next Drex check: none. The monitor is not using Drex."
+        case .unknown: return "Next Drex check: unknown. The report has an invalid time."
+        }
+    }
+
     /// The full title and state, for the tooltip and VoiceOver.
     func explanation(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+        func time(_ date: Date) -> String { stamp(date, now: now, timeZone: timeZone, locale: locale) }
         var lines = [title, (isWorker ? "Worker" : "Main thread") + ": " + state(now: now)]
         if progress != nil {
-            lines.append("Drex: \(view), checked \(stamp(checked, now: now, timeZone: timeZone, locale: locale))")
+            lines.append("Drex: \(view), checked \(time(checked))")
         }
+        lines.append(nextCheckInFull(time, now: now))
         if progress == .unclear { lines.append("Drex couldn't judge progress. The evidence was limited, outdated or conflicting.") }
         if openCommands > 0 { lines.append("Open means that T3 has not marked a command as finished. It may no longer be running.") }
         return lines.joined(separator: "\n")

@@ -105,6 +105,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
 
         checkDecisions()
         checkTasks()
+        checkNextCheck()
 
         // Any mix and order of valid rows: fallback wins, then Drex, then waiting.
         var seed: UInt64 = 20_261_225
@@ -242,5 +243,69 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         var bare = task("T")
         for field in ["name", "parent", "run"] { bare[field] = nil }
         checkMenu("a row without name, parent and run", tasks(look([bare])), ["Untitled task | Main | Making progress · active 10 sec ago"])
+    }
+
+    /// Each task shows its own next Drex check, and only when the monitor really plans one.
+    static func checkNextCheck() {
+        let t = Int(now.timeIntervalSince1970)
+        func task(_ name: String, _ source: String = "drex", _ provider: String = "drex", asked: Int = 5, due: Int, code: String = "") -> [String: Any] {
+            row(source, provider, asked: asked, progress: "advancing", with: ["name": name, "run": name, "code": code, "due": t + due])
+        }
+        func next(_ rows: [[String: Any]], after wait: Double = 0) -> [String] {
+            look(rows).tasks.map { "\($0.title): \($0.nextCheck(now: now.addingTimeInterval(wait)))" }.sorted()
+        }
+        /// The line about the next check in the tooltip.
+        func detail(_ row: [String: Any], after wait: Double = 0, zone: TimeZone = .gmt) -> [String] {
+            let text = look([row]).tasks.first?.explanation(
+                now: now.addingTimeInterval(wait), timeZone: zone, locale: Locale(identifier: "en_GB")) ?? ""
+            return text.split(separator: "\n").map(String.init).filter { $0.hasPrefix("Next Drex check") || $0.hasPrefix("Drex retry") }
+        }
+
+        // Reused answers with different ages keep their own due times, in any report order.
+        let rows = [task("A", asked: 65, due: 10), task("B", asked: 200, due: 25), task("C", due: 135), task("D", "fallback", due: 40)]
+        for shift in 0..<rows.count {
+            checkMenu("own due times, shift \(shift)", next(Array(rows[shift...] + rows[..<shift])),
+                      ["A: Drex in 10s", "B: Drex in 25s", "C: Drex in 2m 15s", "D: Drex retry in 40s"])
+        }
+        // An open menu counts down. A task becomes due at its own second, not before.
+        for (wait, want) in [
+            (9.5, ["A: Drex in 1s", "B: Drex in 16s", "C: Drex in 2m 6s", "D: Drex retry in 31s"]),
+            (10, ["A: Drex due now", "B: Drex in 15s", "C: Drex in 2m 5s", "D: Drex retry in 30s"]),
+            (15, ["A: Drex due now", "B: Drex in 10s", "C: Drex in 2m 0s", "D: Drex retry in 25s"]),
+            (75.5, ["A: Drex due now", "B: Drex due now", "C: Drex in 1m 0s", "D: Drex retry due now"]),
+        ] { checkMenu("after \(wait) s", next(rows, after: wait), want) }
+
+        let sooner = ", or sooner if the task's signal changes."
+        checkMenu("explanation", rows.flatMap { detail($0) }, [
+            "Next Drex check: 08:00:10 (in 10 sec)" + sooner, "Next Drex check: 08:00:25 (in 25 sec)" + sooner,
+            "Next Drex check: 08:02:15 (in 2 min)" + sooner, "Drex retry: 08:00:40 (in 40 sec)" + sooner,
+        ])
+        checkMenu("explanation after the due time", detail(rows[0], after: 13) + detail(rows[3], after: 43), [
+            "Next Drex check: due since 08:00:10 (3 sec ago), waiting for the next scan.",
+            "Drex retry: due since 08:00:40 (3 sec ago), waiting for the next scan.",
+        ])
+        let midnight = detail(rows[2], zone: TimeZone(secondsFromGMT: 15 * 3600 + 59 * 60)!).joined()
+        check("a check after midnight shows its date: \(midnight)", midnight.contains("16/01/2027") && midnight.contains("00:01:15"))
+
+        // No time is promised when the monitor has none. Fixed rules do not ask Drex. Other models never do.
+        let adapter = "/opt/adapter"
+        for (name, row, want) in [
+            ("deferred", task("T", "deferred", due: -40), "Drex next scan"),
+            ("input rule", task("T", "rule", due: 10, code: "waiting_input"), "No Drex check"),
+            ("handoff rule", task("T", "rule", due: 10, code: "handoff"), "No Drex check"),
+            ("local", task("T", "local", "local", due: 10), "Not using Drex"),
+            ("local rule", task("T", "rule", "local", due: 10, code: "handoff"), "Not using Drex"),
+            ("other model", task("T", adapter, adapter, due: 10), "Not using Drex"),
+            ("other model failed", task("T", "fallback", adapter, due: 10), "Not using Drex"),
+            ("other model deferred", task("T", "deferred", adapter, due: 0), "Not using Drex"),
+            ("due before its answer", task("T", due: -6), "Drex time unknown"),
+            ("due beyond the limit", task("T", due: 311), "Drex time unknown"),
+            ("retry beyond the limit", task("T", "fallback", due: 311), "Drex time unknown"),
+        ] {
+            checkMenu(name, next([row]), ["T: " + want])
+            let line = detail(row)
+            check("\(name) explains no time: \(line)", line.count == 1 && line[0].rangeOfCharacter(from: .decimalDigits) == nil)
+        }
+        checkMenu("the longest interval", next([task("T", due: 310)]), ["T: Drex in 5m 10s"])
     }
 }

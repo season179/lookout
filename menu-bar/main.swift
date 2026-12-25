@@ -112,7 +112,7 @@ final class LineView: RowView {
     }
 }
 
-/// A task: its title and role, with its state below. A bold reason means that it needs attention.
+/// A task: its title, role and next Drex check, with its state below. A bold reason means that it needs attention.
 final class TaskView: RowView {
     private var title: NSTextField!
     private var role: NSTextField!
@@ -121,11 +121,11 @@ final class TaskView: RowView {
 
     init() {
         super.init(height: 42)
-        let end = frame.width - Self.inset, column = end - 52
+        let end = frame.width - Self.inset, column = end - 160
         title = field(.systemFont(ofSize: size), .labelColor, from: Self.inset, to: column - 8, middle: 30)
         // Long titles often differ, or carry their number, at the end.
         title.lineBreakMode = .byTruncatingMiddle
-        role = field(.systemFont(ofSize: size - 2), .secondaryLabelColor, from: column, to: end, middle: 30)
+        role = field(.monospacedDigitSystemFont(ofSize: size - 2, weight: .regular), .secondaryLabelColor, from: column, to: end, middle: 30)
         role.alignment = .right
         // Equal digit widths keep the text still while the times count.
         state = field(.monospacedDigitSystemFont(ofSize: size - 1, weight: .regular), .secondaryLabelColor, from: Self.inset, to: end, middle: 12)
@@ -133,7 +133,7 @@ final class TaskView: RowView {
 
     func show(_ task: MonitoredTask, now: Date) {
         title.stringValue = task.title
-        role.stringValue = task.role
+        role.stringValue = task.role + " · " + task.nextCheck(now: now)
         state.attributedStringValue = styled(task.state(now: now), attention: task.needsAttention)
         let full = task.explanation(now: now)
         if toolTip != full { toolTip = full }
