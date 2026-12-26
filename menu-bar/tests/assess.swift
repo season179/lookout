@@ -30,7 +30,7 @@ private func look(_ rows: [[String: Any]], age: Double = 3, lastDrex: Date? = ni
 }
 /// The decision lines as "label: value". The test time is 08:00:00 UTC.
 private func decisions(_ status: Status, at time: Date = now) -> [String] {
-    status.decisions(now: time, timeZone: .gmt, locale: Locale(identifier: "en_GB")).map { "\($0.label): \($0.value)" }
+    status.decisions(TimeText(now: time, timeZone: .gmt, locale: Locale(identifier: "en_GB"))).map { "\($0.label): \($0.value)" }
 }
 /// The task rows as "title | role | state".
 private func tasks(_ status: Status) -> [String] {
@@ -116,6 +116,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         checkTasks()
         checkNextCheck()
         checkFrequency()
+        checkSharedTimes()
 
         // Any mix and order of valid rows: fallback wins, then Drex, then waiting.
         var seed: UInt64 = 20_261_225
@@ -147,7 +148,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
             "Last Drex failure: 07:59:25 (35 sec ago)", "Next Drex check: 08:00:10 (in 10 sec)",
             "Drex intervals: 1 at 75s · 1 at 195s",
         ])
-        check("summary", busy.summary(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))
+        check("summary", busy.summary(TimeText(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB")))
             == "4 tasks, last scan: 07:59:57 (3 sec ago)")
         check("an open menu moves a passed due time to due now",
               decisions(busy, at: now.addingTimeInterval(10)).contains("Next Drex check: Due now"))
@@ -233,7 +234,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
                 && !state(task("T", source, progress: "advancing")).contains("progress"))
         }
         let detail = look([task("T", progress: "unknown", pending: 1)]).tasks.first?
-            .explanation(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB")) ?? ""
+            .explanation(TimeText(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))) ?? ""
         for part in ["T\n", "Not enough evidence", "07:59:55", "1 open command", "may no longer be running"] { check("explanation has \(part)", detail.contains(part)) }
 
         // Up to 200 tasks are all listed. Beyond that, the menu says how many are missing.
@@ -256,7 +257,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
             "name": "Fix\n\t 审查\u{0}\u{1B}\u{202E}\u{2066}\u{2028}\u{200B}$(id) 👩\u{200D}💻", "id": "LEAK", "run": "LEAK", "parent": "LEAK",
             "advice": "LEAK", "signal": "LEAK", "code": "LEAK"])])
         check("hostile title: \(tasks(hostile))", hostile.tasks.map(\.title) == ["Fix 审查 $(id) 👩\u{200D}💻"])
-        let shown = (tasks(hostile) + hostile.tasks.map { $0.explanation(now: now) }).joined()
+        let shown = (tasks(hostile) + hostile.tasks.map { $0.explanation(TimeText(now: now)) }).joined()
         check("other report text is not shown", !shown.contains("LEAK"))
         for blank in ["", " \n\t", "\u{202E}\u{200D}"] { check("a blank title gets a name", look([task(blank)]).tasks.first?.title == "Untitled task") }
         check("140 characters fit", look([task(String(repeating: "x", count: 140))]).tasks.first?.title == String(repeating: "x", count: 140))
@@ -286,8 +287,8 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         }
         /// The line about the next check in the tooltip.
         func detail(_ row: [String: Any], after wait: Double = 0, zone: TimeZone = .gmt) -> [String] {
-            let text = look([row]).tasks.first?.explanation(
-                now: now.addingTimeInterval(wait), timeZone: zone, locale: Locale(identifier: "en_GB")) ?? ""
+            let text = look([row]).tasks.first?.explanation(TimeText(
+                now: now.addingTimeInterval(wait), timeZone: zone, locale: Locale(identifier: "en_GB"))) ?? ""
             return text.split(separator: "\n").map(String.init).filter { $0.hasPrefix("Next Drex check") || $0.hasPrefix("Drex retry") }
         }
 
@@ -339,6 +340,46 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         checkMenu("the longest interval", next([task("T", due: 310)]), ["T: Drex in 5m 10s"])
     }
 
+    /// One TimeText serves every row of a refresh. Its text must not depend on what it wrote before.
+    static func checkSharedTimes() {
+        /// The time and date written the slow way: a new formatter for each one.
+        func expected(_ date: Date, _ now: Date, _ zone: TimeZone, _ locale: Locale) -> String {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            let formatter = DateFormatter()
+            formatter.locale = locale
+            formatter.timeZone = zone
+            formatter.dateStyle = calendar.isDate(date, inSameDayAs: now) ? .none : .short
+            formatter.timeStyle = .medium
+            return formatter.string(from: date)
+        }
+        // The two en_US entries differ only in the 24-hour setting. One calendar and one set of digits are not Western.
+        let locales = ["en_GB", "en_US", "en_US@hours=h23", "zh_Hans_CN", "ar_EG", "th_TH@calendar=buddhist"].map(Locale.init(identifier:))
+        // The New York clock goes back on 1 November 2026 and forward on 14 March 2027.
+        let zones = ["GMT", "Asia/Kuala_Lumpur", "America/New_York", "Asia/Kathmandu"].map { TimeZone(identifier: $0)! }
+        let clocks = [1_800_000_000, 1_793_511_000, 1_805_007_600].map { Date(timeIntervalSince1970: $0) }
+        // Today and other days alternate, so that both formatters are reused.
+        let gaps: [Double] = [0, 86_400, -5, -86_400, 59, 100_000, 3600, -40_000, 7200, 40_000, -3600, 9_000_000]
+        for locale in locales { for zone in zones { for clock in clocks {
+            let shared = TimeText(now: clock, timeZone: zone, locale: locale)
+            for gap in gaps + gaps.reversed() {
+                let date = clock.addingTimeInterval(-gap), got = shared.stamp(date)
+                let want = expected(date, clock, zone, locale) + " ("
+                check("\(locale.identifier), \(zone.identifier), \(clock), \(gap) s ago: want \(want), got \(got)", got.hasPrefix(want))
+            }
+        } } }
+
+        // The next refresh follows a change of the hour setting, the time zone or the day.
+        func text(_ clock: Date, _ zone: String, _ locale: String) -> String {
+            TimeText(now: clock, timeZone: TimeZone(identifier: zone)!, locale: Locale(identifier: locale)).stamp(now)
+        }
+        check("24-hour setting", text(now, "Asia/Kuala_Lumpur", "en_US@hours=h23").hasPrefix("16:00:00 (")
+            && text(now, "Asia/Kuala_Lumpur", "en_US").hasPrefix("4:00:00"))
+        check("time zone", text(now, "GMT", "en_GB").hasPrefix("08:00:00 ("))
+        check("the date appears after midnight", text(now.addingTimeInterval(57_599), "GMT", "en_GB").hasPrefix("08:00:00 (")
+            && text(now.addingTimeInterval(57_600), "GMT", "en_GB").hasPrefix("15/01/2027, 08:00:00 ("))
+    }
+
     /// The spread of delays that Drex chose, for example "3 at 45s · 4 at 75s".
     static func checkFrequency() {
         func spread(_ rows: [[String: Any]], after wait: Double = 0) -> [String] {
@@ -366,7 +407,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         let pair = [row("drex", asked: 33, every: 75, with: ["run": "a"]), row("drex", every: 315, with: ["run": "b"])]
         checkMenu("own choices", column(pair), ["Drex chose 75s · in 42s", "Drex chose 315s · in 5m 10s"])
         checkMenu("own choices later", column(pair, after: 42), ["Drex chose 75s · due now", "Drex chose 315s · in 4m 28s"])
-        let detail = look(pair).tasks.first?.explanation(now: now) ?? ""
+        let detail = look(pair).tasks.first?.explanation(TimeText(now: now)) ?? ""
         check("explanation has the choice: \(detail)", detail.contains("Interval Drex chose: 75 sec."))
 
         // Local rules chose these delays, or the row contradicts itself. None is a Drex choice.
@@ -377,7 +418,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
             checkMenu("row \(index) is not a Drex choice", spread([row]), [])
             let task = look([row]).tasks.first
             check("row \(index) shows no choice", task != nil && task?.interval == nil && task?.checkSummary(now: now) == task?.nextCheck(now: now)
-                && task?.explanation(now: now).contains("chose") == false)
+                && task?.explanation(TimeText(now: now)).contains("chose") == false)
             checkMenu("row \(index) beside Drex choices", spread(chosen + [row]), some)
         }
         for damaged: Any in [-45, Int.max, Int.min, 45.5, "45", NSNull()] {
