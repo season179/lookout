@@ -874,6 +874,19 @@ struct SteeringTests {
             }
         }
 
+        let times = [("a damaged start time", "'$.startedAt','x'", "updated_at"), ("no start time and a damaged update time", "'$.startedAt',NULL", "'x'")]
+        for (note, started, updated) in times {
+            for approval in [false, true] {
+                let w = World()
+                w.question("q1", at: -90)
+                w.sql("UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,\(started)),updated_at=\(updated) WHERE turn_item_id='item-q1'")
+                if approval { w.request("a1") }
+                await w.scan([blocked(w, age: 90)])
+                expect(w.sent.count == (approval ? 1 : 0) && w.alerts.count == w.sent.count, "a question with \(note), approval \(approval): \(w.sent)")
+                expect(approval ? w.status() == "steered" : w.advice().hasSuffix("[Delivery: held, T3 unreadable]"), "a question with \(note), approval \(approval): \(w.advice())")
+            }
+        }
+
         // Beside a young question, the report shows the approval's delivery.
         for answer in ["steered", "uncertain", "refused"] {
             let w = World()

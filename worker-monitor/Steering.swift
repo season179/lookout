@@ -355,12 +355,16 @@ final class T3 {
 
     /// When the run's oldest open question started, or nil without one. An item that outlived its request does not count.
     func questionStart(_ row: Row) throws -> Int? {
-        try value("""
+        guard let found = try value("""
             SELECT min(unixepoch(coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at))) FROM orchestration_v2_projection_turn_items i
             WHERE i.thread_id=? AND i.run_id=? AND i.type='user_input_request' AND i.status IN ('pending','running','waiting')
               AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests r
                 WHERE r.runtime_request_id=json_extract(i.payload_json,'$.requestId') AND r.status<>'pending')
-            """, row.id, row.run).flatMap { Int($0[0]) }
+            HAVING count(*)>0
+            """, row.id, row.run) else { return nil }
+        // An open question without a readable time is not the same as no question.
+        guard let start = Int(found[0]) else { throw Hold.unreadable }
+        return start
     }
 
     private func hasActivity(_ run: String, after time: Int) throws -> Bool {
