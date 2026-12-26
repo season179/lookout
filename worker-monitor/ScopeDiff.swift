@@ -10,7 +10,7 @@ private let checkpoint = #"^refs/t3/orchestration-v2/checkpoints(/[A-Za-z0-9_-]+
 func scopeDiff(folder: String, ref: String, limit: TimeInterval = 5) -> [String: Int]? {
     let files = FileManager.default, end = Date(timeIntervalSinceNow: limit)
     var isFolder: ObjCBool = false
-    guard folder.hasPrefix("/"), files.fileExists(atPath: folder, isDirectory: &isFolder), isFolder.boolValue,
+    guard limit > 0, folder.hasPrefix("/"), files.fileExists(atPath: folder, isDirectory: &isFolder), isFolder.boolValue,
           ref.range(of: checkpoint, options: .regularExpression) != nil else { return nil }
     // Git writes its index and objects here, never in the repository.
     let scratch = files.temporaryDirectory.appendingPathComponent("lookout-scope-\(UUID().uuidString)")
@@ -51,8 +51,10 @@ func scopeDiff(folder: String, ref: String, limit: TimeInterval = 5) -> [String:
         try files.createDirectory(atPath: objects, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         if files.fileExists(atPath: paths[1]) { try files.copyItem(atPath: paths[1], toPath: index) }
     } catch { return nil }
+    // Git splits unquoted alternate directories at colons, even inside a folder name.
+    let source = paths[2].replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
     environment.merge(["GIT_INDEX_FILE": index, "GIT_OBJECT_DIRECTORY": objects,
-                       "GIT_ALTERNATE_OBJECT_DIRECTORIES": paths[2]]) { $1 }
+                       "GIT_ALTERNATE_OBJECT_DIRECTORIES": "\"\(source)\""]) { $1 }
 
     // A checkpoint also holds files that were untracked then. Mark untracked files in the copied index,
     // so that one diff compares them too. Otherwise each unchanged one looks deleted.
@@ -61,8 +63,9 @@ func scopeDiff(folder: String, ref: String, limit: TimeInterval = 5) -> [String:
     guard git(["add", "--intent-to-add", "--", "."], in: paths[0]) != nil,
           let changed = git(diff + ["--name-only", ref, "--"], in: paths[0], max: 1 << 16, partial: true) else { return nil }
     if changed.isEmpty { return [:] }
-    guard let counts = git(diff + ["--numstat", ref, "--"] + changed, in: paths[0]) else { return nil }
     var result = Dictionary(changed.map { ($0, 0) }) { first, _ in first }
+    // Slow or unreadable file contents cannot invalidate the list of changed paths.
+    guard let counts = git(diff + ["--numstat", ref, "--"] + changed, in: paths[0]) else { return result }
     for line in counts {
         let fields = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
         guard fields.count == 3 else { return nil }

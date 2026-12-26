@@ -162,7 +162,7 @@ extension World {
             CREATE TABLE orchestration_v2_projection_checkpoints(thread_id TEXT, ordinal_within_scope INTEGER, app_run_ordinal INTEGER,
               status TEXT, captured_at TEXT, payload_json TEXT);
             UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath','\(w.repo.path)','$.projectId','p','$.lineage.rootThreadId','lead');
-            UPDATE orchestration_v2_projection_runs SET requested_at='\(w.iso(-800))';
+            UPDATE orchestration_v2_projection_runs SET requested_at='\(w.iso(-800))',payload_json=json_set(payload_json,'$.startedAt','\(w.iso(-800))');
             UPDATE orchestration_v2_projection_subagents SET started_at='\(w.iso(-790))';
             """)
         w.turn(1, at: -800)
@@ -591,6 +591,9 @@ struct SteeringTests {
         let cases: [(note: String, files: Int, lines: Int, rounds: Int, tells: String?, change: (World) -> Void)] = [
             ("at every limit", 15, 500, 4, nil, { _ in }),
             ("files", 16, 16, 0, "16 files", { _ in }),
+            ("file count survives unavailable line counts", 16, 16, 0, "16 files", { w in
+                try! FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: w.repo.appending(path: "CANARY 0").path)
+            }),
             ("lines in a new file", 1, 501, 0, "501 lines", { _ in }),
             ("committed, added and deleted lines", 0, 0, 0, "501 lines", { $0.write("kept", 491); $0.git("commit", "-qam", "work") }),
             ("at the limit with deleted lines", 0, 0, 0, nil, { $0.write("kept", 490) }),
@@ -608,6 +611,14 @@ struct SteeringTests {
             ("a round before the user's turn", 0, 0, 4, nil, { $0.review(-950); $0.edit(-900) }),
             ("a later turn from an agent", 16, 16, 0, "16 files", { $0.git("add", "-A"); $0.git("commit", "-qm", "x"); $0.turn(2, by: "agent", at: -30) }),
             ("a later turn from the user", 16, 16, 5, nil, { $0.git("add", "-A"); $0.git("commit", "-qm", "x"); $0.turn(2, at: -30) }),
+            ("queued before the previous task's edits", 16, 16, 5, nil, { w in
+                w.git("add", "-A"); w.git("commit", "-qm", "previous"); w.turn(2, at: -30)
+                w.sql("""
+                    UPDATE orchestration_v2_projection_runs SET requested_at='\(w.iso(-730))' WHERE run_id='lead-r2';
+                    UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.inputIntent','queued_turn') WHERE run_id='lead-r2';
+                    UPDATE orchestration_v2_projection_checkpoints SET captured_at='\(w.iso(-29))' WHERE app_run_ordinal=1;
+                    """)
+            }),
             ("no checkpoint", 16, 16, 0, nil, {
                 $0.sql("UPDATE orchestration_v2_projection_checkpoints SET status='missing'")
             }),
@@ -615,8 +626,9 @@ struct SteeringTests {
                 w.git("worktree", "add", "-q", "--detach", "../own")
                 w.git("update-ref", "refs/t3/orchestration-v2/checkpoints/own/ordinal/0", "HEAD")
                 w.sql("""
-                    INSERT INTO orchestration_v2_projection_checkpoints VALUES('w1',0,NULL,'ready','\(w.iso(-790))','{"ref":"refs/t3/orchestration-v2/checkpoints/own/ordinal/0"}');
-                    UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath','\(w.folder.path)/own') WHERE thread_id='w1';
+                    INSERT INTO orchestration_v2_projection_checkpoints VALUES('w1',0,NULL,'ready','\(w.iso(-700))','{"ref":"refs/t3/orchestration-v2/checkpoints/later/ordinal/0"}');
+                    INSERT INTO orchestration_v2_projection_checkpoints VALUES('w2',0,NULL,'ready','\(w.iso(-790))','{"ref":"refs/t3/orchestration-v2/checkpoints/own/ordinal/0"}');
+                    UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath','\(w.folder.path)/own') WHERE thread_id IN ('w1','w2');
                     """)
                 for index in 8..<16 { w.write("../own/CANARY \(index)") }
             }),
