@@ -11,7 +11,7 @@ enum Check {
     /// New activity in the run cancels the signal.
     case silence
     case openCommand
-    case openRequest
+    case openQuestion
     /// The run has ended with no command or worker left, yet its lead still counts the task as open.
     case endedRun
     /// T3 has recorded no start for the run.
@@ -27,13 +27,15 @@ struct Rule {
     /// A lead without a parent can act on this signal in its own run.
     var solo = true
     var checks: Set<Check> = []
+    /// Read from T3 during the sweep, so only direction that came after the scan can make it obsolete.
+    var live = false
     let what: String
     let next: String
 }
 
 /// Most urgent first. A thread gets one message per cooldown, so the order decides which one.
 let rules: [Rule] = [
-    Rule(code: "waiting_input", family: "waiting_input", leadFirst: true, solo: false, checks: [.openRequest],
+    Rule(code: "waiting_input", family: "waiting_input", leadFirst: true, solo: false, checks: [.openQuestion],
          what: "A worker is waiting for an answer.",
          next: "Check whether the worker can continue in a way that is already authorized, and tell it so. If only the user can decide, tell the user exactly what is needed. Do not answer for the user."),
     Rule(code: "handoff", family: "handoff", leadFirst: true, solo: false, checks: [.openCommand],
@@ -89,6 +91,12 @@ let rules: [Rule] = [
          next: "Name what the run is waiting for, and check that it is really running. If the wait is expected, continue."),
 ]
 
+/// A worker cannot continue until someone deals with its approval. The lead hears at once, and then every `cooldown`
+/// until the approval clears or a send is not confirmed. It is separate from `rules`, because a worker can have another diagnosis at the same time.
+let approvalRule = Rule(code: "approval", family: "approval", leadFirst: true, solo: false, live: true,
+    what: "A worker has stopped at an approval request.",
+    next: "Handle this now. Use the access and evidence that you already have to get the result without this approval. If the worker cannot continue, replace it safely and account for the work that it already did. Then check that the approval has cleared. Do not ask the user to judge a command, and do not approve it on the user's behalf. If something really blocks the work, tell the user in plain words what it is and what you need.")
+
 /// Why a signal has no message yet. Shown in the report, so the text is fixed.
 enum Hold: String, Error {
     case early = "too early"
@@ -139,7 +147,9 @@ enum Limit {
 
 struct Row {
     let id, run, parent, code, signal, event, revision, cpu: String
-    let quiet, pending, observed, checked, approvalAge, approvals, elapsed, baseline: Int
+    let quiet, pending, observed, checked, approvals, elapsed, baseline: Int
+    /// The scan counts from the oldest open request of any kind. For a worker, delivery counts from its oldest question.
+    var approvalAge: Int
 
     init?(_ json: [String: Any]) {
         func text(_ key: String) -> String { json[key] as? String ?? "" }
@@ -172,6 +182,7 @@ struct Incident: Codable {
     var seen: Int
     var event: String
     var revision: String
+    /// Sends since the last one that arrived.
     var attempts: Int
     var request: String
 
@@ -242,10 +253,10 @@ final class T3 {
         }
         if rule.checks.contains(.unstarted), try hasStarted(row.run) { throw Hold.resolved }
         if rule.checks.contains(.openCommand), try !hasOpenCommand(row.run) { throw Hold.resolved }
-        if rule.checks.contains(.openRequest), try !hasRequest(row.id) { throw Hold.resolved }
+        if rule.checks.contains(.openQuestion), try questionStart(row) == nil { throw Hold.resolved }
         if rule.checks.contains(.silence), try hasActivity(row.run, after: row.observed - 5) { throw Hold.activity }
         if rule.code == "quiet", try hasActiveWorker(row.id) { throw Hold.delegates }
-        let evidence = rule.code == "limits" ? row.observed - 5 : row.evidence
+        let evidence = rule.live ? row.observed - 5 : row.evidence
         if try hasDirection(row.id, after: evidence) { throw Hold.direction }
 
         var goal = own
@@ -254,8 +265,8 @@ final class T3 {
             guard try self.parent(of: parent) != nil, let run = try latestRun(parent) else { throw Hold.closed }
             if try stopped(parent, run) { throw Hold.interrupted }
             guard try isOpenTask(parent, child: row.id, rule) else { throw Hold.taskClosed }
-            if try hasDirection(parent, after: row.evidence) { throw Hold.direction }
-            if let root = try root(of: row.id), root != parent, try hasDirection(root, after: row.evidence) { throw Hold.direction }
+            if try hasDirection(parent, after: evidence) { throw Hold.direction }
+            if let root = try root(of: row.id), root != parent, try hasDirection(root, after: evidence) { throw Hold.direction }
             if thread == parent { goal = run }
         }
         // A message to a thread with an open request could be taken as the answer.
@@ -323,6 +334,37 @@ final class T3 {
             WHERE thread_id=?1 AND status IN ('pending','running','waiting')
               AND type IN ('approval_request','user_input_request','secret_request','link_request') LIMIT 1
             """, thread) != nil
+    }
+
+    /// The run's open approvals, as request ID and start time. T3 must show each one as open in both of its records.
+    func approvals(_ row: Row) throws -> [String: Int] {
+        let found = try value("""
+            SELECT json_group_object(r.runtime_request_id,unixepoch(r.created_at)) FROM orchestration_v2_projection_runtime_requests r
+            WHERE r.thread_id=? AND r.status='pending' AND EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
+              WHERE i.thread_id=r.thread_id AND i.run_id=? AND i.type='approval_request' AND i.status IN ('pending','running','waiting')
+                AND json_extract(i.payload_json,'$.requestId')=r.runtime_request_id)
+            """, row.id, row.run)?[0] ?? "{}"
+        guard let approvals = try? JSONDecoder().decode([String: Int].self, from: Data(found.utf8)) else { throw Hold.unreadable }
+        return approvals
+    }
+
+    /// An unconfirmed alert is remembered for as long as its approval is open.
+    func isPending(_ request: String) throws -> Bool {
+        try value("SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=? AND status='pending'", request) != nil
+    }
+
+    /// When the run's oldest open question started, or nil without one. An item that outlived its request does not count.
+    func questionStart(_ row: Row) throws -> Int? {
+        guard let found = try value("""
+            SELECT min(unixepoch(coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at))) FROM orchestration_v2_projection_turn_items i
+            WHERE i.thread_id=? AND i.run_id=? AND i.type='user_input_request' AND i.status IN ('pending','running','waiting')
+              AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests r
+                WHERE r.runtime_request_id=json_extract(i.payload_json,'$.requestId') AND r.status<>'pending')
+            HAVING count(*)>0
+            """, row.id, row.run) else { return nil }
+        // An open question without a readable time is not the same as no question.
+        guard let start = Int(found[0]) else { throw Hold.unreadable }
+        return start
     }
 
     private func hasActivity(_ run: String, after time: Int) throws -> Bool {
@@ -437,6 +479,8 @@ final class T3 {
 
 // MARK: - Messages
 
+private let caution = "This is an automated check. Do not stop, retry or approve anything because of this message alone."
+
 func message(_ rule: Rule, to target: String, _ rows: [(row: Row, earlier: Incident?)], now: Int) -> String {
     var lines = ["[Lookout]", rule.what]
     if rule.code == "limits" { return lines.joined(separator: "\n") + "\nNext: " + rule.next }
@@ -450,7 +494,20 @@ func message(_ rule: Rule, to target: String, _ rows: [(row: Row, earlier: Incid
         lines.append(line)
     }
     lines.append("Next: \(rule.next)")
-    lines.append("This is an automated check. Do not stop, retry or approve anything because of this message alone.")
+    lines.append(caution)
+    return lines.joined(separator: "\n")
+}
+
+func approvalMessage(_ workers: [(row: Row, starts: [Int], told: Int?)], now: Int) -> String {
+    var lines = ["[Lookout]", approvalRule.what]
+    for (row, starts, told) in workers {
+        let count = starts.count == 1 ? "1 approval" : "\(starts.count) approvals"
+        var line = "- Worker \(shortID(row.id)): \(count) open for \(duration(now - (starts.min() ?? now)))."
+        if let told { line += " Lookout reported this \(duration(now - told)) ago." }
+        lines.append(line)
+    }
+    lines.append("Next: \(approvalRule.next)")
+    lines.append(caution)
     return lines.joined(separator: "\n")
 }
 
@@ -506,6 +563,12 @@ struct Steering {
         var rows: [(index: Int, stage: Stage)]
     }
 
+    /// What a worker's approvals add to its delivery status: the open request IDs, and why one has no message now.
+    private struct Approvals {
+        var open: [String] = []
+        var hold: Hold?
+    }
+
     func deliver() async throws {
         let lock = open(folder.appending(path: "steering.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lock >= 0 else { throw CocoaError(.fileWriteUnknown) }
@@ -516,7 +579,7 @@ struct Steering {
         guard var report = try JSONSerialization.jsonObject(with: original) as? [[String: Any]] else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let rows = report.map(Row.init)
+        var rows = report.map(Row.init)
         guard rows.allSatisfy({ $0.map(isFresh) ?? true }) else { return }
 
         // Without its history, Lookout could repeat a message. A damaged file therefore stops delivery.
@@ -525,13 +588,32 @@ struct Steering {
         let start = now()
         if state.last > 0, abs(start - state.last) > Limit.gap { state.resumed = start }
         state.last = start
-        state.incidents = state.incidents.filter { start - $0.value.seen <= Limit.keep }
 
         var held: [Int: Hold] = [:]
+        let t3 = try? T3(path: database)
+        state.incidents = state.incidents.filter { key, incident in
+            if start - incident.seen <= Limit.keep { return true }
+            guard isApproval(key) else { return false }
+            // A long sleep must not erase the record of an unconfirmed send.
+            return (try? t3?.isPending(String(key.dropLast("|approval".count)))) ?? true
+        }
+        let (approvals, woken) = await deliverApprovals(rows, t3, &state)
+        // Approvals have their own messages. The general one is for a worker's question only, and counts from its start.
+        var noQuestion: Set<Int> = []
+        for (index, row) in rows.enumerated() {
+            guard let t3, let row, row.code == "waiting_input", !row.parent.isEmpty else { continue }
+            do {
+                guard let question = try t3.questionStart(row) else { throw Hold.resolved }
+                rows[index]?.approvalAge = min(row.approvalAge, max(0, start - question))
+            } catch {
+                held[index] = error as? Hold ?? .unreadable
+                noQuestion.insert(index)
+            }
+        }
         var groups: [Group] = []
         for rule in rules {
             for (index, row) in rows.enumerated() {
-                guard let row, row.code == rule.code else { continue }
+                guard let row, row.code == rule.code, !noQuestion.contains(index) else { continue }
                 let key = key(row, rule)
                 track(row, step(row, rule), key, start, &state)
                 do {
@@ -545,7 +627,6 @@ struct Steering {
                 } catch let reason as Hold { held[index] = reason }
             }
         }
-        let t3 = try? T3(path: database)
         // A task-wide reminder is independent of the run's current diagnosis. It never
         // replaces a cached judgment or becomes a worker message.
         if let t3 {
@@ -558,34 +639,88 @@ struct Steering {
                     guard prior.notSent, prior.attempts < Limit.attempts, start - prior.sent >= Limit.cooldown else { continue }
                 }
                 guard let counts = try? t3.scope(row.id, task: task, deadline: deadline) else { continue }
-                let rule = Rule(code: "limits", family: key, leadFirst: true,
+                let rule = Rule(code: "limits", family: key, leadFirst: true, live: true,
                     what: "Scope check across this task and its workers: \(counts).",
                     next: "Verify the counts. Explain why the work grew, what remains and whether there is a simpler option. Ask the user for approval and wait for their answer before expanding scope. Do not interrupt workers.")
                 var scopeHeld: [Int: Hold] = [:]
-                await deliver(Group(rule: rule, target: row.id, rows: [(index, .solo)]), rows, t3, &state, &scopeHeld)
+                await deliver(Group(rule: rule, target: row.id, rows: [(index, .solo)]), rows, t3, woken, &state, &scopeHeld)
             }
         }
         try save(state)
         for group in groups {
-            await deliver(group, rows, t3, &state, &held)
+            await deliver(group, rows, t3, woken, &state, &held)
             for (index, stage) in group.rows where stage == .worker && held[index] == .ended && group.rule.checks.contains(.openCommand) {
                 guard let lead = rows[index]?.parent else { continue }
-                await deliver(Group(rule: group.rule, target: lead, rows: [(index, .lead)]), rows, t3, &state, &held)
+                await deliver(Group(rule: group.rule, target: lead, rows: [(index, .lead)]), rows, t3, woken, &state, &held)
             }
         }
-        try annotate(&report, rows, state, held, original)
+        try annotate(&report, rows, state, held, approvals, original)
     }
 
-    private func deliver(_ group: Group, _ rows: [Row?], _ t3: T3?, _ state: inout State, _ held: inout [Int: Hold]) async {
+    /// Sends each lead one message about all approvals that are due now. Each approval keeps its own clock and history.
+    /// Ordinary messages neither delay these nor wait for them, or a long approval could silence every other signal.
+    /// Also returns the idle leads that it tried to wake. T3 may not show their new run yet.
+    private func deliverApprovals(_ rows: [Row?], _ t3: T3?, _ state: inout State) async -> (found: [Int: Approvals], woken: Set<String>) {
+        var found: [Int: Approvals] = [:], woken: Set<String> = [], leads: [String] = []
+        for case let row? in rows where !row.parent.isEmpty && !leads.contains(row.parent) { leads.append(row.parent) }
+        for lead in leads {
+            let time = now(), workers = rows.indices.filter { rows[$0]?.parent == lead }
+            var run: String?
+            var room = Limit.incidents - state.incidents.count
+            var ready: [(index: Int, row: Row, due: [String: Int])] = []
+            do {
+                guard let t3 else { throw Hold.unreadable }
+                try t3.snapshot {
+                    for index in workers {
+                        guard let row = rows[index] else { continue }
+                        do {
+                            let open = try t3.approvals(row)
+                            guard !open.isEmpty else { continue }
+                            found[index] = Approvals(open: Array(open.keys))
+                            var due = open.filter { isDue(state.incidents[approvalKey($0.key)], time) }
+                            guard !due.isEmpty else { continue }
+                            guard isFresh(row) else { throw Hold.stale }
+                            run = try t3.target(lead, for: row, approvalRule)
+                            // A full history has no room for a new approval, but a known one can still repeat.
+                            for id in due.keys where state.incidents[approvalKey(id)] == nil {
+                                if room > 0 { room -= 1 } else { due[id] = nil; found[index]?.hold = .full }
+                            }
+                            if !due.isEmpty { ready.append((index, row, due)) }
+                        } catch let reason as Hold { found[index, default: Approvals()].hold = reason }
+                    }
+                }
+            } catch {
+                for index in workers { found[index, default: Approvals()].hold = .unreadable }
+                continue
+            }
+            guard !ready.isEmpty else { continue }
+            let text = approvalMessage(ready.map { _, row, due in
+                let told = due.keys.compactMap { state.incidents[approvalKey($0)] }.filter(\.reached).map(\.sent).max()
+                return (row, Array(due.values), told)
+            }, now: time)
+            let issues = ready.flatMap { _, row, due in
+                due.keys.map { (key: approvalKey($0), stage: Stage.lead, event: row.event, revision: row.revision) }
+            }
+            if await transmit(text, to: lead, run: run, issues, time, &state) {
+                if run == nil { woken.insert(lead) }
+            } else {
+                for (index, _, _) in ready { found[index]?.hold = .unreadable }
+            }
+        }
+        return (found, woken)
+    }
+
+    private func deliver(_ group: Group, _ rows: [Row?], _ t3: T3?, _ woken: Set<String>, _ state: inout State, _ held: inout [Int: Hold]) async {
         let time = now()
         var ready: [(index: Int, stage: Stage, row: Row)] = []
         var run: String?
         do {
             // A prior status reminder shouldn't postpone the one request for scope approval.
-            guard group.rule.code == "limits" || !state.incidents.values.contains(where: { $0.target == group.target && time - $0.sent < Limit.cooldown }) else {
+            guard group.rule.code == "limits" || !state.incidents.contains(where: { !isApproval($0.key) && $0.value.target == group.target && time - $0.value.sent < Limit.cooldown }) else {
                 throw Hold.cooldown
             }
-            guard state.incidents.count + group.rows.count <= Limit.incidents else { throw Hold.full }
+            guard !woken.contains(group.target) else { throw Hold.notReady }
+            var room = Limit.incidents - state.incidents.count
             guard let t3 else { throw Hold.unreadable }
             try t3.snapshot {
                 for (index, stage) in group.rows {
@@ -593,6 +728,10 @@ struct Steering {
                     do {
                         guard isFresh(row) else { throw Hold.stale }
                         run = try t3.target(group.target, for: row, group.rule)
+                        if state.incidents[key(row, group.rule)] == nil {
+                            guard room > 0 else { throw Hold.full }
+                            room -= 1
+                        }
                         ready.append((index, stage, row))
                     } catch let reason as Hold { held[index] = reason }
                 }
@@ -603,28 +742,46 @@ struct Steering {
         }
         guard !ready.isEmpty else { return }
 
-        let request = "lookout-\(UUID().uuidString.lowercased())"
         let text = message(group.rule, to: group.target, ready.map { ($0.row, state.incidents[key($0.row, group.rule)]) }, now: time)
-        for (_, stage, row) in ready {
-            let key = key(row, group.rule)
-            let earlier = state.incidents[key].flatMap { $0.stage == stage ? $0.attempts : nil } ?? 0
-            state.incidents[key] = Incident(
-                stage: stage, target: group.target, outcome: "reserved", sent: time, since: time, seen: time,
-                event: step(row, group.rule), revision: row.revision, attempts: earlier + 1, request: request)
-        }
-        // No record, no message.
-        do { try save(state) } catch {
+        let issues = ready.map { _, stage, row in (key: key(row, group.rule), stage: stage, event: step(row, group.rule), revision: row.revision) }
+        if await !transmit(text, to: group.target, run: run, issues, time, &state) {
             for (index, _, _) in ready { held[index] = .unreadable }
-            return
         }
-        let answer = await send(group.target, run, text, request)
+    }
+
+    /// An unconfirmed alert may have arrived, so it ends the series for this approval. Failed ones count until one arrives.
+    private func isDue(_ incident: Incident?, _ time: Int) -> Bool {
+        guard let incident else { return true }
+        return (incident.reached || incident.notSent && incident.attempts < Limit.attempts) && time - incident.sent >= Limit.cooldown
+    }
+
+    /// Records the message, sends it and records the outcome. Returns false when nothing was sent for lack of a record.
+    private func transmit(_ text: String, to target: String, run: String?, _ issues: [(key: String, stage: Stage, event: String, revision: String)],
+                          _ time: Int, _ state: inout State) async -> Bool {
+        let request = "lookout-\(UUID().uuidString.lowercased())"
+        var reserved = state
+        for (key, stage, event, revision) in issues {
+            let earlier = state.incidents[key].flatMap { $0.stage == stage && !$0.reached ? $0.attempts : nil } ?? 0
+            reserved.incidents[key] = Incident(
+                stage: stage, target: target, outcome: "reserved", sent: time, since: time, seen: time,
+                event: event, revision: revision, attempts: earlier + 1, request: request)
+        }
+        // No record, no message. The reservation then must not reach a later save, or it would count as a send.
+        do { try save(reserved) } catch { return false }
+        state = reserved
+        let answer = await send(target, run, text, request)
         let outcome = ["steered", "notified", "unavailable", "refused"].contains(answer) ? answer : "uncertain"
-        for (_, _, row) in ready { state.incidents[key(row, group.rule)]?.outcome = outcome }
+        for issue in issues { state.incidents[issue.key]?.outcome = outcome }
         // If this write fails, the reservation stays on disk and counts as uncertain.
         try? save(state)
+        return true
     }
 
     private func isFresh(_ row: Row) -> Bool { (0...Limit.scanAge).contains(now() - row.observed) }
+
+    /// T3 gives every request its own ID, so a new approval is never mistaken for an earlier one.
+    private func approvalKey(_ request: String) -> String { "\(request)|approval" }
+    private func isApproval(_ key: String) -> Bool { key.hasSuffix("|approval") }
 
     private func key(_ row: Row, _ rule: Rule) -> String {
         rule.code == "limits" ? rule.family : "\(row.run)|\(rule.family)"
@@ -683,13 +840,21 @@ struct Steering {
     }
 
     /// Adds the delivery status to the report, unless a new scan replaced it.
-    private func annotate(_ report: inout [[String: Any]], _ rows: [Row?], _ state: State, _ held: [Int: Hold], _ original: Data) throws {
+    private func annotate(_ report: inout [[String: Any]], _ rows: [Row?], _ state: State, _ held: [Int: Hold],
+                          _ approvals: [Int: Approvals], _ original: Data) throws {
         var changed = false
         for (index, row) in rows.enumerated() {
             guard let row, let advice = report[index]["advice"] as? String else { continue }
             var delivery = "", label = ""
             if let rule = rules.first(where: { $0.code == row.code }) {
-                if let incident = state.incidents[key(row, rule)] {
+                var incident = state.incidents[key(row, rule)], reason = held[index]
+                // An approval outranks a question in the same run, and one without a message outranks one that has it.
+                if row.code == "waiting_input", let approvals = approvals[index] {
+                    let known = approvals.open.compactMap { state.incidents[approvalKey($0)] }
+                    incident = known.count == approvals.open.count ? known.max { $0.sent < $1.sent } : nil
+                    reason = approvals.hold
+                }
+                if let incident {
                     delivery = incident.outcome == "reserved" ? "uncertain" : incident.outcome
                     label = switch delivery {
                     case "steered": incident.stage == .worker ? "worker steered" : "lead steered"
@@ -697,7 +862,7 @@ struct Steering {
                     case "uncertain": "not confirmed"
                     default: delivery
                     }
-                } else if let reason = held[index] {
+                } else if let reason {
                     delivery = "held"
                     label = "held, \(reason.rawValue)"
                 }

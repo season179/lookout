@@ -46,7 +46,8 @@ Each sweep checks local facts even when a model decision is cached. It selects o
 | --- | --- |
 | Result ready with an outstanding command | The lead can read the result and check whether the command matters. |
 | No start after a minute, or a finished run left its assignment open | The lead checks the last result, account recovery and any remaining work before replacing anyone. A recent provider limit is a clue only. |
-| A request has waited a minute, or three approvals in ten minutes, even if resolved | The lead checks for a path that is already allowed. A thread with an open request cannot receive a message. |
+| A worker is waiting for approval | The lead hears on the first eligible sweep and every two minutes until the approval clears. |
+| A worker's question has waited a minute, or a run asked for three approvals in ten minutes, even if resolved | The lead checks for a path that is already allowed. A thread with an open request cannot receive a message. |
 | Identical pending commands under one lead, overlapping assignments or review outside scope | The lead checks ownership, the original request and whether the issue also occurs on the base version. |
 | Extra work, drift or enough evidence to answer | The worker checks the latest request and whether another step could change the answer. A concrete safety risk goes directly to the lead to explain. |
 | Repeated failures, a setup problem or a quiet command | The worker checks what actually started, its log, prerequisites and the last result. The lead hears about an unresolved issue after two minutes without progress. |
@@ -56,6 +57,14 @@ An active lead doing its own work gets guidance directly. Lookout can wake a nor
 A command with two quiet minutes, a run with three quiet minutes, or three repeated commands can warrant a check. Lookout compares one outstanding command with recent successful runs in the same project. Three times the usual duration raises a stronger warning. The local process check includes child CPU use. Busy commands normally get more time. Missing matches, shell wrappers and remote builds limit what it can tell. A gap in scans or several tasks going quiet together delays intervention.
 
 Run `lookout alerts` for the advice and delivery outcome. The menu marks unfamiliar signals with a general flag. In `latest.json`, `steered` means T3 accepted guidance during a run and `notified` means it accepted a new lead turn. Neither proves the recipient acted. A held message includes the reason. If delivery is unavailable, check T3 and the login. A refusal can mean the run changed or the login lacks access. An uncertain send is never blindly repeated. A local record in `steering.json` limits repeated messages, including across restarts.
+
+### Worker approvals
+
+With `--steer`, Lookout tells the lead to deal with a worker's approval at once. The lead should use the access and evidence it already has, or replace the worker safely, and then check that the approval cleared. It should not ask you to judge a command or approve one for you. If something really blocks the work, it should tell you what in plain words. Lookout itself never answers or cancels the request, changes permissions or calls a model for this.
+
+Before each message, Lookout confirms in T3 that the same request is still open in the worker's current run. Approvals that are due together share one message. A new approval does not wait for other guidance or repeat an alert about an earlier one. Lookout stops when the request clears or the run ends. It also stops for that approval after an unconfirmed send or three failed sends in a row. It waits while the lead has an open request of its own or cannot take a message.
+
+An approval in a top-level thread stays with you. A worker's question still gets one message to its lead after a minute. The message names the worker and the waiting time, never the command.
 
 ### Task limits
 

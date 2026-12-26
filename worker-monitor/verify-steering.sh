@@ -1,5 +1,5 @@
 #!/bin/bash
-# Synthetic tests of the delivery policy. Sends nothing and reads no real T3 data. Usage: verify-steering.sh [SEED]
+# Synthetic tests of the delivery policy. Sends nothing and reads no real T3 data. Usage: verify-steering.sh [SEED | approvals]
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
