@@ -26,7 +26,7 @@ enum Progress: String, CaseIterable {
 /// The monitor's signal codes, most urgent first. A new code counts as other, and its text is never shown.
 enum Signal: String, CaseIterable {
     case waitingInput = "waiting_input", investigate, handoff, repeated = "repeat", duplicate
-    case checkCommand = "check_command", quiet, other
+    case checkCommand = "check_command", backgroundMissing = "background_missing", backgroundSlow = "background_slow", quiet, other
 }
 
 /// When the monitor plans to ask Drex about a task again.
@@ -95,6 +95,8 @@ private struct Row: Decodable {
     let model: String
     let code: String
     let pending: Int
+    /// 1 while the task waits for background work. Older reports omit it.
+    let background: Int?
     let due: Int
     let judgment: Judgment
     let provider: String
@@ -108,6 +110,7 @@ private struct Row: Decodable {
         case "drex": nil
         case "fallback" where provider == "drex": "Drex did not answer"
         case "deferred" where provider == "drex": "Drex check delayed"
+        case "rule" where background == 1 && code.isEmpty: "Waiting for background work"
         default: "Not checked by Drex"
         }
         let drexCheck: DrexCheck = switch source {
@@ -396,12 +399,15 @@ extension MonitoredTask {
         case .repeated: parts = ["Repeating a command"]
         case .duplicate: parts = ["Duplicate command"]
         case .checkCommand: parts = ["\(open), no update for 2+ min"]
+        case .backgroundMissing: parts = ["Check background result"]
+        case .backgroundSlow: parts = ["Background wait over an hour"]
         case .quiet: parts = ["Unusually quiet"]
         case .other: parts = ["Flagged by the monitor"]
         case nil: parts = [view]
         }
         // Beside a signal, only a definite Drex view or a failure adds something.
         let settled = signal == nil || signal == .investigate || signal == .waitingInput || signal == .handoff
+            || signal == .backgroundMissing || signal == .backgroundSlow
         if !settled, progress != .unclear { parts.append(view) }
         if openCommands > 0, signal != .handoff, signal != .checkCommand { parts.append(open) }
         parts.append("active \(distance(max(0, now.timeIntervalSince(lastActive)))) ago")

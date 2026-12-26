@@ -36,6 +36,8 @@ final class World {
             CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT, status TEXT, started_at TEXT,
               completed_at TEXT, updated_at TEXT, completion_delivery_state TEXT);
+            CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, last_run_ordinal INTEGER,
+              payload_json TEXT, updated_at TEXT);
             """)
         thread("lead")
         for worker in ["w1", "w2", "w3"] { thread(worker, under: "lead") }
@@ -232,7 +234,7 @@ extension World {
     private var turns: Int { (try? FileManager.default.contentsOfDirectory(atPath: repo.path + "/.git/refs/t3/orchestration-v2/checkpoints/test/ordinal").count) ?? 1 }
 }
 
-let leadFirst = ["waiting_input", "handoff", "reconcile", "quota", "not_started", "permissions", "duplicate", "risk", "delegation", "review_scope", "repeated_overbuild"]
+let leadFirst = ["waiting_input", "handoff", "reconcile", "background_missing", "background_slow", "quota", "not_started", "permissions", "duplicate", "risk", "delegation", "review_scope", "repeated_overbuild"]
 let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "check_command", "slow", "quiet"]
 
 @main
@@ -247,6 +249,7 @@ struct SteeringTests {
         }
         await routes()
         await escalates()
+        await backgroundWaits()
         await repeats()
         await vetoes()
         await leads()
@@ -278,6 +281,22 @@ struct SteeringTests {
             w.sql("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='w1'")
             w.run("w1", is: "failed")
         }
+        if code == "background_slow" || code == "background_missing" {
+            // The worker launched its work and asked T3 to wake it. Both steps are complete, and so is its run.
+            w.sql("""
+                DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='w1';
+                INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at,payload_json,turn_item_id,ordinal)
+                  VALUES('w1','w1-r1','dynamic_tool','completed','\(w.iso(-3700))',
+                  '{"toolName":"mcp__t3-code__t3_background_wait","input":{"taskIds":["b1"],"waiting":true},"completedAt":"\(w.iso(-3700))"}','wait-1',2);
+                """)
+            w.run("w1", is: "completed")
+            w.sql("""
+                ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at TEXT;
+                UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.providerThreadId','pt-1'),completed_at='\(w.iso(-3700))' WHERE run_id='w1-r1';
+                INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt-1','w1',1,
+                  '{"pendingBackgroundTasks":\(code == "background_slow" ? #"[{"taskId":"b1","kind":"command","awaited":true}]"# : "[]")}','\(w.iso(-3700))');
+                """)
+        }
         if code == "quota" || code == "not_started" {
             w.run("w1", is: "starting")
             w.sql("UPDATE orchestration_v2_projection_runs SET payload_json='{\"startedAt\":null}' WHERE thread_id='w1'")
@@ -298,7 +317,7 @@ struct SteeringTests {
         }
         // A lead without a parent hears about its own work, unless only a person or its own lead could act.
         for code in leadFirst + workerFirst {
-            let w = World(), alone = ["waiting_input", "handoff", "reconcile", "quota", "not_started"].contains(code)
+            let w = World(), alone = ["waiting_input", "handoff", "reconcile", "background_missing", "background_slow", "quota", "not_started"].contains(code)
             w.sql("DELETE FROM orchestration_v2_projection_subagents")
             await w.scan([w.row(code, "lead")])
             expect(w.sent.map(\.thread) == (alone ? [] : ["lead"]), "\(code) in a lead")
@@ -312,6 +331,28 @@ struct SteeringTests {
         expect(asks.text().contains("3 permission requests in the last 10 minutes."), asks.text())
         let lead = "thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-000000000001%3Adelegate-task%3A01234567-89ab-4cde-8f01-23456789abcd"
         expect(shortID(lead) == "01234567" && shortID("a\nb;$(x) é") == "abx" && shortID("é") == "unknown", "short IDs")
+    }
+
+    /// A long background wait gives an idle lead one message, and never starts the worker.
+    static func backgroundWaits() async {
+        let w = world(for: "background_slow")
+        w.run("lead", is: "completed")
+        w.answer = "notified"
+        var age = 3600 - 60
+        let rows = { () -> [[String: Any]] in
+            age += 15
+            return [w.row(age < 3600 ? "" : "background_slow", "w1", ["background": true, "quiet": age, "pending": 0, "command_elapsed": 0, "source": "rule"])]
+        }
+        await w.pass(45, rows)
+        expect(w.sent.isEmpty, "a healthy wait sends nothing")
+        await w.pass(1800, rows)
+        expect(w.sent.map(\.thread) == ["lead"] && w.sent.first?.run == nil, "one check through the lead: \(w.sent.map(\.thread))")
+        expect(w.text().contains("- Worker w1: ") && !w.text().contains("CANARY"), w.text())
+        // The wait clears and then looks lost. It is still the same wait.
+        await w.pass(120) { [w.row("", "w1", ["background": true, "pending": 0])] }
+        w.sql(#"UPDATE orchestration_v2_projection_provider_threads SET payload_json='{"pendingBackgroundTasks":[]}'"#)
+        await w.pass(300) { [w.row("background_missing", "w1", ["background": true, "pending": 0, "event": "e2"])] }
+        expect(w.sent.count == 1, "one check for each wait: \(w.sent.count)")
     }
 
     static func escalates() async {
@@ -436,7 +477,7 @@ struct SteeringTests {
 
     static func vetoes() async {
         typealias Case = (note: String, code: String, change: (World) -> Void)
-        let subagents = "orchestration_v2_projection_subagents", runs = "orchestration_v2_projection_runs(run_id,thread_id,ordinal,status)", threads = "orchestration_v2_projection_threads"
+        let subagents = "orchestration_v2_projection_subagents", roster = "orchestration_v2_projection_provider_threads", runs = "orchestration_v2_projection_runs(run_id,thread_id,ordinal,status)", threads = "orchestration_v2_projection_threads"
         let cases: [Case] = [
             ("archived worker", "repeat", { $0.sql("UPDATE \(threads) SET archived_at='x' WHERE thread_id='w1'") }),
             ("deleted lead", "duplicate", { $0.sql("UPDATE \(threads) SET deleted_at='x' WHERE thread_id='lead'") }),
@@ -469,6 +510,23 @@ struct SteeringTests {
             ("a child still works", "reconcile", { $0.sql("INSERT INTO \(subagents) VALUES('w1','w9','running','x',NULL,'x',NULL)") }),
             ("the assignment is closed", "reconcile", { $0.task("w1", is: "failed", "pending") }),
             ("the user stopped the worker", "reconcile", { $0.run("w1", is: "interrupted") }),
+            ("the worker resumed", "background_slow", { $0.run("w1", is: "running") }),
+            ("the worker resumed and finished", "background_slow", { $0.sql("INSERT INTO \(runs) VALUES('w1-r2','w1',2,'completed')") }),
+            ("the lead has the result", "background_slow", { $0.task("w1", is: "completed", "acknowledged") }),
+            ("the work ended just now", "background_slow", { $0.task("w1", is: "completed", "pending") }),
+            ("the user stopped the worker", "background_slow", { $0.run("w1", is: "interrupted") }),
+            ("the user spoke to the lead", "background_slow", { $0.say("lead", "stop") }),
+            // The list of background work is read again just before the message.
+            ("background work is listed again", "background_missing", { $0.sql(#"UPDATE \#(roster) SET payload_json='{"pendingBackgroundTasks":[{"taskId":"b2","kind":"monitor"}]}'"#) }),
+            ("the work ended before the check", "background_slow", { $0.sql(#"UPDATE \#(roster) SET payload_json='{"pendingBackgroundTasks":[]}'"#) }),
+            ("the work waits for the user", "background_slow", { $0.sql(#"UPDATE \#(roster) SET payload_json='{"pendingBackgroundTasks":[{"taskId":"b1","kind":"command","needsUserAction":true}]}'"#) }),
+            ("the list is unknown", "background_missing", { $0.sql("UPDATE \(roster) SET payload_json='{}'") }),
+            ("the list is unreadable", "background_missing", { $0.sql("UPDATE \(roster) SET payload_json='not-json'") }),
+            ("the list is missing", "background_missing", { $0.sql("DELETE FROM \(roster)") }),
+            ("the list is for another run", "background_missing", { $0.sql("UPDATE \(roster) SET last_run_ordinal=0") }),
+            ("the list is for another provider thread", "background_missing", { $0.sql("UPDATE \(roster) SET provider_thread_id='pt-2'") }),
+            ("the worker resumed", "background_missing", { $0.run("w1", is: "running") }),
+            ("the assignment closed", "background_missing", { $0.task("w1", is: "completed", "pending") }),
             ("the lead cancelled the task", "duplicate", { $0.task("w1", is: "interrupted", "disposed") }),
             ("the lead has the result", "handoff", { $0.task("w1", is: "completed", "acknowledged") }),
             ("a newer task was cancelled", "duplicate", { $0.sql("INSERT INTO \(subagents) VALUES('lead','w1','interrupted','\($0.iso())',NULL,'\($0.iso())',NULL)") }),
@@ -483,6 +541,8 @@ struct SteeringTests {
         }
         // The same kinds of change that must not block a message.
         let harmless: [Case] = [
+            ("stale empty list", "background_slow", { $0.sql("UPDATE \(roster) SET payload_json='{\"pendingBackgroundTasks\":[]}',updated_at='\($0.iso(-3800))'") }),
+            ("damaged task list", "background_slow", { $0.sql("UPDATE \(roster) SET payload_json='not-json'") }),
             ("Lookout's own message", "repeat", { $0.say("w1", "[Lookout]\nx", by: "agent", via: "mcp") }),
             ("Lookout's own message under the user's login", "repeat", { $0.say("w1", "[Lookout]\nx", via: "mcp") }),
             ("a run marked running without a start", "not_started", { $0.run("w1", is: "running") }),
@@ -510,7 +570,8 @@ struct SteeringTests {
             expect(w.sent.isEmpty != sends, "\(from) message to the top lead: \(w.advice())")
         }
         let early: [[String: Any]] = [["code": "waiting_input", "approval_age": 59], ["code": "permissions", "approvals": 2],
-                                      ["code": "check_command", "cpu": "active"], ["code": "quiet", "cpu": "active"], ["code": "unknown"], ["code": ""]]
+                                      ["code": "check_command", "cpu": "active"], ["code": "quiet", "cpu": "active"], ["code": "unknown"], ["code": ""],
+                                      ["code": "", "background": true, "quiet": 1800, "pending": 0]]
         for change in early {
             let code = change["code"] as! String, w = code == "waiting_input" ? World() : world(for: code)
             if code == "waiting_input" { w.question("q1", at: -59) }

@@ -14,6 +14,8 @@ enum Check {
     case openQuestion
     /// The run has ended with no command or worker left, yet its lead still counts the task as open.
     case endedRun
+    /// The worker has no queued run or open request, and T3's list of its background tasks agrees with the signal.
+    case background
     /// T3 has recorded no start for the run.
     case unstarted
 }
@@ -44,6 +46,12 @@ let rules: [Rule] = [
     Rule(code: "reconcile", family: "reconcile", leadFirst: true, solo: false, checks: [.silence, .endedRun],
          what: "A worker's run has ended, but its assignment is still open.",
          next: "Read the worker's last result, and check for work or children that it left pending, before you consider a replacement. A failed run can still hold a usable result. Then close the assignment or continue it."),
+    Rule(code: "background_missing", family: "background", leadFirst: true, solo: false, checks: [.silence, .endedRun, .background],
+         what: "A worker ended its turn to wait for background work. T3 no longer lists that work, but the assignment is still open.",
+         next: "Check the work's log, process or result. If it finished or stopped and the worker has not continued, wake the worker with what you found. Do not restart the work or interrupt the worker without that evidence."),
+    Rule(code: "background_slow", family: "background", leadFirst: true, solo: false, checks: [.silence, .endedRun, .background],
+         what: "A worker ended its turn at least an hour ago to wait for background work. This can be a normal wait.",
+         next: "Check the work's log, process or result. If it is still making progress, let it continue. Wake the worker only if the work finished or is stuck. Do not restart the work or interrupt the worker because of the time alone."),
     Rule(code: "quota", family: "quota", leadFirst: true, solo: false, checks: [.silence, .unstarted],
          what: "A delegated task has not started, and its provider recently reported a usage limit, possibly to another worker.",
          next: "Check the provider's limit and whether an account switch let this worker start. Account for this attempt before you use another account or provider that your instructions allow."),
@@ -129,6 +137,8 @@ enum Limit {
     static let scanAge = 45
     static let request = 60
     static let approvals = 3
+    /// Before an empty list of background tasks counts as missing work.
+    static let backgroundGrace = 120
     /// Between messages to one thread, before a failed send is tried again, and before a lead hears about its worker.
     static let cooldown = 120
     /// Before the same issue in the same run can count as new.
@@ -256,6 +266,17 @@ final class T3 {
             // An ended run cannot be steered, but its lead can still act on a command that it left open.
             throw Hold.ended
         }
+        if rule.checks.contains(.background) {
+            if try hasQueuedRun(row.id) { throw Hold.newerRun }
+            if try hasRequest(row.id) { throw Hold.request }
+            let tasks = try backgroundTasks(row)
+            if tasks?.needsUser == true { throw Hold.needsUser }
+            if rule.code == "background_missing" {
+                guard let tasks else { throw Hold.unreadable }
+                if tasks.count > 0 { throw Hold.resolved }
+                guard tasks.settled else { throw Hold.early }
+            } else if tasks?.count == 0 { throw Hold.resolved }
+        }
         if rule.checks.contains(.unstarted), try hasStarted(row.run) { throw Hold.resolved }
         if rule.checks.contains(.openCommand), try !hasOpenCommand(row.run) { throw Hold.resolved }
         if rule.checks.contains(.openQuestion), try questionStart(row) == nil { throw Hold.resolved }
@@ -330,6 +351,24 @@ final class T3 {
             SELECT 1 FROM orchestration_v2_projection_turn_items
             WHERE run_id=? AND type='command_execution' AND status IN ('pending','running','waiting') LIMIT 1
             """, run) != nil
+    }
+
+    /// The background tasks that T3 lists for exactly this run, or nil when T3 has no valid list for it.
+    /// The list can be empty for a moment as a turn ends. It is settled once it is from after the turn and unchanged for a while.
+    private func backgroundTasks(_ row: Row) throws -> (count: Int, needsUser: Bool, settled: Bool)? {
+        try value("""
+            SELECT json_array_length(p.payload_json,'$.pendingBackgroundTasks'),
+                   EXISTS(SELECT 1 FROM json_each(p.payload_json,'$.pendingBackgroundTasks')
+                     WHERE CASE WHEN type='object' THEN json_extract(value,'$.needsUserAction')=1 END),
+                   p.updated_at<=?
+            FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_threads p
+              ON p.provider_thread_id=json_extract(r.payload_json,'$.providerThreadId') AND p.thread_id=r.thread_id AND p.last_run_ordinal=r.ordinal
+            WHERE r.run_id=? AND r.thread_id=?
+              AND CASE WHEN json_valid(p.payload_json) THEN json_type(p.payload_json,'$.pendingBackgroundTasks')='array'
+                AND (p.updated_at>=r.completed_at OR json_array_length(p.payload_json,'$.pendingBackgroundTasks')>0) END
+            """, stamp(row.observed - Limit.backgroundGrace), row.run, row.id).flatMap { found in
+                Int(found[0]).map { ($0, found[1] == "1", found[2] == "1") }
+            }
     }
 
     private func hasRequest(_ thread: String) throws -> Bool {
@@ -522,6 +561,8 @@ private func facts(_ row: Row, now: Int) -> String {
     case "waiting_input": return "request open for \(duration(row.approvalAge))"
     case "permissions": return "\(row.approvals) permission requests in the last 10 minutes"
     case "reconcile": return "run ended, no open commands, last activity \(duration(row.quiet)) ago"
+    case "background_missing": return "turn ended, no background task listed, last activity \(duration(row.quiet)) ago"
+    case "background_slow": return "turn ended, waiting for background work, last activity \(duration(row.quiet)) ago"
     case "handoff": return "result reported, \(open)"
     case "duplicate": return "the same command is open in a related run"
     case "repeat": return "the same command ran at least 3 times in a row"
@@ -598,6 +639,8 @@ struct Steering {
         let t3 = try? T3(path: database)
         state.incidents = state.incidents.filter { key, incident in
             if start - incident.seen <= Limit.keep { return true }
+            // A long sleep must not repeat a message that a run gets only once.
+            if key.hasSuffix("|background"), rows.contains(where: { $0.map { key == "\($0.run)|background" } ?? false }) { return true }
             guard isApproval(key) else { return false }
             // A long sleep must not erase the record of an unconfirmed send.
             return (try? t3?.isPending(String(key.dropLast("|approval".count)))) ?? true
@@ -804,7 +847,8 @@ struct Steering {
         // A new step hides the alert until the next assessment, even if the same pattern continues.
         let continuing = row.code == "repeated_overbuild" && row.streakStart > 0 && row.streakStart <= incident.sent
         let returned = !continuing && incident.event != step && time - incident.seen >= Limit.cleared
-        if time - incident.sent >= Limit.rearm, returned || incident.revision != row.revision {
+        // A run waits for its background work once, so a change between slow and missing is not a new issue.
+        if !key.hasSuffix("|background"), time - incident.sent >= Limit.rearm, returned || incident.revision != row.revision {
             state.incidents[key] = nil
             return
         }

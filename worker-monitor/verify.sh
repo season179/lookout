@@ -42,6 +42,8 @@ CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordin
   requested_at TEXT, completed_at TEXT, payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT, thread_id TEXT, run_id TEXT,
   ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT,
+  last_run_ordinal INTEGER, payload_json TEXT, updated_at TEXT);
 SQL
 }
 # worker ID START END RUN_STATUS [TITLE]
