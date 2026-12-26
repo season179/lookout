@@ -431,7 +431,9 @@ test "finished history adds no work to a live scan" {
     provide { std.sys.Host } {
         let short = scan_steps(10)
         let long = scan_steps(2010)
+        // A failed scan counts as zero steps.
         assert short > 0
+        assert long > 0
         // Reading the added commands once would take at least one step for each.
         assert long < short + 2000
     }
@@ -479,6 +481,7 @@ test "a damaged record stops a scan only if it can show whether an ended run lef
             assert scan_survives("$busy$record")
         }
         assert !scan_survives(tool)
+        assert scan_survives("$newer$tool")
         assert scan_survives("$unassigned$tool")
     }
 }
