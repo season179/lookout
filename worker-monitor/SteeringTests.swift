@@ -18,6 +18,8 @@ final class World {
     var sent: [Sent] = []
     var answer = "steered"
     var duringSend: () -> Void = {}
+    /// Runs each time that a delivery reads the clock.
+    var onClock: () -> Void = {}
     private var db: OpaquePointer?, requests = 0
 
     init() {
@@ -147,7 +149,7 @@ final class World {
     }
 
     func deliver() async throws {
-        try await Steering(folder: folder, database: database, now: { self.clock }, send: { thread, run, text, request in
+        try await Steering(folder: folder, database: database, now: { self.onClock(); return self.clock }, send: { thread, run, text, request in
             self.sent.append(Sent(thread: thread, run: run, text: text, request: request, time: self.clock))
             self.duringSend()
             return self.answer
@@ -239,6 +241,7 @@ struct SteeringTests {
         setvbuf(stdout, nil, _IOLBF, 0)
         if CommandLine.arguments.dropFirst().first == "approvals" {
             await approvals()
+            await approvalRecovery()
             await approvalSequences()
             finish()
         }
@@ -249,6 +252,7 @@ struct SteeringTests {
         await leads()
         await outcomes()
         await approvals()
+        await approvalRecovery()
         await approvalSequences()
         await pauses()
         await files()
@@ -784,6 +788,115 @@ struct SteeringTests {
             let alerts = w.alerts.count
             await w.scan([blocked(w)])
             expect(w.alerts.count == alerts + 1, "an approval after a question, earlier approval \(earlier)")
+        }
+    }
+
+    static func approvalRecovery() async {
+        // The history cannot be saved for one step of a sweep. Whatever was not sent then goes out on the next sweep.
+        var reads = 1, step = 0
+        while step < reads {
+            let w = World()
+            w.thread("mid", under: "lead"); w.thread("leaf", under: "mid")
+            w.request("a1"); w.request("a2", in: "leaf")
+            let rows = { [blocked(w), blocked(w, "leaf", age: 0, ["parent": "mid"]), w.row("duplicate", "w2")] }
+            await w.scan([])
+            try! JSONSerialization.data(withJSONObject: rows()).write(to: w.latest)
+            var read = 0
+            let writable = { (yes: Bool) in try! FileManager.default.setAttributes([.posixPermissions: yes ? 0o700 : 0o500], ofItemAtPath: w.folder.path) }
+            w.onClock = { writable(read != step); read += 1 }
+            try? await w.deliver()  // The sweep itself may stop.
+            w.onClock = {}
+            writable(true)
+            reads = max(reads, read)
+            w.clock += 15
+            await w.scan(rows())
+            for (subject, target) in [("w1", "lead"), ("leaf", "mid"), ("w2", "lead")] {
+                let count = w.sent.filter { $0.thread == target && $0.text.contains("Worker \(subject):") }.count
+                expect(count == 1, "history not saved at step \(step): \(count) messages about \(subject)")
+            }
+            step += 1
+        }
+
+        // A full history holds new issues only. It never stops a reminder or a retry of a known one.
+        let fill = { (w: World) in
+            var state = w.saved
+            for number in state.incidents.count..<Limit.incidents {
+                state.incidents["old-\(number)|repeat"] = Incident(stage: .worker, target: "other", outcome: "steered", sent: w.clock - 900,
+                    since: w.clock, seen: w.clock, event: "e", revision: "v", attempts: 1, request: "r")
+            }
+            try! JSONEncoder().encode(state).write(to: w.state)
+        }
+        for answer in ["steered", "refused"] {
+            let w = World()
+            w.answer = answer
+            w.request("a1")
+            await w.scan([blocked(w)])
+            fill(w)
+            w.clock += 120
+            w.request("a2", in: "w2"); w.request("a3")
+            await w.scan([blocked(w, "w2"), blocked(w, age: 120)])
+            expect(w.sent.count == 2 && w.text(1).contains("Worker w1") && !w.text(1).contains("Worker w2"), "full history, \(answer) alert: \(w.sent)")
+            expect(w.advice(0).hasSuffix("[Delivery: held, limit reached]") && w.saved.incidents.count == Limit.incidents, w.advice(0))
+        }
+        var w = World()
+        w.answer = "refused"
+        await w.scan([w.row("duplicate")])
+        fill(w)
+        w.clock += 120
+        await w.scan([w.row("duplicate", "w2"), w.row("duplicate")])
+        expect(w.sent.count == 2 && w.text(1).contains("Worker w1") && !w.text(1).contains("Worker w2"), "full history, ordinary retry: \(w.sent)")
+
+        // A request is replaced while another lead gets its alert. The report shows the alert that went out.
+        w = World()
+        let start = w.clock
+        w.thread("mid", under: "lead"); w.thread("leaf", under: "mid")
+        w.request("a1"); w.request("b1", in: "leaf")
+        w.duringSend = { [unowned w] in w.duringSend = {}; w.close("b1"); w.request("b2", in: "leaf") }
+        let both = { [blocked(w, age: w.clock - start), blocked(w, "leaf", age: w.clock - start, ["parent": "mid"])] }
+        await w.scan(both())
+        expect(w.sent.map(\.thread) == ["lead", "mid"] && w.status(1) == "steered", "replaced during a send: \(w.advice(1))")
+        await w.pass(120, both)
+        expect(w.sent.filter { $0.thread == "mid" }.map { $0.time - start } == [0, 120], "the replacement has its own interval")
+
+        // When T3 cannot be read, the report says so. It does not guess that the request is young or closed.
+        let damage: [(note: String, change: (World) -> Void)] = [
+            ("a damaged start time", { $0.sql("UPDATE orchestration_v2_projection_runtime_requests SET created_at='x'") }),
+            ("a missing table", { $0.sql("DROP TABLE orchestration_v2_projection_runtime_requests") }),
+            ("a missing database", { try! FileManager.default.removeItem(atPath: $0.database) }),
+        ]
+        for (note, change) in damage {
+            for age in [30, 90] {
+                let w = World()
+                w.request("a1")
+                change(w)
+                await w.scan([blocked(w, age: age)])
+                expect(w.sent.isEmpty && w.advice().hasSuffix("[Delivery: held, T3 unreadable]"), "\(note) at \(age) s: \(w.advice())")
+            }
+        }
+
+        // Beside a young question, the report shows the approval's delivery.
+        for answer in ["steered", "uncertain", "refused"] {
+            let w = World()
+            w.answer = answer
+            w.request("a1"); w.question("q1")
+            for age in [0, 15] {
+                await w.scan([blocked(w, age: age)])
+                expect(w.status() == answer && w.sent.count == 1, "\(answer) approval and a question at \(age) s: \(w.advice())")
+                w.clock += 15
+            }
+        }
+
+        // T3 can take a moment to show that a lead woke up, so an idle lead gets one wake in a sweep.
+        for idle in [true, false] {
+            let w = World()
+            if idle { w.run("lead", is: "completed"); w.answer = "notified" }
+            w.request("a1")
+            await w.scan([blocked(w), w.row("duplicate", "w2")])
+            expect(w.alerts.count == 1 && w.sent.count == (idle ? 1 : 2), "alert and another signal, idle \(idle): \(w.sent)")
+            w.run("lead", is: "running"); w.answer = "steered"
+            w.clock += 15
+            await w.scan([blocked(w, age: 15), w.row("duplicate", "w2")])
+            expect(w.sent.map(\.run) == [idle ? nil : "lead-r1", "lead-r1"], "the other signal follows, idle \(idle): \(w.sent)")
         }
     }
 

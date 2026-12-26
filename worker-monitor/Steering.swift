@@ -559,6 +559,12 @@ struct Steering {
         var rows: [(index: Int, stage: Stage)]
     }
 
+    /// What a worker's approvals add to its delivery status: the open request IDs, and why one has no message now.
+    private struct Approvals {
+        var open: [String] = []
+        var hold: Hold?
+    }
+
     func deliver() async throws {
         let lock = open(folder.appending(path: "steering.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard lock >= 0 else { throw CocoaError(.fileWriteUnknown) }
@@ -581,37 +587,29 @@ struct Steering {
 
         var held: [Int: Hold] = [:]
         let t3 = try? T3(path: database)
-        var approvals: [Int: [String: Int]] = [:]
-        for (index, row) in rows.enumerated() {
-            guard let t3, let row, !row.parent.isEmpty, let open = try? t3.approvals(row), !open.isEmpty else { continue }
-            approvals[index] = open
-            for id in open.keys { state.incidents[approvalKey(id)]?.seen = start }
-        }
         state.incidents = state.incidents.filter { key, incident in
             if start - incident.seen <= Limit.keep { return true }
             guard isApproval(key) else { return false }
             // A long sleep must not erase the record of an unconfirmed send.
             return (try? t3?.isPending(String(key.dropLast("|approval".count)))) ?? true
         }
-        /// Rows whose request is not a question.
-        var answered: Set<Int> = []
-        await deliverApprovals(approvals, rows, t3, &state, &held)
+        let (approvals, woken) = await deliverApprovals(rows, t3, &state)
         // Approvals have their own messages. The general one is for a worker's question only, and counts from its start.
+        var noQuestion: Set<Int> = []
         for (index, row) in rows.enumerated() {
             guard let t3, let row, row.code == "waiting_input", !row.parent.isEmpty else { continue }
             do {
-                guard let question = try t3.questionStart(row) else {
-                    if approvals[index] == nil { held[index] = .resolved }
-                    answered.insert(index)
-                    continue
-                }
+                guard let question = try t3.questionStart(row) else { throw Hold.resolved }
                 rows[index]?.approvalAge = min(row.approvalAge, max(0, start - question))
-            } catch { held[index] = .unreadable; answered.insert(index) }
+            } catch {
+                held[index] = error as? Hold ?? .unreadable
+                noQuestion.insert(index)
+            }
         }
         var groups: [Group] = []
         for rule in rules {
             for (index, row) in rows.enumerated() {
-                guard let row, row.code == rule.code, !answered.contains(index) else { continue }
+                guard let row, row.code == rule.code, !noQuestion.contains(index) else { continue }
                 let key = key(row, rule)
                 track(row, step(row, rule), key, start, &state)
                 do {
@@ -641,72 +639,74 @@ struct Steering {
                     what: "Scope check across this task and its workers: \(counts).",
                     next: "Verify the counts. Explain why the work grew, what remains and whether there is a simpler option. Ask the user for approval and wait for their answer before expanding scope. Do not interrupt workers.")
                 var scopeHeld: [Int: Hold] = [:]
-                await deliver(Group(rule: rule, target: row.id, rows: [(index, .solo)]), rows, t3, &state, &scopeHeld)
+                await deliver(Group(rule: rule, target: row.id, rows: [(index, .solo)]), rows, t3, woken, &state, &scopeHeld)
             }
         }
         try save(state)
         for group in groups {
-            await deliver(group, rows, t3, &state, &held)
+            await deliver(group, rows, t3, woken, &state, &held)
             for (index, stage) in group.rows where stage == .worker && held[index] == .ended && group.rule.checks.contains(.openCommand) {
                 guard let lead = rows[index]?.parent else { continue }
-                await deliver(Group(rule: group.rule, target: lead, rows: [(index, .lead)]), rows, t3, &state, &held)
+                await deliver(Group(rule: group.rule, target: lead, rows: [(index, .lead)]), rows, t3, woken, &state, &held)
             }
         }
-        let shown = approvals.filter { answered.contains($0.key) }
-        try annotate(&report, rows, state, held, shown, original)
+        try annotate(&report, rows, state, held, approvals, original)
     }
 
     /// Sends each lead one message about all approvals that are due now. Each approval keeps its own clock and history.
     /// Ordinary messages neither delay these nor wait for them, or a long approval could silence every other signal.
-    private func deliverApprovals(_ approvals: [Int: [String: Int]], _ rows: [Row?], _ t3: T3?, _ state: inout State, _ held: inout [Int: Hold]) async {
-        guard let t3 else { return }
-        let waiting = approvals.keys.sorted()
-        var leads: [String] = []
-        for index in waiting { if let lead = rows[index]?.parent, !leads.contains(lead) { leads.append(lead) } }
+    /// Also returns the idle leads that it tried to wake. T3 may not show their new run yet.
+    private func deliverApprovals(_ rows: [Row?], _ t3: T3?, _ state: inout State) async -> (found: [Int: Approvals], woken: Set<String>) {
+        var found: [Int: Approvals] = [:], woken: Set<String> = [], leads: [String] = []
+        for case let row? in rows where !row.parent.isEmpty && !leads.contains(row.parent) { leads.append(row.parent) }
         for lead in leads {
-            let time = now()
+            let time = now(), workers = rows.indices.filter { rows[$0]?.parent == lead }
             var run: String?
-            var ready: [(index: Int, row: Row, open: [String: Int])] = []
+            var room = Limit.incidents - state.incidents.count
+            var ready: [(index: Int, row: Row, due: [String: Int])] = []
             do {
+                guard let t3 else { throw Hold.unreadable }
                 try t3.snapshot {
-                    for index in waiting {
-                        guard let row = rows[index], row.parent == lead else { continue }
+                    for index in workers {
+                        guard let row = rows[index] else { continue }
                         do {
-                            guard isFresh(row) else { throw Hold.stale }
-                            // An earlier send can take seconds, so the approvals are read again with the target.
                             let open = try t3.approvals(row)
-                            guard !open.isEmpty else { throw Hold.resolved }
-                            let due = open.filter { isDue(state.incidents[approvalKey($0.key)], time) }
+                            guard !open.isEmpty else { continue }
+                            found[index] = Approvals(open: Array(open.keys))
+                            var due = open.filter { isDue(state.incidents[approvalKey($0.key)], time) }
                             guard !due.isEmpty else { continue }
+                            guard isFresh(row) else { throw Hold.stale }
                             run = try t3.target(lead, for: row, approvalRule)
-                            ready.append((index, row, due))
-                        } catch let reason as Hold { held[index] = reason }
+                            // A full history has no room for a new approval, but a known one can still repeat.
+                            for id in due.keys where state.incidents[approvalKey(id)] == nil {
+                                if room > 0 { room -= 1 } else { due[id] = nil; found[index]?.hold = .full }
+                            }
+                            if !due.isEmpty { ready.append((index, row, due)) }
+                        } catch let reason as Hold { found[index, default: Approvals()].hold = reason }
                     }
                 }
             } catch {
-                for index in waiting where rows[index]?.parent == lead { held[index] = .unreadable }
+                for index in workers { found[index, default: Approvals()].hold = .unreadable }
                 continue
             }
-            let ids = ready.flatMap { $0.open.keys }
-            guard !ids.isEmpty else { continue }
-            guard state.incidents.count + ids.count <= Limit.incidents else {
-                for (index, _, _) in ready { held[index] = .full }
-                continue
-            }
-            let text = approvalMessage(ready.map { _, row, open in
-                let told = open.keys.compactMap { state.incidents[approvalKey($0)] }.filter(\.reached).map(\.sent).max()
-                return (row, Array(open.values), told)
+            guard !ready.isEmpty else { continue }
+            let text = approvalMessage(ready.map { _, row, due in
+                let told = due.keys.compactMap { state.incidents[approvalKey($0)] }.filter(\.reached).map(\.sent).max()
+                return (row, Array(due.values), told)
             }, now: time)
-            let issues = ready.flatMap { _, row, open in
-                open.keys.map { (key: approvalKey($0), stage: Stage.lead, event: row.event, revision: row.revision) }
+            let issues = ready.flatMap { _, row, due in
+                due.keys.map { (key: approvalKey($0), stage: Stage.lead, event: row.event, revision: row.revision) }
             }
-            if await !transmit(text, to: lead, run: run, issues, time, &state) {
-                for (index, _, _) in ready { held[index] = .unreadable }
+            if await transmit(text, to: lead, run: run, issues, time, &state) {
+                if run == nil { woken.insert(lead) }
+            } else {
+                for (index, _, _) in ready { found[index]?.hold = .unreadable }
             }
         }
+        return (found, woken)
     }
 
-    private func deliver(_ group: Group, _ rows: [Row?], _ t3: T3?, _ state: inout State, _ held: inout [Int: Hold]) async {
+    private func deliver(_ group: Group, _ rows: [Row?], _ t3: T3?, _ woken: Set<String>, _ state: inout State, _ held: inout [Int: Hold]) async {
         let time = now()
         var ready: [(index: Int, stage: Stage, row: Row)] = []
         var run: String?
@@ -715,7 +715,8 @@ struct Steering {
             guard group.rule.code == "limits" || !state.incidents.contains(where: { !isApproval($0.key) && $0.value.target == group.target && time - $0.value.sent < Limit.cooldown }) else {
                 throw Hold.cooldown
             }
-            guard state.incidents.count + group.rows.count <= Limit.incidents else { throw Hold.full }
+            guard !woken.contains(group.target) else { throw Hold.notReady }
+            var room = Limit.incidents - state.incidents.count
             guard let t3 else { throw Hold.unreadable }
             try t3.snapshot {
                 for (index, stage) in group.rows {
@@ -723,6 +724,10 @@ struct Steering {
                     do {
                         guard isFresh(row) else { throw Hold.stale }
                         run = try t3.target(group.target, for: row, group.rule)
+                        if state.incidents[key(row, group.rule)] == nil {
+                            guard room > 0 else { throw Hold.full }
+                            room -= 1
+                        }
                         ready.append((index, stage, row))
                     } catch let reason as Hold { held[index] = reason }
                 }
@@ -750,14 +755,16 @@ struct Steering {
     private func transmit(_ text: String, to target: String, run: String?, _ issues: [(key: String, stage: Stage, event: String, revision: String)],
                           _ time: Int, _ state: inout State) async -> Bool {
         let request = "lookout-\(UUID().uuidString.lowercased())"
+        var reserved = state
         for (key, stage, event, revision) in issues {
             let earlier = state.incidents[key].flatMap { $0.stage == stage && !$0.reached ? $0.attempts : nil } ?? 0
-            state.incidents[key] = Incident(
+            reserved.incidents[key] = Incident(
                 stage: stage, target: target, outcome: "reserved", sent: time, since: time, seen: time,
                 event: event, revision: revision, attempts: earlier + 1, request: request)
         }
-        // No record, no message.
-        do { try save(state) } catch { return false }
+        // No record, no message. The reservation then must not reach a later save, or it would count as a send.
+        do { try save(reserved) } catch { return false }
+        state = reserved
         let answer = await send(target, run, text, request)
         let outcome = ["steered", "notified", "unavailable", "refused"].contains(answer) ? answer : "uncertain"
         for issue in issues { state.incidents[issue.key]?.outcome = outcome }
@@ -830,14 +837,20 @@ struct Steering {
 
     /// Adds the delivery status to the report, unless a new scan replaced it.
     private func annotate(_ report: inout [[String: Any]], _ rows: [Row?], _ state: State, _ held: [Int: Hold],
-                          _ approvals: [Int: [String: Int]], _ original: Data) throws {
+                          _ approvals: [Int: Approvals], _ original: Data) throws {
         var changed = false
         for (index, row) in rows.enumerated() {
             guard let row, let advice = report[index]["advice"] as? String else { continue }
             var delivery = "", label = ""
             if let rule = rules.first(where: { $0.code == row.code }) {
-                let latest = approvals[index].map { open in open.keys.compactMap { state.incidents[approvalKey($0)] }.max { $0.sent < $1.sent } }
-                if let incident = latest ?? state.incidents[key(row, rule)] {
+                var incident = state.incidents[key(row, rule)], reason = held[index]
+                // An approval outranks a question in the same run, and one without a message outranks one that has it.
+                if row.code == "waiting_input", let approvals = approvals[index] {
+                    let known = approvals.open.compactMap { state.incidents[approvalKey($0)] }
+                    incident = known.count == approvals.open.count ? known.max { $0.sent < $1.sent } : nil
+                    reason = approvals.hold
+                }
+                if let incident {
                     delivery = incident.outcome == "reserved" ? "uncertain" : incident.outcome
                     label = switch delivery {
                     case "steered": incident.stage == .worker ? "worker steered" : "lead steered"
@@ -845,7 +858,7 @@ struct Steering {
                     case "uncertain": "not confirmed"
                     default: delivery
                     }
-                } else if let reason = held[index] {
+                } else if let reason {
                     delivery = "held"
                     label = "held, \(reason.rawValue)"
                 }
