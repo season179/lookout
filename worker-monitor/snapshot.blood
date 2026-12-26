@@ -91,23 +91,30 @@ priv fn query(at: str) -> str {
     candidates AS MATERIALIZED (
       $candidates
     ),
-    -- Runs of the last day that ended while the lead's assignment stayed open.
+    -- Runs of the last day that ended while the lead's assignment may be open. This only narrows the next
+    -- step, which reads whole threads. Unreadable JSON keeps the run, so that step still judges it.
     assigned AS MATERIALIZED (
-     SELECT r.run_id,r.thread_id,r.ordinal,r.completed_at,r.status='failed' AS broke FROM clock c CROSS JOIN orchestration_v2_projection_runs r
+     SELECT r.run_id,r.thread_id,r.ordinal,r.completed_at,r.status FROM clock c CROSS JOIN orchestration_v2_projection_runs r
+     CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+     WHERE r.status IN ('completed','failed') AND r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago
+       AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
+         AND EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
+           WHERE i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
+             AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
+             AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.childThreadId')=r.thread_id ELSE 1 END) ELSE 1 END
+    ),
+    -- Runs that ended while the assignment stayed open. A worker may end its turn on purpose while T3
+    -- waits on its background work, so a registered wait rules it out.
+    lapsed AS MATERIALIZED (
+     SELECT r.run_id,r.completed_at,r.status='failed' AS broke FROM clock c CROSS JOIN assigned r
      CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
      CROSS JOIN orchestration_v2_projection_turn_items i ON i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
      JOIN orchestration_v2_projection_threads l ON l.thread_id=i.thread_id AND (l.archived_at IS NULL OR l.archived_at>c.ts) AND (l.deleted_at IS NULL OR l.deleted_at>c.ts)
-     WHERE r.status IN ('completed','failed') AND r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago
-       AND json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
+     WHERE json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
        AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
        AND json_extract(i.payload_json,'$.childThreadId')=r.thread_id AND json_extract(i.payload_json,'$.startedAt')<r.completed_at
        AND (i.status IN ('pending','running','waiting') OR json_extract(i.payload_json,'$.completedAt')>c.ts)
-    ),
-    -- A worker may end its turn on purpose while T3 waits on its background work, so a registered wait
-    -- rules it out. A separate step, because these checks read a whole thread and few runs need them.
-    lapsed AS MATERIALIZED (
-     SELECT r.run_id,r.completed_at,r.broke FROM assigned r CROSS JOIN clock c
-     WHERE NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=c.ts)
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=c.ts)
        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items o WHERE o.thread_id=r.thread_id AND o.type IN ('command_execution','dynamic_tool','subagent')
          AND coalesce(json_extract(o.payload_json,'$.startedAt'),o.updated_at)<=c.ts
          AND (o.status IN ('pending','running','waiting') OR json_extract(o.payload_json,'$.completedAt')>c.ts))
@@ -438,5 +445,40 @@ test "requests with the same ordinal and start keep the order in which they were
           json_object('startedAt',start,'text',value->>2) FROM ago,json_each('[["z",0,"Second task"],["y",0,"First task"],["b",1,"Alter it"]]');
         """)
         assert out.contains("|Second task|user: Alter it\nuser: Go\nuser: First task|")
+    }
+}
+
+/// Whether a scan succeeds beside a worker whose first run ended, after the SQL in `more`.
+priv fn scan_survives(more: str) -> bool needs { std.sys.Process } {
+    scan_with("""
+    DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='open';
+    INSERT INTO orchestration_v2_projection_threads SELECT 'worker','worker',start,start,NULL,NULL,
+      json_object('lineage',json_object('parentThreadId','old','relationshipToParent','subagent')) FROM ago;
+    INSERT INTO orchestration_v2_projection_runs SELECT 'worker-run','worker',1,'completed',start,stop,json_object('startedAt',start) FROM ago;
+    INSERT INTO orchestration_v2_projection_turn_items SELECT 'task','old','old-run',1,'subagent','running',start,
+      json_object('childThreadId','worker','startedAt',strftime('%Y-%m-%dT%H:%M:%fZ',start,'-1 second')) FROM ago;
+    INSERT INTO orchestration_v2_projection_turn_items SELECT 'tool','worker','worker-run',1,'dynamic_tool','completed',start,
+      json_object('startedAt',start,'completedAt',start) FROM ago;
+    $more
+    """).starts_with("live|")
+}
+
+test "a damaged record stops a scan only if it can show whether an ended run left its assignment open" {
+    let thread = "UPDATE orchestration_v2_projection_threads SET payload_json='{bad' WHERE thread_id='worker';"
+    let task = "UPDATE orchestration_v2_projection_turn_items SET payload_json='{bad' WHERE turn_item_id='task';"
+    let tool = "UPDATE orchestration_v2_projection_turn_items SET payload_json='{bad' WHERE turn_item_id='tool';"
+    // Either of these settles the question before the thread or the assignment is read.
+    let newer = "INSERT INTO orchestration_v2_projection_runs SELECT 'next-run','worker',2,'completed',stop,strftime('%Y-%m-%dT%H:%M:%fZ','now','-20 seconds'),'{}' FROM ago;"
+    let busy = "INSERT INTO orchestration_v2_projection_turn_items SELECT 'busy','worker','worker-run',2,'dynamic_tool','running',start,json_object('startedAt',start) FROM ago;"
+    let unassigned = "DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='task';"
+    provide { std.sys.Host } {
+        assert scan_survives("")
+        for record in [thread, task] {
+            assert !scan_survives(record)
+            assert scan_survives("$newer$record")
+            assert scan_survives("$busy$record")
+        }
+        assert !scan_survives(tool)
+        assert scan_survives("$unassigned$tool")
     }
 }
