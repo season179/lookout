@@ -91,7 +91,8 @@ sample() {
   fi
   # The same five-minute job, independent snapshots. Never wait on Clove
   # before publishing the disk report or delivering a disk warning.
-  if [[ -d "$HOME/.clove" && ! -L "$HOME/.clove" ]]; then
+  # Refresh an existing report even after Clove is removed.
+  if [[ ! -L "$HOME/.clove" && ( -d "$HOME/.clove" || -f "$cleanup" ) ]]; then
     (cd "$HOME" && timeout -k 1 25 "$app" --cleanup-scan </dev/null 9>&-) ||
       echo 'Worktree check unavailable. See lookout cleanup.' >&2
   fi

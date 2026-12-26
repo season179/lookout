@@ -234,6 +234,11 @@ check 'cleanup: a hung check does not fail the scan' limited
 check 'cleanup: a hung check is stopped' test "$SECONDS" -lt 8
 rm "$HOME/cleanup-hangs"
 check 'cleanup: the next scan is not locked out' lookout scan
+mv "$HOME/.clove" "$HOME/removed"
+report 0 true > "$HOME/cleanup"
+check 'cleanup: a scan after Clove removal succeeds' lookout scan
+check 'cleanup: a previous report is cleared' json '.cleanup.incidents==[]'
+mv "$HOME/removed" "$HOME/.clove"
 rm "$app"
 check 'cleanup: a missing app does not fail the scan' lookout scan
 

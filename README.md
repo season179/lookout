@@ -57,7 +57,7 @@ The report shows what Lookout could see. An open editor may still contain unsave
 
 Lookout reads local Clove state and new entries in the PR watcher's log. It checks open files, T3 activity and running containers through local Docker sockets, including OrbStack. A file open for writing counts as possible ongoing work even if the process is idle. Other users' processes, remote engines and activity inside a VM may be invisible. Lookout never stops a process, unmounts a volume or runs a cleanup command. Clove owns removal and retries.
 
-The current incidents and log position live in `~/.local/state/lookout/cleanup.json`. The first check starts at the end of the log. Without a pending request, Lookout needs eject failures on separate checks and drops the case after two hours without another failure. A failed check leaves the previous evidence available. If the report contains damaged data, Lookout keeps a copy beside it and starts the timers over.
+The current incidents and log position live in `~/.local/state/lookout/cleanup.json`. The first check starts at the end of the log. Without a pending request, Lookout needs eject failures on separate checks and drops the case after two hours of successful checks without another failure. A failed check leaves the previous evidence available. If the report contains damaged data, Lookout keeps a copy beside it and starts the timers over.
 
 ## Disk
 

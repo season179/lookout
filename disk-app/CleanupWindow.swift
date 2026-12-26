@@ -40,7 +40,9 @@ struct CleanupPage: Equatable {
         case 1: "1 worktree is waiting for cleanup"
         default: "\(rows.count) worktrees are waiting for cleanup"
         }
-        checkedText = age < 60 ? "Checked less than a minute ago" : "Checked \(cleanupDuration(age)) ago"
+        checkedText = if age < -Self.clockSlack { "Check time unavailable" }
+            else if age < 60 { "Checked less than a minute ago" }
+            else { "Checked \(cleanupDuration(age)) ago" }
         warning = if age < -Self.clockSlack {
             "The last check has a time in the future. This list may be wrong."
         } else if age > Self.staleAfter {

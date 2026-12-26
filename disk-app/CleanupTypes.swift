@@ -44,7 +44,7 @@ struct CleanupIncident: Codable {
     var quietSeconds = 0
     var likelySeconds = 0
     var failures = 0
-    var lastFailure = 0
+    var secondsSinceFailure = 0
 
     var visible: Bool { seconds >= 1800 && (observation.pending || failures >= 2) }
 }

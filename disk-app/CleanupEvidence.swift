@@ -120,7 +120,7 @@ private func localVolumes() -> [String: UInt32]? {
 private func volumeUsers(_ volumes: [String: UInt32]) -> [String: [CleanupUser]]? {
     // lsof exits with 1 when a volume has no users, and also after an error. Its row for this process proves that it ran.
     let me = getpid()
-    guard let result = runTool("/usr/sbin/lsof", ["-nP", "-w", "+c", "0", "-F", "pcfatD", "-p", "\(me)", "--"] + volumes.keys.sorted(), seconds: 15),
+    guard let result = runTool("/usr/sbin/lsof", ["-nP", "-w", "+c", "0", "-F", "pcfatD", "-p", "\(me)", "--"] + volumes.keys.sorted(), seconds: 5),
           result.status == 0 || result.status == 1,
           let rows = parseOpenFiles(String(decoding: result.output, as: UTF8.self)), rows.contains(where: { $0.pid == me }) else { return nil }
     let mounts = Dictionary(volumes.map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
@@ -308,10 +308,12 @@ private func containerMounts(_ home: String) -> [CleanupMount]? {
     let candidates = [home + "/.orbstack/run/docker.sock", home + "/.docker/run/docker.sock", home + "/.colima/default/docker.sock",
                       "/var/run/docker.sock"]
     var all: [CleanupMount] = []
+    // All engines share one budget. Leave time for open files and saving the report.
+    let deadline = DispatchTime.now() + 4
     for socket in Set(candidates.compactMap(realPath)).sorted() {
         guard let running = engineAnswers(socket) else { return nil }
         guard running else { continue }
-        guard let containers = dockerGet(socket, "containers/json"), let volumes = dockerGet(socket, "volumes"),
+        guard let containers = dockerGet(socket, "containers/json", deadline), let volumes = dockerGet(socket, "volumes", deadline),
               let mounts = parseContainerMounts(containers: containers, volumes: volumes) else { return nil }
         all += mounts.map { CleanupMount(container: $0.container, source: localPath($0.source)) }
     }
@@ -335,9 +337,11 @@ private func engineAnswers(_ path: String) -> Bool? {
     return errno == ECONNREFUSED || errno == ENOENT ? false : nil
 }
 
-private func dockerGet(_ socket: String, _ resource: String) -> Data? {
+private func dockerGet(_ socket: String, _ resource: String, _ deadline: DispatchTime) -> Data? {
+    let left = (Double(deadline.uptimeNanoseconds) - Double(DispatchTime.now().uptimeNanoseconds)) / 1e9
+    guard left > 0 else { return nil }
     let result = runTool("/usr/bin/curl", ["-q", "-fsS", "--noproxy", "*", "--proto", "=http", "--max-time", "5", "--max-filesize", "4194304",
-                                           "--unix-socket", socket, "http://localhost/" + resource], seconds: 6)
+                                           "--unix-socket", socket, "http://localhost/" + resource], seconds: left)
     return result?.status == 0 ? result?.output : nil
 }
 

@@ -18,11 +18,15 @@ func runCleanupScan() async throws {
     let retired = Set(before?.incidents.compactMap(\.noticeID) ?? [])
         .subtracting(report.incidents.compactMap(\.noticeID))
         .filter { $0.hasPrefix("cleanup-") }
+    guard !retired.isEmpty || !report.due.isEmpty else { return }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 5) { fail("macOS did not answer in time.") }
+    let center = UNUserNotificationCenter.current()
     if !retired.isEmpty {
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: Array(retired))
+        center.removeDeliveredNotifications(withIdentifiers: Array(retired))
+        // Removal is asynchronous. Wait for a reply before this short-lived job exits.
+        _ = await center.deliveredNotifications()
     }
     guard !report.due.isEmpty else { return }
-    let center = UNUserNotificationCenter.current()
     let status = await center.notificationSettings().authorizationStatus
     guard status == .authorized || status == .provisional else { return }
     registerCategory()

@@ -52,15 +52,13 @@ private struct Expected {
     var notified = false, snoozed = 0
 
     mutating func add(_ item: CleanupObservation, _ time: Int, follows: Bool) {
-        if !item.pending && !item.failed {
-            let failure = history.last { $0.item.failed }?.time
-            if history.last?.item.pending != false || failure == nil || time - failure! > 2 * hour {
-                self = Expected()
-                return
-            }
-        }
+        let recovered = history.last?.item.pending != false
         let gap = history.last.map { time - $0.time } ?? 0
         history.append((time, item, follows && gap >= 1 && gap <= 660))
+        if !item.pending && !item.failed {
+            let failure = history.lastIndex { $0.item.failed }
+            if recovered || failure == nil || observed(from: failure!) > 2 * hour { self = Expected() }
+        }
     }
     private func observed(from first: Int) -> Int {
         guard first < history.count else { return 0 }
@@ -180,6 +178,34 @@ struct CleanupTests {
         check("one failure stays hidden", t.visible == 0 && t.report?.incidents.count == 1)
         t.hold(silent, tick)
         check("one failure is forgotten after two hours", t.report?.incidents.isEmpty == true)
+        for (label, gap) in [("sleep", 7500), ("a long sleep", 30 * 24 * hour), ("a clock change", -hour)] {
+            t = Timeline()
+            t.step(sampled([broken]))
+            t.hold(silent, hour)
+            t.step(sampled([broken]))
+            t.report?.incidents[0].notified = true
+            t.report?.incidents[0].snoozedUntil = t.now + 90 * 24 * hour
+            let old = t.row!
+            t.step(sampled([silent]), after: gap)
+            check("\(label) does not forget a failure", t.row?.id == old.id && t.row?.seconds == old.seconds && t.row?.firstSeen == old.firstSeen
+                  && t.row?.snoozedUntil == old.snoozedUntil && t.row?.notified == true && t.visible == 1, t.row as Any)
+            t.step(sampled([broken]))
+            t.report?.incidents[0].snoozedUntil = 0
+            for _ in 0..<25 { t.hold(silent, hour - tick); t.step(sampled([broken])) }
+            check("\(label): later failures do not alert again", t.row?.id == old.id && t.row?.failures == 28 && t.due == 0 && t.visible == 1, t.row as Any)
+            t.hold(silent, 2 * hour)
+            check("\(label): two observed hours keep it", t.row?.id == old.id)
+            t.hold(silent, tick)
+            check("\(label): more than two observed hours forget it", t.report?.incidents.isEmpty == true)
+        }
+        t = Timeline()
+        t.step(sampled([broken]))
+        for _ in 0..<24 { t.step(sampled([], complete: false)); t.step(sampled([silent])) }
+        check("time beside partial probes does not forget a failure", t.now - origin > 2 * hour && t.report?.incidents.count == 1)
+        t.hold(silent, 2 * hour)
+        check("two hours of full probes still keep it", t.report?.incidents.count == 1)
+        t.hold(silent, tick)
+        check("then it is forgotten", t.report?.incidents.isEmpty == true)
         t = Timeline()
         t.step(sampled([broken]))
         t.hold(silent, hour)
@@ -361,6 +387,38 @@ struct CleanupTests {
         let target0 = rows()["a"]!.id
         let raced = await deliver { try CleanupStore.snooze(target0, until: 1_900_000_000) }
         check("delivery: a snooze made during the post is kept", raced && rows()["a"]?.snoozedUntil == 1_900_000_000 && rows()["b"]?.notified == true)
+        // Another process holds the store lock when the post returns.
+        func hold() -> Int32 {
+            let fd = open(folder.appendingPathComponent("cleanup.lock").path, O_RDWR | O_CLOEXEC)
+            check("delivery: the test holds the lock", fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+            return fd
+        }
+        posts = []
+        try ready.write(to: file)
+        let brief = await deliver {
+            let fd = hold()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { close(fd) }
+        }
+        check("delivery: a lock held for 50 ms does not lose the mark", brief && posts.count == 1
+              && rows()["a"]?.notified == true && rows()["b"]?.notified == true && rows()["a"]?.noticeID == posts[0].id)
+        let repeated = await deliver()
+        check("delivery: nothing repeats after a held lock", repeated && posts.count == 1, posts.count)
+        posts = []
+        try ready.write(to: file)
+        var held: Int32 = -1
+        var began = Date()
+        let stuck = await deliver { held = hold(); began = Date() }
+        let waited = Date().timeIntervalSince(began)
+        check("delivery: a lock that stays held fails within a limit", !stuck && waited < 2, waited)
+        check("delivery: the failure marks nothing", try Data(contentsOf: file) == ready)
+        began = Date()
+        let busyID = rows()["a"]!.id
+        let snoozeFails = throwsError { try CleanupStore.snooze(busyID, until: 1) }
+        check("store: a snooze does not wait for the lock", snoozeFails && Date().timeIntervalSince(began) < 0.2, Date().timeIntervalSince(began))
+        close(held)
+        let recovered = await deliver()
+        check("delivery: the next try uses the same identifier", recovered && posts.count == 2 && posts[0].id == posts[1].id && rows()["a"]?.notified == true)
+
         posts = []
         t.report = try JSONDecoder().decode(CleanupReport.self, from: ready)
         try scan([], complete: false)

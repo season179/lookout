@@ -58,7 +58,7 @@ enum CleanupStore {
         guard let report = try? JSONDecoder().decode(CleanupReport.self, from: data),
               valid.contains(report.now), report.visibleCount == report.visible.count,
               report.incidents.allSatisfy({ row in
-                  [row.seconds, row.firstSeen, row.quietSeconds, row.likelySeconds, row.lastFailure,
+                  [row.seconds, row.firstSeen, row.quietSeconds, row.likelySeconds, row.secondsSinceFailure,
                    row.failures, row.snoozedUntil].allSatisfy(valid.contains)
               }) else { throw Failure.damaged }
         return report
@@ -84,7 +84,7 @@ enum CleanupStore {
         }
     }
 
-    static func locked<T>(_ body: () throws -> T) throws -> T {
+    static func locked<T>(wait: Bool = true, _ body: () throws -> T) throws -> T {
         try checkDirectory()
         let fd = open(directory.appendingPathComponent("cleanup.lock").path,
                       O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -93,12 +93,17 @@ enum CleanupStore {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
               info.st_uid == getuid(), info.st_nlink == 1 else { throw Failure.invalid }
-        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+        // Give a concurrent snooze time to finish before recording a delivered alert.
+        let deadline = DispatchTime.now() + 0.5
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard wait, errno == EWOULDBLOCK || errno == EINTR, DispatchTime.now() < deadline else { throw Failure.busy }
+            usleep(10_000)
+        }
         return try body()
     }
 
     static func snooze(_ id: String, until: Int) throws {
-        try locked {
+        try locked(wait: false) {
             guard var report = try read(), let index = report.incidents.firstIndex(where: { $0.id == id })
             else { throw Failure.missing }
             report.incidents[index].snoozedUntil = until

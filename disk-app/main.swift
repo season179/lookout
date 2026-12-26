@@ -11,7 +11,7 @@ func registerCategory() {
         [UNNotificationCategory(identifier: category, actions: [view], intentIdentifiers: [])])
 }
 
-private func fail(_ message: String, _ code: Int32 = 1) -> Never {
+func fail(_ message: String, _ code: Int32 = 1) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(code)
 }

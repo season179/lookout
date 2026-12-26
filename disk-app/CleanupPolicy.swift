@@ -21,12 +21,12 @@ enum CleanupPolicy {
             let before = incident.observation
             // A single failed eject isn't a backlog. Keep it long enough for
             // another auto-prune pass, without replaying old log entries.
-            if !item.pending && !item.failed {
-                if before.pending || incident.failures == 0 || now - incident.lastFailure > 7200 { continue }
-            }
+            incident.secondsSinceFailure += delta
+            if !item.pending && !item.failed &&
+                (before.pending || incident.failures == 0 || incident.secondsSinceFailure > 7200) { continue }
             if item.failed {
                 incident.failures += 1
-                incident.lastFailure = now
+                incident.secondsSinceFailure = 0
             }
             incident.seconds += delta
             if item.activity == .active {

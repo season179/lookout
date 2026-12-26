@@ -66,6 +66,7 @@ private enum Refused: LocalizedError { case busy; var errorDescription: String? 
         check("a recent complete check has no warning", page([], age: 660).warning == nil)
         check("an old check warns", page([], age: 661).warning?.contains("out of date") == true)
         check("a future check warns", page([], age: -6).warning?.contains("future") == true)
+        check("a future check has no elapsed time", !page([], age: -6).checkedText.contains("ago"))
         check("a partial check warns", page([], complete: false).warning?.contains("could not finish") == true)
 
         // Advice never tells the user to force, delete or stop anything.
