@@ -61,6 +61,8 @@ Server(".orbstack/run/docker.sock", Api).serve_forever()') &
     printf '{"now":%s,"scanned":%s,"free":%s,"level":"ok","scan":true,"spike":true,"alerts":["drop"],"items":[{"name":"cache","bytes":9,"status":"ok","reason":"","comparable":true,"growth":4}]}' \
       "${sample% *}" "${sample% *}" "${sample#* }" > "$fake/sample"
     HOME="$fake" "$fake/lookout" scan
+    # The first reading is incomplete, so only a container made in a later second is new.
+    sleep 1
   done
   kill "$server"
   wait "$server" 2>/dev/null || true
