@@ -130,9 +130,10 @@ priv fn work_item(s: Sample) -> u64 {
 }
 
 /// Whether an earlier streak still describes this run, its instructions and its judge.
+/// Times out of order mean a damaged file or a changed clock.
 priv fn same_streak(p: Report, now: u64, o: Options, s: Sample) -> bool {
     p.run == s.run && p.revision == s.revision && p.parent == s.parent && p.provider == o.provider && p.model == o.model &&
-        p.streak.judged <= now && now - p.streak.judged <= STREAK_GAP
+        p.streak.first <= p.streak.last && p.streak.last <= p.streak.judged && p.streak.judged <= now && now - p.streak.judged <= STREAK_GAP
 }
 
 /// Adds one fresh overbuild judgment. The caller drops the streak after any other result.
@@ -142,7 +143,7 @@ priv fn extend(old: Streak, now: u64, s: Sample) -> Streak {
     let item = work_item(s)
     if item > old.item {
         if old.steps == 0 { next.first = now }
-        next.steps += 1
+        next.steps = std.num.min(old.steps, STREAK_STEPS - 1) + 1
         next.item = item
         next.last = now
     }
