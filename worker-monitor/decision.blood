@@ -53,7 +53,7 @@ pub struct Sample {
     pub revision: str = ""
     /// Changes when the run's latest activity changes. Holds no text.
     pub event: str = ""
-    /// Item number of the run's newest command, edit, tool call or subagent. Messages and later output leave it unchanged.
+    /// Newest command, edit, tool call or subagent ordinal plus one. Zero means no work step.
     pub step: u64 = 0
     /// Age of the oldest open approval or question.
     pub approval_age: u64 = 0

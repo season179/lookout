@@ -151,6 +151,7 @@ enum Limit {
 struct Row {
     let id, run, parent, code, signal, event, revision, cpu: String
     let quiet, pending, observed, checked, approvals, elapsed, baseline: Int
+    let streakStart: Int
     /// The scan counts from the oldest open request of any kind. For a worker, delivery counts from its oldest question.
     var approvalAge: Int
 
@@ -162,6 +163,7 @@ struct Row {
         event = String(text("event").prefix(256)); revision = String(text("revision").prefix(256))
         quiet = count("quiet"); pending = count("pending")
         observed = count("observed"); checked = count("checked")
+        streakStart = (json["streak"] as? [String: Any])?["first"] as? Int ?? 0
         approvalAge = count("approval_age"); approvals = count("approvals")
         elapsed = count("command_elapsed"); baseline = count("baseline")
         guard !id.isEmpty, !run.isEmpty else { return nil }
@@ -799,7 +801,9 @@ struct Steering {
     /// Notes progress on a known issue, and forgets it once the same signal can only mean a new one.
     private func track(_ row: Row, _ step: String, _ key: String, _ time: Int, _ state: inout State) {
         guard var incident = state.incidents[key] else { return }
-        let returned = incident.event != step && time - incident.seen >= Limit.cleared
+        // A new step hides the alert until the next assessment, even if the same pattern continues.
+        let continuing = row.code == "repeated_overbuild" && row.streakStart > 0 && row.streakStart <= incident.sent
+        let returned = !continuing && incident.event != step && time - incident.seen >= Limit.cleared
         if time - incident.sent >= Limit.rearm, returned || incident.revision != row.revision {
             state.incidents[key] = nil
             return
