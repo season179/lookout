@@ -324,20 +324,19 @@ extension Status {
     }
 
     /// One line under the headline. Also the tooltip.
-    func summary(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
-        let scan = scanned.map { stamp($0, now: now, timeZone: timeZone, locale: locale) } ?? "unknown"
+    func summary(_ times: TimeText) -> String {
+        let scan = scanned.map(times.stamp) ?? "unknown"
         guard let workers, workers > 0 else { return "Last scan: " + scan }
         return "\(count(workers, "task")), last scan: " + scan
     }
 
-    func decisions(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> [Line] {
-        func time(_ date: Date) -> String { stamp(date, now: now, timeZone: timeZone, locale: locale) }
+    func decisions(_ times: TimeText) -> [Line] {
         var lines: [Line] = []
         if let model { lines.append(Line("Drex model", model)) }
         else if health == .idle { lines.append(Line("Drex model", "Unknown while idle")) }
-        lines.append(Line("Last Drex answer", lastDrex.map(time) ?? "None since this icon started"))
-        if let lastFallback { lines.append(Line("Last Drex failure", time(lastFallback))) }
-        if let nextDue { lines.append(Line("Next Drex check", nextDue <= now ? "Due now" : time(nextDue))) }
+        lines.append(Line("Last Drex answer", lastDrex.map(times.stamp) ?? "None since this icon started"))
+        if let lastFallback { lines.append(Line("Last Drex failure", times.stamp(lastFallback))) }
+        if let nextDue { lines.append(Line("Next Drex check", nextDue <= times.now ? "Due now" : times.stamp(nextDue))) }
         let choices = intervals.sorted { $0.key < $1.key }.map { "\($0.value) at \($0.key)s" }
         for start in stride(from: 0, to: choices.count, by: 4) {
             let part = choices[start..<min(start + 4, choices.count)].joined(separator: " · ")
@@ -433,11 +432,11 @@ extension MonitoredTask {
         return left < 60 ? "in \(left)s" : "in \(left / 60)m \(left % 60)s"
     }
 
-    private func nextCheckInFull(_ time: (Date) -> String, now: Date) -> String {
+    private func nextCheckInFull(_ times: TimeText) -> String {
         func plan(_ name: String, _ due: Date) -> String {
-            due <= now
-                ? "\(name): due since \(time(due)), waiting for the next scan."
-                : "\(name): \(time(due)), or sooner if the task's signal changes."
+            due <= times.now
+                ? "\(name): due since \(times.stamp(due)), waiting for the next scan."
+                : "\(name): \(times.stamp(due)), or sooner if the task's signal changes."
         }
         switch drexCheck {
         case .at(let due): return plan("Next Drex check", due)
@@ -450,14 +449,13 @@ extension MonitoredTask {
     }
 
     /// The full title and state, for the tooltip and VoiceOver.
-    func explanation(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) -> String {
-        func time(_ date: Date) -> String { stamp(date, now: now, timeZone: timeZone, locale: locale) }
-        var lines = [title, (isWorker ? "Worker" : "Main thread") + ": " + state(now: now)]
+    func explanation(_ times: TimeText) -> String {
+        var lines = [title, (isWorker ? "Worker" : "Main thread") + ": " + state(now: times.now)]
         if progress != nil {
-            lines.append("Drex: \(view), checked \(time(checked))")
+            lines.append("Drex: \(view), checked \(times.stamp(checked))")
         }
         if let interval { lines.append("Interval Drex chose: \(interval) sec.") }
-        lines.append(nextCheckInFull(time, now: now))
+        lines.append(nextCheckInFull(times))
         if progress == .unclear { lines.append("Drex couldn't judge progress. The evidence was limited, outdated or conflicting.") }
         if openCommands > 0 { lines.append("Open means that T3 has not marked a command as finished. It may no longer be running.") }
         return lines.joined(separator: "\n")
@@ -483,16 +481,37 @@ private func distance(_ gap: TimeInterval) -> String {
     }
 }
 
-/// The actual time plus its distance from now, with the date when it is not today.
-private func stamp(_ date: Date, now: Date, timeZone: TimeZone, locale: Locale) -> String {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.timeZone = timeZone
-    let formatter = DateFormatter()
-    formatter.locale = locale
-    formatter.timeZone = timeZone
-    formatter.dateStyle = calendar.isDate(date, inSameDayAs: now) ? .none : .short
-    formatter.timeStyle = .medium
-    let gap = now.timeIntervalSince(date)
-    let words = distance(gap)
-    return "\(formatter.string(from: date)) (\(gap < 0 ? "in \(words)" : "\(words) ago"))"
+/// Writes the times of one refresh. DateFormatter is slow to make, so all rows share at most two.
+/// Make a new one for each refresh: it keeps the clock, time zone and locale settings it started with.
+final class TimeText {
+    let now: Date
+    private let calendar: Calendar
+    private let locale: Locale
+    private lazy var today = formatter(.none)
+    private lazy var otherDay = formatter(.short)
+
+    init(now: Date, timeZone: TimeZone = .current, locale: Locale = .current) {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        self.now = now
+        self.calendar = calendar
+        self.locale = locale
+    }
+
+    /// The actual time plus its distance from now, with the date when it is not today.
+    func stamp(_ date: Date) -> String {
+        let formatter = calendar.isDate(date, inSameDayAs: now) ? today : otherDay
+        let gap = now.timeIntervalSince(date)
+        let words = distance(gap)
+        return "\(formatter.string(from: date)) (\(gap < 0 ? "in \(words)" : "\(words) ago"))"
+    }
+
+    private func formatter(_ dateStyle: DateFormatter.Style) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = locale
+        formatter.timeZone = calendar.timeZone
+        formatter.dateStyle = dateStyle
+        formatter.timeStyle = .medium
+        return formatter
+    }
 }

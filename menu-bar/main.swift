@@ -133,11 +133,11 @@ final class TaskView: RowView {
         state = field(.monospacedDigitSystemFont(ofSize: size - 1, weight: .regular), .secondaryLabelColor, from: Self.inset, to: end, middle: 12)
     }
 
-    func show(_ task: MonitoredTask, now: Date) {
+    func show(_ task: MonitoredTask, _ times: TimeText) {
         title.stringValue = task.title
-        role.stringValue = task.role + " · " + task.checkSummary(now: now)
-        state.attributedStringValue = styled(task.state(now: now), attention: task.needsAttention)
-        let full = task.explanation(now: now)
+        role.stringValue = task.role + " · " + task.checkSummary(now: times.now)
+        state.attributedStringValue = styled(task.state(now: times.now), attention: task.needsAttention)
+        let full = task.explanation(times)
         if toolTip != full { toolTip = full }
         setAccessibilityLabel(full)
     }
@@ -280,12 +280,13 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func show(_ status: Status, now: Date) {
         lastDrex = status.lastDrex
-        let visible = status.visibleTasks, hidden = status.hiddenTasks, lines = status.decisions(now: now)
-        let overview = status.summary(now: now)
+        let times = TimeText(now: now)
+        let visible = status.visibleTasks, hidden = status.hiddenTasks, lines = status.decisions(times)
+        let overview = status.summary(times)
         headline.show(status.headline)
         summary.show(overview)
         lay(tasks: visible.count, more: hidden != nil, decisions: lines.count)
-        for (row, task) in zip(tasks, visible) { row.show(task, now: now) }
+        for (row, task) in zip(tasks, visible) { row.show(task, times) }
         more?.show(hidden ?? "")
         for (row, line) in zip(decisions, lines) { row.show(line.value, label: line.label) }
 
