@@ -43,17 +43,45 @@ sample() {
     def time_ok: type=="number" and .>=0 and .<253402300800;
     def previous($now): if length == 1 then (.[0] | select(type=="object" and (.now|time_ok) and .now <= $now and
       (.free|type=="number" and .>=0) and (.scanned|time_ok))) // null else null end;
-    def usage: select(type=="object" and (.start|time_ok) and (.end|time_ok) and .start <= .end and
-      (.containers|type=="array" and all(.[]; type=="object" and (.id|type=="string") and
-        (.bytes|type=="number" and .>=0 and .<=9007199254740991 and .==floor)))) // null;
-    # A container missing from the old list counts only if it was created since then.
-    def docker_growth($old; $new): if $old == null or $new == null or $old.end > $new.start or
-      any($new.containers[]; .created > $new.end) then null else
-      ($old.containers | map({key:.id,value:.bytes}) | from_entries) as $was |
-      {start:$old.start, end:$new.end, groups:([$new.containers[] | .id as $id |
-        {name, bytes:(if $was|has($id) then .bytes - $was[$id]
-          elif .created >= $old.start then .bytes else 0 end)} |
-        select(.bytes > 0)] | sort_by(-.bytes)[:10])} end;'
+    def whole: type=="number" and .>=0 and .<=9007199254740991 and .==floor;
+    def usage: select(type=="object" and (.start|time_ok and whole) and (.end|time_ok and whole) and .start <= .end) // null |
+      # Damaged container readings must not hide the totals.
+      if . != null and (.containers | type=="array" and all(.[]; type=="object" and (.id|type=="string") and
+        (.bytes|whole)) | not) then .containers = null else . end;
+    def about_containers: type=="string" and (startswith("Container ") or startswith("Running containers:"));
+    def total_growth($old; $new): if ($old|whole) and ($new|whole) then [$new - $old, 0] | max else null end;
+    # Compares two readings of one five-minute job. A missing value is named in failures and is never zero.
+    def docker_growth($old; $new): if $new == null then null else
+      (if $old == null then "Docker: no earlier sample to compare"
+        elif $old.end > $new.start then "Docker: the clock moved back after the earlier sample"
+        elif $new.start - $old.end > 900 then
+          "Docker: the earlier sample is \(($new.start - $old.end) / 60 | floor) minutes old, too old to compare"
+        else null end) as $unusable |
+      if $unusable != null then {start:$new.start, end:$new.end, groups:[], images:null, buildCache:null, volumes:null,
+        containersAvailable:false, failures:($new.failures + [$unusable])}
+      else
+        (if $new.containers == null then {rows:[], gaps:[], ok:false}
+          elif $old.containers == null then {rows:[], gaps:["Running containers: no earlier reading"], ok:false}
+          else ($old.containers | map({key:.id,value:.bytes}) | from_entries) as $was |
+            # A container missing from the old list counts only if it was created since then. When the old
+            # sample missed containers, one created while it ran can be one of those, so it does not count.
+            (if any($old.failures | arrays | .[]; about_containers) then $old.end + 1 else $old.start end) as $since |
+            [$new.containers[] | .id as $id | {name, bytes:(if $was|has($id) then .bytes - $was[$id]
+              elif .created >= $since then .bytes else null end)}] |
+            {rows:map(select(.bytes != null)),
+              gaps:map(select(.bytes == null) | "Container \(.name): no earlier reading")} |
+            # Unavailable when containers run but none of them could be compared.
+            .ok = ((.rows|length) > 0 or ((.gaps + $new.failures) | all(.[]; about_containers | not)))
+          end) as $found |
+        {start:$old.start, end:$new.end, groups:($found.rows | map(select(.bytes > 0)) | sort_by(-.bytes)[:10]),
+          images:total_growth($old.images; $new.images),
+          buildCache:total_growth($old.buildCache; $new.buildCache),
+          volumes:total_growth($old.volumes; $new.volumes),
+          containersAvailable:$found.ok,
+          failures:($new.failures + $found.gaps +
+            [["images","Images"],["buildCache","Build cache"],["volumes","Volumes"] | . as [$key,$label] |
+              select(($new[$key]|whole) and ($old[$key]|whole|not)) | "\($label): no earlier reading"])}
+      end end;'
   # Prints the sample window only for a new alert during a spike.
   window=$(jq -rs --slurpfile prior "$past" "$defs"'
     select(length == 1) | .[0] | select(.spike == true and (.alerts|length > 0)) | .now as $now |
@@ -98,28 +126,105 @@ sample() {
   fi
 }
 
-# Prints the bytes that each running local container has written, or fails.
-# The raw answer can hold commands and labels, so only checked fields leave the pipe.
+# Prints one reading of the local Docker sizes. Each part is measured alone, so a slow container or a failed
+# request loses only its own value. A value that is not measured is null or absent, and failures names it.
+# Image, cache and volume sizes can overlap. Never add them together.
+# At most four requests run at once. No request starts after nine seconds, and each one stops within four.
+# One scan measures at most 100 containers, which also limits the size of the report.
 docker_usage() {
-  local orb="$HOME/.orbstack" start end containers
+  local orb="$HOME/.orbstack" start end lines
   local socket="$orb/run/docker.sock"
-  [[ -d "$orb" && ! -L "$orb" && -d "$orb/run" && ! -L "$orb/run" && -S "$socket" && ! -L "$socket" ]] || return 1
   start=$(date +%s)
-  # Docker omits SizeRw when it is zero. SizeRootFs shows that it did measure the container.
-  containers=$(timeout -k 1 13 /usr/bin/curl -q --unix-socket "$socket" --noproxy '*' --proto '=http' -fsS \
-    --max-time 12 --max-filesize 4194304 'http://localhost/containers/json?size=1' </dev/null 2>/dev/null 9>&- |
-    jq -cse '
-      def whole: type=="number" and .>=0 and .<=9007199254740991 and .==floor;
-      select(length == 1) | .[0] | select(type=="array") |
-      map({id:.Id, name:(.Names[0] | ltrimstr("/")), created:.Created,
-        bytes:(if has("SizeRw") then .SizeRw elif .SizeRootFs|whole then 0 else null end)}) |
-      select(all(.[]; (.id|type=="string" and test("\\A[0-9a-f]{64}\\z")) and
-        (.name|type=="string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]{0,254}\\z")) and
-        (.created|whole) and (.bytes|whole)) and (map(.id)|unique|length) == length) |
-      map(.created |= floor | .bytes |= floor)' 2>/dev/null) || return 1
+  if [[ -d "$orb" && ! -L "$orb" && -d "$orb/run" && ! -L "$orb/run" && -S "$socket" && ! -L "$socket" ]]; then
+    SECONDS=0
+    lines=$(docker_totals & docker_containers & wait)
+  else
+    lines=$(for part in Images 'Build cache' Volumes 'Running containers'; do
+      docker_failed "$part" 'OrbStack is not available'; done)
+  fi
   end=$(date +%s)
   (( end >= start )) || return 1
-  printf '{"start":%s,"end":%s,"containers":%s}\n' "$start" "$end" "$containers"
+  jq -cs --argjson start "$start" --argjson end "$end" '
+    def one(f): map(f | numbers) | .[0];
+    # A bad timestamp must not invalidate other containers or become a baseline.
+    map(if .id and .created > $end then {failed:"Container \(.name): creation time is in the future"} else . end) |
+    {$start, $end, containers:(if any(.[]; .listed) then map(select(.id)) | sort_by(.id) else null end),
+      images:one(.images), buildCache:one(.buildCache), volumes:one(.volumes),
+      failures:(map(.failed | strings) | sort)}' < <(printf '%s\n' "$lines")
+}
+
+# Each line that the parallel jobs print is one write below 512 bytes, so lines cannot mix in the pipe.
+docker_failed() { printf '{"failed":"%s: %s"}\n' "$1" "$2"; }
+
+# Asks Docker for PATH and sets answer to the result of the jq FILTER, or fails and sets reason.
+# The raw answer can hold commands, labels and secrets, so only checked fields leave the pipe.
+docker_get() { # docker_get PATH FILTER
+  answer='' reason=''
+  if (( SECONDS >= 9 )); then reason='not checked, the time limit was reached'; return 1; fi
+  local out
+  out=$(set +e  # Capture both exit codes even when the request fails.
+    timeout -k 1 4 /usr/bin/curl -q --unix-socket "$socket" --noproxy '*' --proto '=http' -fsS \
+    --max-time 3 --max-filesize 4194304 "http://localhost/$1" </dev/null 2>/dev/null 9>&- |
+    jq -rse 'def whole: type=="number" and .>=0 and .<=9007199254740991 and .==floor;
+      select(length == 1) | .[0] | '"$2" 2>/dev/null
+    echo "${PIPESTATUS[0]}:${PIPESTATUS[1]}")
+  case ${out##*$'\n'} in
+    0:0) answer=${out%$'\n'*}; return 0 ;;
+    0:*) reason='unreadable answer' ;;
+    7:*) reason='could not connect' ;;
+    22:*) reason='Docker reported an error' ;;
+    28:*|124:*|137:*) reason='timed out' ;;
+    63:*) reason='answer too large' ;;
+    *) reason='request failed' ;;
+  esac
+  return 1
+}
+
+docker_totals() {
+  local type key label field answer reason
+  while read -r type key field label; do
+    # Docker leaves out each zero field (omitempty in moby api/types/{image,build,volume}/disk_usage.go).
+    # A missing usage object is a failure.
+    if docker_get "system/df?type=$type" ".$field | select(type==\"object\") |
+      if has(\"TotalSize\") then .TotalSize elif has(\"Reclaimable\") then null else 0 end | select(whole) | floor"; then
+      printf '{"%s":%s}\n' "$key" "$answer"
+    else docker_failed "$label" "$reason"; fi
+  done < <(printf '%s\n' 'image images ImageUsage Images' 'build-cache buildCache BuildCacheUsage Build cache' \
+    'volume volumes VolumeUsage Volumes')
+}
+
+docker_containers() {
+  local rows=() worker answer reason
+  # The first line is the number of containers over the limit. The others are the containers to measure.
+  # A different container goes first in each scan, so the limits cannot always skip the same ones.
+  # jq reads its own variables here.
+  # shellcheck disable=SC2016
+  if ! docker_get containers/json 'select(type=="array") |
+    map({id:.Id, name:(.Names[0] | ltrimstr("/")), created:.Created}) |
+    select(all(.[]; (.id|type=="string" and test("\\A[0-9a-f]{64}\\z")) and
+      (.name|type=="string" and test("\\A[A-Za-z0-9][A-Za-z0-9_.-]{0,254}\\z")) and
+      (.created|whole)) and (map(.id)|unique|length) == length) |
+    length as $n | sort_by(.id) | (if $n > 0 then '"$(( start / 300 ))"' % $n else 0 end) as $turn |
+    ([$n - 100, 0] | max), ((.[$turn:] + .[:$turn])[:100][] | "\(.id) \(.name) \(.created|floor)")'; then
+    docker_failed 'Running containers' "$reason"
+    return
+  fi
+  echo '{"listed":true}'
+  IFS=$'\n' read -r -d '' -a rows < <(printf '%s\n' "$answer") || true
+  if (( rows[0] > 0 )); then docker_failed 'Running containers' "${rows[0]} not checked, the scan limit was reached"; fi
+  for worker in 1 2 3; do docker_sizes "$worker" & done
+  wait
+}
+
+docker_sizes() { # Measures every third container.
+  local i id name row answer reason
+  for (( i = $1; i < ${#rows[@]}; i += 3 )); do
+    row=${rows[i]} id=${rows[i]%% *}
+    name=${row#* } name=${name% *}
+    if docker_get "containers/$id/json?size=1" 'select(type=="object") | .SizeRw | select(whole) | floor'; then
+      printf '{"id":"%s","name":"%s","created":%s,"bytes":%s}\n' "$id" "$name" "${row##* }" "$answer"
+    else docker_failed "Container $name" "$reason"; fi
+  done
 }
 
 # Saves the app's list of new files, or leaves null if it is late, too large or invalid.

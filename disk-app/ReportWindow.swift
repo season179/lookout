@@ -149,29 +149,72 @@ struct EventView: View {
         }
     }
 
+    /// Changes from the same period as the free-space change come first. Other periods stay apart, below a line.
     @ViewBuilder private var evidence: some View {
-        if !event.dockerGrowth.isEmpty { docker }
+        let dockerFirst = event.dockerLargest > (event.recent?.groups.map(\.bytes).max() ?? 0)
+        if let title = event.matchedTitle { heading(title) }
+        if dockerFirst, event.dockerIsNearSample { docker }
+        files
+        if !dockerFirst, event.dockerIsNearSample { docker }
+        if !event.inventoryIsOlder { inventory }
+        if event.inventoryIsOlder || !event.dockerIsNearSample {
+            Divider()
+            heading("Over a different period")
+            if !event.dockerIsNearSample { docker }
+            if event.inventoryIsOlder { inventory }
+        }
+    }
+
+    private var files: some View {
         section("New files by folder", event.previous != nil && event.recent != nil ? event.window : nil) {
             gap(event.recentGap)
             rows((event.recent?.groups ?? []).map { ($0.name, size($0.bytes), nil) })
             note(event.recentNote)
         }
-        section("Growth since the previous inventory", event.growthPeriod) {
-            gap(event.growthGap)
-            rows(event.growth.map { ($0.name, "+" + size($0.growth), size($0.bytes) + " in total") })
-            note(event.growthNote)
-            ForEach(event.unmeasured, id: \.self) { note($0) }
-        }
-        if event.dockerGrowth.isEmpty { docker }
     }
 
-    /// Comes first when containers grew, and last when there is only a gap to report.
+    private var inventory: some View {
+        section("Growth since the previous inventory", event.growthPeriod) {
+            note(event.growthNote)
+            gap(event.growthGap)
+            ForEach(event.unlistedOlderAlerts, id: \.self) { Text($0) }
+            rows(event.growth.map { ($0.name, "+" + size($0.growth), size($0.bytes) + " in total") })
+            ForEach(event.unmeasured, id: \.self) { note($0) }
+        }
+    }
+
     private var docker: some View {
-        section("Docker container growth", event.dockerPeriod) {
+        section("Docker growth", event.dockerPeriod) {
+            if !event.dockerTotals.isEmpty {
+                rows(event.dockerTotals.map { total in
+                    (total.name, total.growth.map { $0 > 0 ? "+" + size($0) : "No growth" } ?? "Not available", nil)
+                })
+            }
+            if event.docker != nil { subheading("Running containers") }
             gap(event.dockerGap)
             rows(event.dockerGrowth.map { ($0.name, "+" + size($0.bytes), nil) })
             note(event.dockerNote)
+            let failures = event.dockerFailures
+            if !failures.isEmpty {
+                subheading("Missing measurements")
+                ForEach(failures.indices.prefix(10), id: \.self) { note(failures[$0]) }
+                if failures.count > 10 {
+                    DisclosureGroup("More missing measurements (\(failures.count - 10))") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(failures.indices.dropFirst(10), id: \.self) { note(failures[$0]) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+            }
         }
+    }
+
+    private func heading(_ text: String) -> some View {
+        Text(text).font(.title3.weight(.semibold)).accessibilityAddTraits(.isHeader)
+    }
+
+    private func subheading(_ text: String) -> some View {
+        Text(text).font(.subheadline.weight(.medium)).padding(.top, 4).accessibilityAddTraits(.isHeader)
     }
 
     private func fact(_ label: String, _ value: String) -> some View {

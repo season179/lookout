@@ -30,6 +30,14 @@ private let twin = """
 /// The form that Lookout saved before alerts had IDs.
 private let old = #"{"now":1798212061,"free":448694325248,"level":"ok","alerts":["Free space fell by at least 10 GB within 15 minutes."]}"#
 
+/// `drop` with this Docker object. Its times match the free-space samples unless the test says otherwise.
+private func docker(_ values: String, start: Int = 1_799_999_695, end: Int = 1_799_999_998) -> DiskEvent? {
+    let head = drop.prefix(upTo: drop.range(of: "\"docker\":")!.lowerBound)
+    return history(head + "\"docker\":{\"start\":\(start),\"end\":\(end),\(values)}}").events.first
+}
+private let measured = #""groups":[{"name":"web","bytes":2000000000}],"images":4000000000,"buildCache":0,"volumes":null,"#
+    + #""failures":["Volumes: timed out","Container slow: timed out"],"containersAvailable":true"#
+
 private func history(_ events: String...) -> History { .parse(Data("{\"events\":[\(events.joined(separator: ","))]}".utf8)) }
 
 @main
@@ -42,6 +50,8 @@ struct ReportTests {
 
     static func main() throws {
         evidence()
+        dockerParts()
+        olderGrowth()
         oldAlerts()
         routing()
         damagedFields()
@@ -92,6 +102,74 @@ struct ReportTests {
         for (bytes, text) in [(199_999_999_999, "199.99 GB"), (99_999_999_999, "99.99 GB"), (999_999_999, "999.9 MB"), (0, "0 bytes")] as [(Int64, String)] {
             check("\(bytes) bytes rounds down", size(bytes) == text, size(bytes))
         }
+    }
+
+    static func dockerParts() {
+        guard let event = docker(measured), let saved = event.docker else { return check("an alert with Docker totals is read", false) }
+        check("each Docker part keeps its exact value, and zero is not unknown",
+              saved.images == 4_000_000_000 && saved.buildCache == 0 && saved.volumes == nil && saved.containersAvailable)
+        check("Docker totals are listed in order, unknown ones included", event.dockerTotals.map(\.name) == ["Images", "Build cache", "Volumes"]
+            && event.dockerTotals.map(\.growth) == [4_000_000_000, 0, nil], event.dockerTotals)
+        check("failed measurements stay beside the good ones", event.dockerFailures == ["Volumes: timed out", "Container slow: timed out"]
+            && event.dockerGrowth.map(\.name) == ["web"] && event.dockerGap == nil, event.dockerFailures)
+        check("Docker growth warns about shared storage", event.dockerNote?.contains("Do not add") == true, event.dockerNote as Any)
+        check("no text gives a Docker sum", ![event.notificationBody, event.title, event.dockerNote ?? ""].contains { $0.contains("6.00 GB") })
+        check("the notification names no container, folder or Docker amount",
+              !["web", "slow", "video", "Docker", "4.00 GB", "2.00 GB"].contains { event.notificationBody.contains($0) }, event.notificationBody)
+
+        for (field, good) in [("images", "4000000000"), ("buildCache", "0")] {
+            for wrong in ["null", "-1", "1.5", "\"1\"", "[1]", "1e300"] {
+                let damaged = docker(measured.replacing("\"\(field)\":\(good)", with: "\"\(field)\":\(wrong)"))
+                let value = field == "images" ? damaged?.docker?.images : damaged?.docker?.buildCache
+                let other = field == "images" ? damaged?.docker?.buildCache == 0 : damaged?.docker?.images == 4_000_000_000
+                check("\(field) = \(wrong) is unknown, and the rest stays", damaged?.docker != nil && value == nil && other && damaged?.dockerGrowth.count == 1)
+            }
+        }
+        let blocked = docker(measured.replacing("Available\":true", with: "Available\":false"))
+        check("unavailable containers claim no growth and keep the totals", blocked?.dockerGrowth.isEmpty == true
+            && blocked?.docker?.images == 4_000_000_000 && blocked?.dockerGap != nil, blocked?.dockerGap as Any)
+        let quiet = docker(measured.replacing("2000000000", with: "0"))
+        let clean = docker(#""groups":[],"images":0,"buildCache":0,"volumes":0,"failures":[],"containersAvailable":true"#)
+        let volumeOnly = docker(#""groups":[],"images":0,"buildCache":0,"volumes":null,"failures":["Volumes: timed out"],"containersAvailable":true"#)
+        check("missing volumes leave container coverage unchanged", volumeOnly?.dockerGap == clean?.dockerGap
+              && volumeOnly?.dockerFailures == ["Volumes: timed out"])
+        check("no growth, partial and unavailable each say something different",
+              Set([blocked, quiet, clean].map { $0?.dockerGap ?? "" }).count == 3 && clean?.dockerFailures == [])
+        let nothing = docker(#""groups":[],"images":null,"buildCache":null,"volumes":null,"failures":["Docker: no earlier reading"],"containersAvailable":false"#)
+        check("without a comparison there is no period, only a reason", nothing?.dockerPeriod == nil && nothing?.dockerGap != nil
+            && nothing?.dockerFailures == ["Docker: no earlier reading"], nothing?.dockerPeriod as Any)
+        check("a damaged failure list keeps the sizes", docker(measured.replacing("[\"Volumes: timed out\",\"Container slow: timed out\"]", with: "3"))?.dockerGrowth.count == 1)
+
+        let before = history(drop).events.first
+        check("an older Docker event keeps its containers and claims no totals", before?.dockerTotals.isEmpty == true
+            && before?.dockerGrowth.count == 2 && before?.dockerFailures.count == 1, before?.dockerFailures as Any)
+        check("a Docker period that starts five minutes early is separate from the drop", before?.dockerIsNearSample == false)
+        for (start, end, near) in [(0, 0, true), (-30, 0, true), (30, 0, true), (-31, 0, false), (31, 0, false),
+                                   (0, -30, true), (0, 30, true), (0, -31, false), (0, 31, false)] {
+            let event = docker(measured, start: 1_799_999_700 + start, end: 1_800_000_000 + end)
+            check("a Docker period moved by \(start) and \(end) seconds is near: \(near)", event?.dockerIsNearSample == near)
+            check("a Docker period moved by \(start) and \(end) seconds keeps its own time", event?.dockerPeriod
+                == period(Date(timeIntervalSince1970: Double(1_799_999_700 + start)), Date(timeIntervalSince1970: Double(1_800_000_000 + end))))
+        }
+    }
+
+    /// Growth since an inventory from 20 hours ago must not look like the cause of a drop in 5 minutes.
+    static func olderGrowth() {
+        let growth = "Clove clones grew by at least 5 GB since the last inventory."
+        let text = drop.replacing("15 minutes.\"]", with: "15 minutes.\",\"\(growth)\",\"Less than 200 GB free.\"]")
+        guard let event = history(text).events.first else { return check("a drop with older growth is read", false) }
+        check("older growth is not a detail of the drop", event.title == "Free space fell by 12.34 GB" && event.details == ["Less than 200 GB free."], event.details)
+        let body = event.notificationBody
+        if let older = body.range(of: "Clove clones"), let free = body.range(of: "387.65 GB is free") {
+            check("the notification puts older growth last, with its own period", free.upperBound < older.lowerBound && body.contains("20 hr"), body)
+        } else {
+            check("the notification keeps the free space and the older growth", false, body)
+        }
+        check("older growth stays in the inventory section", event.growth.first?.name == "Clove clones" && event.unlistedOlderAlerts.isEmpty)
+        let unlisted = history(text.replacing("\"growth\":6000000000", with: "\"growth\":0")).events.first
+        check("an older alert without an inventory row is still shown", unlisted?.unlistedOlderAlerts == [growth], unlisted?.unlistedOlderAlerts as Any)
+        let recent = history(text.replacing("1799928000", with: "1799999700")).events.first
+        check("growth from the same period stays a detail", recent?.details.contains(growth) == true && recent?.notificationBody.contains("Separately") == false)
     }
 
     static func oldAlerts() {
@@ -210,7 +288,12 @@ struct ReportTests {
         check("the real inventory arrives", events[0].growth.map(\.name) == ["cache"])
         check("real Docker growth arrives, with a new container and without an unchanged one", events[0].docker?.groups
             == [.init(name: "new", bytes: 7_000_000_000), .init(name: "old", bytes: 2_000_000_000)], events[0].docker as Any)
-        check("a first real Docker reading claims no growth", events[1].docker == nil && events[1].dockerGap != nil)
+        check("real Docker totals arrive, and the category that failed before stays unknown", events[0].docker?.images == 2_500_000_000
+            && events[0].docker?.buildCache == 0 && events[0].docker?.volumes == nil && events[0].docker?.containersAvailable == true, events[0].docker as Any)
+        check("the real report names the volumes and the container that failed", events[0].dockerFailures.contains { $0.contains("Volumes") }
+            && events[0].dockerFailures.contains { $0.contains("stuck") }, events[0].dockerFailures)
+        check("a first real Docker reading claims no growth", events[1].dockerGrowth.isEmpty && events[1].dockerGap != nil
+            && events[1].dockerTotals.allSatisfy { $0.growth == nil } && events[1].dockerPeriod == nil && !events[1].dockerFailures.isEmpty)
         check("the first real alert has no previous sample", events[1].previous == nil && events[1].recent == nil)
     }
 }
