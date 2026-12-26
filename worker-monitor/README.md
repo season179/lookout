@@ -40,7 +40,7 @@ blood build -o monitor
 
 For scope judgments, use `./service.sh start --steer drex drex-max-v2.5` with the model setup below. To return to observation only, stop the worker job and start it without `--steer`. Manual scans, including replays, never send messages.
 
-Each sweep checks local facts even when a model decision is cached. It selects one concern per run. Guidance is a prompt to check the evidence. It does not establish that time was wasted.
+Each sweep checks local facts even when a model decision is cached. It selects one concern per run and checks the task limits separately. Guidance is a prompt to check the evidence. It does not establish that time was wasted.
 
 | Observation | Who hears about it |
 | --- | --- |
@@ -56,6 +56,14 @@ An active lead doing its own work gets guidance directly. Lookout can wake a nor
 A command with two quiet minutes, a run with three quiet minutes, or three repeated commands can warrant a check. Lookout compares one outstanding command with recent successful runs in the same project. Three times the usual duration raises a stronger warning. The local process check includes child CPU use. Busy commands normally get more time. Missing matches, shell wrappers and remote builds limit what it can tell. A gap in scans or several tasks going quiet together delays intervention.
 
 Run `lookout alerts` for the advice and delivery outcome. The menu marks unfamiliar signals with a general flag. In `latest.json`, `steered` means T3 accepted guidance during a run and `notified` means it accepted a new lead turn. Neither proves the recipient acted. A held message includes the reason. If delivery is unavailable, check T3 and the login. A refusal can mean the run changed or the login lacks access. An uncertain send is never blindly repeated. A local record in `steering.json` limits repeated messages, including across restarts.
+
+### Task limits
+
+With `--steer`, Lookout sends one reminder to the running lead when a task exceeds **15 files**, **500 added and deleted lines combined**, or **4 review–fix rounds**. It lists the crossed limits together and asks the lead to explain the growth, consider a simpler option and get your approval before expanding scope. This check never contacts workers, interrupts work or calls a model. It runs on the normal sweep, so work can cross a limit before the reminder arrives.
+
+The task starts with your latest new turn. Follow-up instructions during a run and automatic continuations keep the same counts. Lookout compares each checkout with its T3 Git checkpoint, including commits and untracked files that Git does not ignore. A shared checkout counts once. If several checkouts of a project change the same path, Lookout uses the largest count for that path. Unrelated edits in the checkout can count too. Missing checkpoints and unavailable checkouts can leave work out.
+
+Lookout pairs a completed T3 review assignment with the first recorded file edit after it. Parallel reviews followed by the same edit count once. An unrelated edit can look like a fix. Informal reviews and edits made only through shell commands can be missed.
 
 ## Choose a decision model
 

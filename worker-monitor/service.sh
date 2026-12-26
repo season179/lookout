@@ -15,7 +15,7 @@ usage() {
 }
 
 build_helper() {
-  swiftc -O -parse-as-library -warnings-as-errors Transport.swift Steering.swift -o "$1"
+  swiftc -O -parse-as-library -warnings-as-errors Transport.swift Steering.swift ScopeDiff.swift -o "$1"
 }
 
 case ${1-} in
