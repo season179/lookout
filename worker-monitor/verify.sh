@@ -74,6 +74,13 @@ fixtures() {
   worker ended 07:00:00 07:20:00 completed
   cmd ended 1 completed 07:06:00 07:22:00 'npm test' ok
   msg ended 2 07:19:50 'Verdict: PASS. No findings.'
+  # A step that starts with the verdict does not cancel it. A later step does.
+  worker tied 07:00:00 07:20:00 completed
+  msg tied 1 07:19:50 'Verdict: PASS. No findings.'
+  cmd tied 2 running 07:19:50 '' 'npm test' ''
+  worker resumed 07:00:00 07:20:00 completed
+  msg resumed 1 07:19:50 'Verdict: PASS. No findings.'
+  cmd resumed 2 running 07:19:51 '' 'npm test' ''
   # Finished with nothing outstanding.
   worker finished 07:00:00 07:20:00 completed
   cmd finished 1 completed 07:06:00 07:10:00 'npm test' ok
@@ -166,6 +173,8 @@ before=$(snapshot)
 at 07:25:00.000
 want handoff handoff
 want ended absent
+want tied handoff
+want resumed check_command
 want finished absent
 want silent check_command
 want streaming ''
@@ -199,6 +208,23 @@ if [ "$(snapshot)" = "$before" ]; then pass; else fail 'the scan changed the dat
 
 if "$bin" --db "$tmp/missing.sqlite" --json >/dev/null 2>&1; then fail 'missing database: want a nonzero exit'; else pass; fi
 if [ ! -e "$tmp/missing.sqlite" ]; then pass; else fail 'missing database: the scan created it'; fi
+
+# Four long runs must finish well inside the monitor's 12 s limit on the query.
+db=$tmp/long.sqlite
+{
+  schema; echo 'BEGIN;'
+  for id in long1 long2 long3 long4; do
+    worker $id 06:00:00 '' running
+    echo "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+      INSERT INTO orchestration_v2_projection_turn_items SELECT '$id-i'||i,'$id','$id-r1',i,kind,'completed',at,
+        json_object('startedAt',at,'completedAt',at,'input','make target'||i,'output',i||hex(zeroblob(1000)),'text','work goes on','exitCode',0)
+      FROM (SELECT i,CASE i%2 WHEN 0 THEN 'command_execution' ELSE 'assistant_message' END AS kind,
+        strftime('%Y-%m-%dT%H:%M:%fZ','2026-12-25T06:30:00Z','+'||i||' seconds') AS at FROM n);"
+  done
+  echo 'COMMIT;'
+} | sqlite3 -bail "$db" || { echo 'long fixture failed' >&2; exit 2; }
+at 07:20:30.000
+for id in long1 long2 long3 long4; do want $id ''; same "$id name" "$(field $id name)" $id; done
 
 # Current time, with a writer connected and rows only in the WAL.
 db=$tmp/live.sqlite
