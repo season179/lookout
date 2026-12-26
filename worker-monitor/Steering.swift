@@ -65,6 +65,9 @@ let rules: [Rule] = [
     Rule(code: "review_scope", family: "review_scope", leadFirst: true,
          what: "A review may have moved beyond the original request.",
          next: "Compare each open finding with the request and with the base version. Keep real regressions. Separate new issues so that they do not hold up this change."),
+    Rule(code: "repeated_overbuild", family: "scope", leadFirst: true,
+         what: "Several recent steps in a row may be more than the request needs.",
+         next: "Decide which remaining step could materially change the outcome. If one could, justify it and continue. Otherwise wrap up, or drop the optional work. Keep required checks, fixes for real bugs and safety work."),
     Rule(code: "enough", family: "scope",
          what: "There may already be enough evidence to deliver.",
          next: "Check whether a remaining step could change the answer. If none can, deliver now and name what is unverified."),
@@ -148,6 +151,7 @@ enum Limit {
 struct Row {
     let id, run, parent, code, signal, event, revision, cpu: String
     let quiet, pending, observed, checked, approvals, elapsed, baseline: Int
+    let streakStart: Int
     /// The scan counts from the oldest open request of any kind. For a worker, delivery counts from its oldest question.
     var approvalAge: Int
 
@@ -159,6 +163,7 @@ struct Row {
         event = String(text("event").prefix(256)); revision = String(text("revision").prefix(256))
         quiet = count("quiet"); pending = count("pending")
         observed = count("observed"); checked = count("checked")
+        streakStart = (json["streak"] as? [String: Any])?["first"] as? Int ?? 0
         approvalAge = count("approval_age"); approvals = count("approvals")
         elapsed = count("command_elapsed"); baseline = count("baseline")
         guard !id.isEmpty, !run.isEmpty else { return nil }
@@ -488,7 +493,7 @@ func message(_ rule: Rule, to target: String, _ rows: [(row: Row, earlier: Incid
         var line = "- \(row.id == target ? "This run" : "Worker \(shortID(row.id))"): \(facts(row, now: now))."
         if let earlier, earlier.stage == .worker, row.id != target {
             line += earlier.reached
-                ? " Lookout messaged this worker \(duration(now - earlier.sent)) ago and sees no new step since."
+                ? " Lookout messaged this worker \(duration(now - earlier.sent)) ago and \(rule.leadFirst ? "still sees this pattern" : "sees no new step since")."
                 : " Lookout could not confirm that its message reached this worker."
         }
         lines.append(line)
@@ -796,7 +801,9 @@ struct Steering {
     /// Notes progress on a known issue, and forgets it once the same signal can only mean a new one.
     private func track(_ row: Row, _ step: String, _ key: String, _ time: Int, _ state: inout State) {
         guard var incident = state.incidents[key] else { return }
-        let returned = incident.event != step && time - incident.seen >= Limit.cleared
+        // A new step hides the alert until the next assessment, even if the same pattern continues.
+        let continuing = row.code == "repeated_overbuild" && row.streakStart > 0 && row.streakStart <= incident.sent
+        let returned = !continuing && incident.event != step && time - incident.seen >= Limit.cleared
         if time - incident.sent >= Limit.rearm, returned || incident.revision != row.revision {
             state.incidents[key] = nil
             return
@@ -817,10 +824,13 @@ struct Steering {
         if row.code == "check_command" || row.code == "quiet", row.cpu == "active" { throw Hold.busy }
         if row.parent.isEmpty, !rule.solo { throw Hold.needsUser }
         // Time asleep is no evidence about a worker.
-        if !rule.leadFirst || rule.checks.contains(.silence), time - resumed < Limit.settle { throw Hold.resumed }
+        if !rule.leadFirst || rule.code == "repeated_overbuild" || rule.checks.contains(.silence), time - resumed < Limit.settle { throw Hold.resumed }
         let first: (Stage, String) = row.parent.isEmpty ? (.solo, row.id) : rule.leadFirst ? (.lead, row.parent) : (.worker, row.id)
         guard let incident else { return first }
-        if incident.stage == .worker, !row.event.isEmpty, time - incident.since >= Limit.cooldown { return (.lead, row.parent) }
+        // New steps are part of a repeated pattern, so they do not restart the wait for the lead.
+        if incident.stage == .worker, !row.event.isEmpty, time - (rule.leadFirst ? incident.sent : incident.since) >= Limit.cooldown {
+            return (.lead, row.parent)
+        }
         // Only a send that certainly failed is tried again.
         if incident.notSent, incident.attempts < Limit.attempts, time - incident.sent >= Limit.cooldown {
             return (incident.stage, incident.target)

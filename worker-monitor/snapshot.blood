@@ -191,7 +191,8 @@ priv fn query(at: str) -> str {
        min(v.seen) FILTER(WHERE v.type='command_execution' AND v.open) AS cmd_seen,
        max(v.type IN ('approval_request','user_input_request') AND v.open) AS blocked,
        min(v.started) FILTER(WHERE v.type IN ('approval_request','user_input_request') AND v.open) AS asked,
-       max(v.type<>'user_message') AS worked
+       max(v.type<>'user_message') AS worked,
+       max(v.ordinal) FILTER(WHERE v.type IN ('command_execution','file_change','dynamic_tool','tool_call','subagent')) AS step
      FROM visible v LEFT JOIN waits w ON w.run_id=v.run_id GROUP BY v.run_id
     ),
     -- A message can be a result only if no tool step or instruction started after it.
@@ -345,6 +346,7 @@ priv fn query(at: str) -> str {
            max(0,coalesce(unixepoch(r.ts)-unixepoch(s.asked),0)) AS approval_age,
              (SELECT count(*) FROM orchestration_v2_projection_turn_items i WHERE i.thread_id=r.thread_id AND i.type='approval_request'
                AND coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) BETWEEN r.ten_ago AND r.ts) AS approvals,
+           CASE WHEN s.step>=0 THEN s.step+1 ELSE 0 END AS step,
            r.started OR coalesce(s.worked,0) AS started,
            NOT r.started AND NOT coalesce(s.worked,0) AND r.provider IN (SELECT provider FROM limits) IS 1 AS quota,
            coalesce((SELECT max(0,unixepoch(r.ts)-unixepoch(p.completed_at)) FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL)),0) AS unclosed,
