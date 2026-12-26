@@ -6,9 +6,12 @@ Lookout watches T3 work and disk usage on this Mac. Two independent Blood progra
 lookout             # Current worker signals, free space and inventory
 lookout disk        # Disk report with guidance for each item
 lookout alerts      # Current worker signals and the last 50 disk alert events
+lookout fallbacks   # Why the last 100 failed model checks used local rules
 lookout --json      # Both snapshots with freshness flags
 lookout scan        # Take the next disk sample now, using the usual inventory rules
 ```
+
+When a decision model fails, `lookout` and `lookout alerts` show the task, model and reason. Run `lookout fallbacks` to see past failures even after the model recovers. This works with Drex and custom adapters.
 
 ## Menu bar
 
@@ -100,7 +103,7 @@ To upgrade an existing installation from before Lookout.app, update the app and 
 ./disk-app/upgrade-command.sh
 ```
 
-`upgrade-command.sh` replaces only `~/.local/bin/lookout`, and only if it is the version from commit `ea05dae`. It refuses any other version and exits if a scan is running. The disk binary stays as it is.
+`upgrade-command.sh` replaces only `~/.local/bin/lookout` from commit `ea05dae` or `27011f2`. It refuses any other version and exits if a scan is running. The disk binary stays as it is.
 
 If the menu is already installed, restart it to build the version with **Disk Alerts…**.
 

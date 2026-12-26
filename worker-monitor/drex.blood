@@ -109,14 +109,13 @@ priv fn drex_answer_ok(a: DrexAnswer) -> bool {
     a.r#type == "choice" && a.confidence >= 0.0 && a.confidence <= 1.0
 }
 
-/// Reads both answers from a response body. Returns `.None` unless both are complete
-/// and valid. Fields this module does not use are ignored.
-pub fn drex_response(raw: str) -> Option<Judgment> {
-    let .Ok(r) = try std.json.decode<DrexResponse>(raw) else { return .None }
+/// Reads both answers without repeating invalid provider content.
+pub fn drex_response(raw: str) -> Result<Judgment, str> {
+    let .Ok(r) = try std.json.decode<DrexResponse>(raw) else { return .Err("Drex returned invalid JSON or fields.") }
     let progress = r.answers.progress
     let cadence = r.answers.cadence
-    if !drex_answer_ok(progress) || !drex_answer_ok(cadence) { return .None }
-    if !valid_progress(progress.choice) || progress.choice == "scope" || progress.choice == "enough" { return .None }
+    if !drex_answer_ok(progress) || !drex_answer_ok(cadence) { return .Err("Drex returned an invalid answer type or confidence.") }
+    if !valid_progress(progress.choice) || progress.choice == "scope" || progress.choice == "enough" { return .Err("Drex returned an unknown progress label.") }
     let seconds: u64 = match cadence.choice {
         "s15" => 15
         "s30" => 30
@@ -125,13 +124,70 @@ pub fn drex_response(raw: str) -> Option<Judgment> {
         "s120" => 120
         "s195" => 195
         "s315" => 315
-        _ => return .None
+        _ => return .Err("Drex returned an unknown delay.")
     }
-    .Some(Judgment {
+    .Ok(Judgment {
         progress: progress.choice.clone()
         seconds: seconds
         confidence: progress.confidence
     })
+}
+
+/// Splits the status line that curl adds after the body, then reads the body.
+priv fn drex_reply(raw: str) -> Result<Judgment, str> {
+    let n = raw.len()
+    if n < 4 || raw.byte(n - 4) != '\n' { return .Err("Drex sent no HTTP status.") }
+    let status = std.num.parse_u64(raw[n - 3..n]) ?? 0
+    if status < 100 { return .Err("Drex sent no HTTP status.") }
+    if status < 200 || status >= 300 { return .Err(http_reason("Drex", status)) }
+    drex_response(raw[0..n - 4])
+}
+
+priv fn drex_run_reason(f: RunFailure) -> str {
+    if f is .Exit { code } {
+        let meaning = match code {
+            5 | 6 => "Could not find the Drex server"
+            7 => "Could not connect to Drex"
+            28 => return "The Drex request timed out."
+            35 | 51 | 53 | 54 | 58 | 59 | 60 | 66 | 77 | 80 | 82 | 83 | 90 | 91 => "Could not make a secure connection to Drex"
+            16 | 18 | 52 | 55 | 56 | 92 => "The connection to Drex was lost"
+            _ => "The Drex request failed"
+        }
+        return "$meaning (curl error $code)."
+    }
+    run_reason("The Drex request", f)
+}
+
+priv fn drex_key() -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let saved = std.sys.Env.var("NACE_API_KEY")
+    let key = ""
+    if saved is .Some(value) { key = value.clone() } else {
+        let cmd = std.sys.command("/usr/bin/security")
+        cmd.args = ["find-generic-password", "-s", "local.t3-worker-monitor.nace", "-a", std.sys.Env.var("USER") ?? "", "-w"]
+        match run_limited(move cmd, 2) {
+            .Ok(found) => { key = found.trim() }
+            // `security` exits with 44 when the item does not exist.
+            .Err(f) => return .Err(if f is .Exit { code: 44 } { "The Drex API key is not in Keychain." } else { run_reason("The Keychain lookup for the Drex API key", f) })
+        }
+    }
+    if key.is_empty() { return .Err("The Drex API key is empty.") }
+    if key.contains("\n") || key.contains("\r") { return .Err("The Drex API key contains a line break.") }
+    .Ok(key)
+}
+
+priv fn drex(evidence: str, model: str) -> Result<Judgment, str> needs { std.sys.Env, std.sys.Process } {
+    let key = drex_key()?
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.env = .Some(["NACE_API_KEY=$key", "BODY=${drex_request(evidence, model)}"])
+    cmd.args = ["-q","--fail","--silent","--write-out","\\n%{http_code}","--max-time","4","--proto","=https",
+        "--variable","%NACE_API_KEY","--expand-header","Authorization: Bearer {{NACE_API_KEY}}",
+        "--variable","%BODY","--expand-data-binary","{{BODY}}","-H","Content-Type: application/json",
+        "https://console.nace.ai/v1/systemone"]
+    // On HTTP errors curl exits 22 and --fail omits the potentially binary body.
+    match run_limited(move cmd, 5, 22) {
+        .Ok(raw) => drex_reply(raw)
+        .Err(f) => .Err(drex_run_reason(f))
+    }
 }
 
 priv fn drex_sample(progress: str, cadence: str) -> str {
@@ -173,9 +229,9 @@ test "drex: response maps every label and uses only the progress confidence for 
         for i in 0..choices.len() {
             let a = drex_response(drex_sample(drex_sample_answer("choice", label, "0.8"), drex_sample_answer("choice", choices[i], "0.6")))
             let b = drex_response(drex_sample(drex_sample_answer("choice", label, "0"), drex_sample_answer("choice", choices[i], "1")))
-            assert a.is_some() && b.is_some()
-            if a is .Some(x) { assert x.progress == label && x.seconds == seconds[i] && x.confidence == 0.8 }
-            if b is .Some(y) { assert y.confidence == 0.0 }
+            assert a.is_ok() && b.is_ok()
+            if a is .Ok(x) { assert x.progress == label && x.seconds == seconds[i] && x.confidence == 0.8 }
+            if b is .Ok(y) { assert y.confidence == 0.0 }
         }
     }
 }
@@ -183,7 +239,7 @@ test "drex: response maps every label and uses only the progress confidence for 
 test "drex: response refuses an invalid answer in either position" {
     let good_p = drex_sample_answer("choice", "waiting", "0.5")
     let good_c = drex_sample_answer("choice", "s75", "0.5")
-    assert drex_response(drex_sample(good_p, good_c)).is_some()
+    assert drex_response(drex_sample(good_p, good_c)).is_ok()
     let bad: Vec<str> = [
         "null", "[]", "\"waiting\"", "{}",
         "{\"type\":\"choice\",\"choice\":\"s75\"}",
@@ -193,31 +249,57 @@ test "drex: response refuses an invalid answer in either position" {
         "{\"type\":\"choice\",\"choice\":\"waiting\",\"confidence\":null}",
     ]
     for b in bad {
-        assert drex_response(drex_sample(b, good_c)).is_none()
-        assert drex_response(drex_sample(good_p, b)).is_none()
+        assert drex_response(drex_sample(b, good_c)).is_err()
+        assert drex_response(drex_sample(good_p, b)).is_err()
     }
     for n in ["-0.01", "1.01", "1e999", "NaN"] {
-        assert drex_response(drex_sample(drex_sample_answer("choice", "waiting", n), good_c)).is_none()
-        assert drex_response(drex_sample(good_p, drex_sample_answer("choice", "s75", n))).is_none()
+        assert drex_response(drex_sample(drex_sample_answer("choice", "waiting", n), good_c)).is_err()
+        assert drex_response(drex_sample(good_p, drex_sample_answer("choice", "s75", n))).is_err()
     }
-    assert drex_response(drex_sample(drex_sample_answer("score", "waiting", "0.5"), good_c)).is_none()
-    assert drex_response(drex_sample(good_p, drex_sample_answer("noul", "s75", "0.5"))).is_none()
+    assert drex_response(drex_sample(drex_sample_answer("score", "waiting", "0.5"), good_c)).is_err()
+    assert drex_response(drex_sample(good_p, drex_sample_answer("noul", "s75", "0.5"))).is_err()
     // Labels are exact, and one question's label is not valid for the other.
     for label in ["", "Waiting", "restart", "s75"] {
-        assert drex_response(drex_sample(drex_sample_answer("choice", label, "0.5"), good_c)).is_none()
+        assert drex_response(drex_sample(drex_sample_answer("choice", label, "0.5"), good_c)).is_err()
     }
     for label in ["", "S75", "75", "s90", "s0", "s075", " s75", "soon", "normal", "later", "waiting"] {
-        assert drex_response(drex_sample(good_p, drex_sample_answer("choice", label, "0.5"))).is_none()
+        assert drex_response(drex_sample(good_p, drex_sample_answer("choice", label, "0.5"))).is_err()
     }
 }
 
 test "drex: response refuses malformed, truncated and unrelated bodies" {
     let whole = drex_sample(drex_sample_answer("choice", "waiting", "0.5"), drex_sample_answer("choice", "s15", "0.5"))
-    assert drex_response(whole).is_some()
-    assert drex_response("$whole \n").is_some()
-    for n in 0..whole.len() { assert drex_response(whole[0..n]).is_none() }
+    assert drex_response(whole).is_ok()
+    assert drex_response("$whole \n").is_ok()
+    for n in 0..whole.len() { assert drex_response(whole[0..n]).is_err() }
     for raw in ["null", "[]", "{}", "{\"answers\":{}}", "{\"answers\":[]}", "{\"error\":{\"type\":\"overloaded\",\"message\":\"x\"},\"request_id\":\"req_0\"}"] {
-        assert drex_response(raw).is_none()
+        assert drex_response(raw).is_err()
     }
-    assert drex_response("$whole{}").is_none()
+    assert drex_response("$whole{}").is_err()
+}
+
+priv fn drex_test_reason(raw: str) -> str { drex_reply(raw).err() ?? "" }
+
+test "drex: a reply is judged by its HTTP status first" {
+    let body = drex_sample(drex_sample_answer("choice", "waiting", "0.5"), drex_sample_answer("choice", "s15", "0.5"))
+    assert drex_reply("$body\n200").is_ok()
+    assert drex_reply("$body\n\n200").is_ok()
+    for status in 100..=599 {
+        if status >= 200 && status < 300 { continue }
+        assert drex_test_reason("$body\n$status") == drex_test_reason("SECRET\n$status")
+        assert drex_test_reason("$body\n$status").contains("(HTTP $status)")
+    }
+    assert drex_test_reason("\n401") == "Drex rejected the API key (HTTP 401)."
+    assert drex_test_reason("\n429") == "Drex reached a rate or usage limit (HTTP 429)."
+    assert drex_test_reason("\n503") == "Drex had a server error (HTTP 503)."
+    assert drex_test_reason("SECRET\n302") == "Drex sent an unexpected reply (HTTP 302)."
+    assert drex_test_reason("SECRET\n200") == "Drex returned invalid JSON or fields."
+    for raw in ["", "200", body, "$body\n000", "$body\n2x0", "é00"] { assert drex_test_reason(raw) == "Drex sent no HTTP status." }
+}
+
+test "drex: network failures keep a safe curl error number" {
+    assert drex_run_reason(.Exit { code: 28 }) == drex_run_reason(.Timeout)
+    assert drex_run_reason(.Exit { code: 6 }) == "Could not find the Drex server (curl error 6)."
+    assert drex_run_reason(.Exit { code: 60 }) == "Could not make a secure connection to Drex (curl error 60)."
+    for code in 1..=255 { assert drex_run_reason(.Exit { code: code.to_u8() }).len() < 110 }
 }

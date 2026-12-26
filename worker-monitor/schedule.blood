@@ -14,6 +14,7 @@ priv struct Report {
     provider: str
     model: str
     source: str
+    fallback_reason: str = ""
     judgment: Judgment
     observed: u64
     checked: u64
@@ -40,13 +41,37 @@ priv fn previous(home: str) -> Vec<Report> needs { std.sys.Fs } {
     std.json.decode<Vec<Report>>(raw) ?? []
 }
 
-priv fn record(home: str, body: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+// Keep failed attempts after recovery, without copying the evidence or raw reply.
+@derive(std.Json)
+priv struct Fallback {
+    id: str
+    run: str
+    name: str
+    provider: str
+    model: str
+    checked: u64
+    fallback_reason: str
+}
+
+priv fn remember(path: str, failures: Vec<Fallback>) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let raw = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "[]" }
+    let history = std.json.decode<Vec<Fallback>>(raw)?
+    for failure in failures { history.push(failure.clone()) }
+    let start = if history.len() > 100 { history.len() - 100 } else { 0 }
+    std.sys.write_text(path, std.json.encode(history.slice(start, history.len())))?
+    true
+}
+
+priv fn record(home: str, body: str, failures: Vec<Fallback>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let dir = state_path(home)
     std.sys.Fs.make_dir_all(dir)?
     // Rotate one snapshot per minute for one hour. Never log commands or their output.
     let slot = (std.sys.Clock.wall().ns.to_u64() / 60000000000) % 60
     std.sys.write_text("$dir/minute-$slot.json", body)?
     std.sys.write_text("$dir/latest.json", body)?
+    if !failures.is_empty() && !(remember("$dir/fallbacks.json", failures) ?? false) {
+        std.sys.Stdio.eprintln("Could not save fallback history. See the latest scan for the reason.")
+    }
 }
 
 priv fn duplicate(s: Sample, all: Vec<Sample>) -> bool {
@@ -127,7 +152,7 @@ priv fn retry_order(rows: Vec<Sample>, skipped: Vec<str>) -> Vec<u64> {
     queue
 }
 
-priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fallback>) -> Vec<Report> needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let prev: Vec<Report> = if o.record { previous(home) } else { [] }
     let processes: Vec<ProcessRow> = if o.at.is_empty() && !rows.is_empty() {
         process_rows(capture("/bin/ps", ["-axww", "-o", "pid=,ppid=,%cpu=,command="], 2) ?? "")
@@ -188,6 +213,9 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
         }
         if cached is .Some(entry) {
             let r = entry.clone()
+            if r.source == "fallback" && r.fallback_reason.is_empty() {
+                r.fallback_reason = "This older scan did not record a reason."
+            }
             r.observed = now
             r.quiet = s.quiet
             r.pending = s.pending
@@ -215,16 +243,27 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
             cpu: probe.cpu.clone(), command_elapsed: s.command_elapsed, baseline: s.baseline
         }
         let source = o.provider.clone()
+        let reason = ""
         let j = local_decision(e)
         if code == "waiting_input" || code == "handoff" || code == "reconcile" || code == "permissions" || s.started == 0 ||
             (o.provider == "drex" && (!code.is_empty() || s.activity.is_empty() || unchanged)) {
             source = "rule"
         } else if std.sys.Clock.now() - started >= 7000000000 {
             source = "deferred"
-        } else if decide(o,e) is .Some(answer) {
-            j = answer
         } else {
-            source = "fallback"
+            match decide(o,e) {
+                .Ok(answer) => { j = answer }
+                .Err(why) => {
+                    source = "fallback"
+                    reason = why
+                    if o.record {
+                        failures.push(Fallback {
+                            id: s.id.clone(), run: s.run.clone(), name: s.name.clone(), checked: now,
+                            provider: o.provider.clone(), model: o.model.clone(), fallback_reason: reason.clone()
+                        })
+                    }
+                }
+            }
         }
         let due = if source == "deferred" { original_due } else { now + j.seconds }
         if code.is_empty() { code = guidance_code(s, j) }
@@ -232,7 +271,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str) -> Vec<Report> needs {
         results.push(Report {
             id: s.id.clone(), parent: s.parent.clone(), run: s.run.clone(), name: s.name.clone(), code: code, advice: advice,
             quiet: s.quiet, pending: s.pending, process_matches: n, provider: o.provider.clone(), model: o.model.clone(),
-            source: source, judgment: j, observed: now, checked: now, due: due, signal: signal,
+            source: source, fallback_reason: reason, judgment: j, observed: now, checked: now, due: due, signal: signal,
             revision: s.revision.clone(), event: s.event.clone(), assessed_event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
             command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone(), permissions_sent: permissions_sent
         })

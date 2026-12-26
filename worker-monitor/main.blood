@@ -57,14 +57,51 @@ priv fn options(args: Vec<str>, home: str) -> Option<Options> {
 priv fn capture(program: str, move args: Vec<str>, seconds: u64) -> Option<str> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     cmd.args = args
-    run_limited(move cmd, seconds)
+    run_limited(move cmd, seconds).ok()
 }
 
-priv fn run_limited(move cmd: std.sys.Command, seconds: u64) -> Option<str> needs { std.sys.Process } {
+/// Why a child process gave no usable output. Holds no path, stderr or output.
+@derive(std.Eq, Copy)
+priv enum RunFailure {
+    Launch
+    Timeout
+    Oversized
+    Exit { code: u8 }
+    Signal { number: u8 }
+    Unknown
+    Encoding
+}
+
+priv fn run_reason(who: str, f: RunFailure) -> str {
+    match f {
+        .Launch => "$who could not start."
+        .Timeout => "$who timed out."
+        .Oversized => "$who returned too much output."
+        .Exit { code } => "$who failed with exit code $code."
+        .Signal { number } => "$who was stopped by signal $number."
+        .Unknown => "$who ended without an exit status."
+        .Encoding => "$who returned text that is not valid UTF-8."
+    }
+}
+
+priv fn run_limited(move cmd: std.sys.Command, seconds: u64, allowed_exit: u8 = 0) -> Result<str, RunFailure> needs { std.sys.Process } {
     cmd.timeout_ns = seconds * 1000000000
-    let .Ok(out) = try std.sys.run_bytes(cmd, 8388608) else { return .None }
-    if out.truncated || out.timed_out || out.status != .Code(0) { return .None }
-    (try std.text.from_utf8(out.stdout)).ok()
+    let out = match try std.sys.run_bytes(cmd, 8388608) {
+        .Ok(done) => done
+        .Err(e) => return .Err(if e.kind == .TimedOut { .Timeout } else { .Launch })
+    }
+    if out.spawn.is_some() { return .Err(.Launch) }
+    if out.timed_out { return .Err(.Timeout) }
+    if out.truncated { return .Err(.Oversized) }
+    match out.status {
+        .Code { code } => { if code != 0 && code != allowed_exit { return .Err(.Exit { code }) } }
+        .Signal { number } => return .Err(.Signal { number })
+        .Unknown => return .Err(.Unknown)
+    }
+    match try std.text.from_utf8(out.stdout) {
+        .Ok(text) => .Ok(text)
+        .Err(_) => .Err(.Encoding)
+    }
 }
 
 priv fn samples(o: Options) -> Option<Vec<Sample>> needs { std.sys.Process } {
@@ -93,15 +130,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
     }
     let .Some(o) = options(args, home) else { return problem(HELP) }
     let .Some(rows) = samples(o) else { return problem("Cannot read T3 activity. Check database path, permissions and T3 schema.") }
-    let reports = analyze(rows, o, home)
+    let failures: Vec<Fallback> = []
+    let reports = analyze(rows, o, home, mut failures)
     let body = std.json.encode(reports)
-    if o.record { record(home, body)? }
+    if o.record { record(home, body, failures)? }
     if o.record && !o.json { return 0 }
     if o.json {
         std.sys.Stdio.write_out("$body\n")?
     } else {
         let count: u64 = 0
         for f in reports {
+            if f.source == "fallback" {
+                std.sys.Stdio.write_out("[fallback] ${std.json.encode(f.name)} · ${f.fallback_reason}\n")?
+            }
             if f.code.is_empty() { continue }
             count += 1
             std.sys.Stdio.write_out("[${f.code}] ${std.json.encode(f.name)} · ${f.quiet}s quiet · ${f.pending} pending\n${f.advice}\n")?

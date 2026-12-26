@@ -14,8 +14,9 @@ bin="$HOME/.local/bin"
 dest="$bin/lookout"
 dir="$HOME/.local/state/lookout"
 app="$HOME/Applications/Lookout.app"
-# The command from commit ea05dae, the only version this script replaces.
+# Only replace known copies from ea05dae and 27011f2.
 previous=01aec3249b690d8c8897453c791068a01e1dedc1d64d2dc41220e533f9076fb8
+prior=504a8a40f475b17277e1b798e3e5e5d60b3cdc109a0161da5b011eb3978924f7
 
 fail() { echo "$1" >&2; exit 1; }
 [[ -f lookout && ! -L lookout ]] || fail 'The new command is missing.'
@@ -32,7 +33,8 @@ if cmp -s lookout "$dest"; then
   echo "Already current: $dest"
   exit
 fi
-[[ $(shasum -a 256 < "$dest") == "$previous  -" ]] || fail "Refusing to overwrite $dest"
+digest=$(shasum -a 256 < "$dest")
+[[ $digest == "$previous  -" || $digest == "$prior  -" ]] || fail "Refusing to overwrite $dest"
 
 # A rename leaves a command that is already running on the old file.
 tmp=$(mktemp "$bin/.lookout.XXXXXXXX")
