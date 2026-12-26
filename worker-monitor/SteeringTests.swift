@@ -18,7 +18,7 @@ final class World {
     var sent: [Sent] = []
     var answer = "steered"
     var duringSend: () -> Void = {}
-    private var db: OpaquePointer?
+    private var db: OpaquePointer?, requests = 0
 
     init() {
         try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -27,8 +27,10 @@ final class World {
             PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, payload_json TEXT DEFAULT '{}');
-            CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT);
-            CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT,
+              payload_json TEXT NOT NULL DEFAULT '{}', turn_item_id TEXT, ordinal INTEGER);
+            CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, node_id TEXT NOT NULL,
+              provider_turn_id TEXT, kind TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, resolved_at TEXT, payload_json TEXT NOT NULL);
             CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
             CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT, status TEXT, started_at TEXT,
               completed_at TEXT, updated_at TEXT, completion_delivery_state TEXT);
@@ -74,7 +76,7 @@ final class World {
     }
 
     func item(_ thread: String, _ type: String, _ status: String, at offset: Int = 0) {
-        sql("INSERT INTO orchestration_v2_projection_turn_items VALUES('\(thread)','\(thread)-r1','\(type)','\(status)','\(iso(offset))')")
+        sql("INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at) VALUES('\(thread)','\(thread)-r1','\(type)','\(status)','\(iso(offset))')")
     }
 
     func say(_ thread: String, _ text: String, by author: String = "user", via source: String = "web", at offset: Int = 0) {
@@ -83,6 +85,36 @@ final class World {
               json_object('createdBy','\(author)','creationSource','\(source)','text','\(text)'))
             """)
     }
+
+    /// A pending request as T3 0.1.17 stores it: a request row, and a waiting item that names it. Private text is a canary.
+    func request(_ id: String, in thread: String = "w1", kind: String = "command", type: String = "approval_request", run: String? = nil, at offset: Int = 0) {
+        requests += 1
+        sql("""
+            INSERT INTO orchestration_v2_projection_runtime_requests VALUES('\(id)','\(thread)','node-\(id)','turn-\(thread)','\(kind)','pending','\(iso(offset))',NULL,
+              json_object('id','\(id)','kind','\(kind)','status','pending','createdAt','\(iso(offset))'));
+            INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at,payload_json,turn_item_id,ordinal)
+              VALUES('\(thread)','\(run ?? thread + "-r1")','\(type)','waiting','\(iso(offset))',
+              json_object('id','item-\(id)','type','\(type)','status','waiting','title','CANARY title','startedAt','\(iso(offset))','updatedAt','\(iso(offset))',
+                'requestId','\(id)','requestKind','\(kind)','prompt','CANARY prompt'),'item-\(id)',\(1000 + requests));
+            """)
+    }
+
+    func question(_ id: String, in thread: String = "w1", at offset: Int = 0) {
+        request(id, in: thread, kind: "user-input", type: "user_input_request", at: offset)
+    }
+
+    /// The user or T3 closes a request.
+    func close(_ id: String, _ status: String = "resolved") {
+        sql("""
+            UPDATE orchestration_v2_projection_runtime_requests SET status='\(status)',resolved_at='\(iso())',
+              payload_json=json_set(payload_json,'$.status','\(status)','$.resolvedAt','\(iso())') WHERE runtime_request_id='\(id)';
+            UPDATE orchestration_v2_projection_turn_items SET status='\(status == "resolved" ? "completed" : status)',updated_at='\(iso())'
+              WHERE turn_item_id='item-\(id)';
+            """)
+    }
+
+    /// Messages about an approval. No other message holds this word.
+    var alerts: [Sent] { sent.filter { $0.text.localizedCaseInsensitiveContains("approval") } }
 
     func run(_ thread: String, is status: String) {
         sql("UPDATE orchestration_v2_projection_runs SET status='\(status)' WHERE thread_id='\(thread)'")
@@ -157,7 +189,6 @@ extension World {
         w.git("add", "-A"); w.git("commit", "-qm", "start")
         w.sql("""
             ALTER TABLE orchestration_v2_projection_runs ADD COLUMN requested_at TEXT;
-            ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN payload_json TEXT DEFAULT '{}';
             ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN payload_json TEXT DEFAULT '{}';
             CREATE TABLE orchestration_v2_projection_checkpoints(thread_id TEXT, ordinal_within_scope INTEGER, app_run_ordinal INTEGER,
               status TEXT, captured_at TEXT, payload_json TEXT);
@@ -182,7 +213,7 @@ extension World {
         sql("""
             INSERT INTO orchestration_v2_projection_checkpoints VALUES('lead',\(ordinal - 1),\(ordinal > 1 ? "\(ordinal - 1)" : "NULL"),'ready','\(iso(offset))',
               '{"ref":"refs/t3/orchestration-v2/checkpoints/test/ordinal/\(ordinal - 1)"}');
-            INSERT INTO orchestration_v2_projection_turn_items VALUES('lead','lead-r\(ordinal)','user_message','completed','\(iso(offset))',
+            INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at,payload_json) VALUES('lead','lead-r\(ordinal)','user_message','completed','\(iso(offset))',
               '{"createdBy":"\(author)","inputIntent":"turn_start"}');
             """)
     }
@@ -192,7 +223,7 @@ extension World {
     }
 
     func edit(_ offset: Int, by thread: String = "w1") {
-        sql("INSERT INTO orchestration_v2_projection_turn_items VALUES('\(thread)','\(thread)-r1','file_change','completed','\(iso(offset))','{}')")
+        sql("INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at,payload_json) VALUES('\(thread)','\(thread)-r1','file_change','completed','\(iso(offset))','{}')")
     }
 
     func scan() async { await scan([row("", "lead", ["run": "lead-r\(turns)"]), row("", "w1")]) }
@@ -206,16 +237,27 @@ let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "che
 struct SteeringTests {
     static func main() async {
         setvbuf(stdout, nil, _IOLBF, 0)
+        if CommandLine.arguments.dropFirst().first == "approvals" {
+            await approvals()
+            await approvalSequences()
+            finish()
+        }
         await routes()
         await escalates()
         await repeats()
         await vetoes()
         await leads()
         await outcomes()
+        await approvals()
+        await approvalSequences()
         await pauses()
         await files()
         await scopes()
         for seed in seeds { await simulate(seed) }
+        finish()
+    }
+
+    static func finish() -> Never {
         print("\(checks) checks, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
     }
@@ -227,7 +269,7 @@ struct SteeringTests {
     /// A signal is due: only its request may be open.
     static func world(for code: String) -> World {
         let w = World()
-        if code == "waiting_input" { w.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('w1','pending')") }
+        if code == "waiting_input" { w.question("q1", at: -90) }
         if code == "reconcile" {
             w.sql("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='w1'")
             w.run("w1", is: "failed")
@@ -368,9 +410,9 @@ struct SteeringTests {
             ("cancelled run", "handoff", { $0.run("w1", is: "cancelled") }),
             ("interrupted worker", "repeat", { $0.item("w1", "run_interrupt_request", "completed") }),
             ("interrupted lead", "duplicate", { $0.item("lead", "run_interrupt_request", "completed") }),
-            ("open approval in the worker", "repeat", { $0.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('w1','pending')") }),
+            ("open request in the worker", "repeat", { $0.question("q1") }),
             ("open question in the worker", "repeat", { $0.item("w1", "user_input_request", "waiting", at: -90) }),
-            ("open approval in the lead", "duplicate", { $0.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('lead','pending')") }),
+            ("open approval in the lead", "duplicate", { $0.request("a1", in: "lead") }),
             ("user spoke to the worker", "repeat", { $0.say("w1", "stop") }),
             ("lead spoke to the worker", "repeat", { $0.say("w1", "stop", by: "agent", via: "mcp") }),
             ("user spoke to the lead", "duplicate", { $0.say("lead", "stop") }),
@@ -384,7 +426,7 @@ struct SteeringTests {
             ("the unstarted run shows work", "not_started", { $0.item("w1", "reasoning", "running") }),
             ("the command finished", "check_command", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'") }),
             ("the command finished", "handoff", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'") }),
-            ("the request was answered", "waiting_input", { $0.sql("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved'") }),
+            ("the request was answered", "waiting_input", { $0.close("q1") }),
             ("a follow-up run started", "reconcile", { $0.run("w1", is: "running") }),
             ("a command is still open", "reconcile", { $0.item("w1", "command_execution", "running", at: -90) }),
             ("a child still works", "reconcile", { $0.sql("INSERT INTO \(subagents) VALUES('w1','w9','running','x',NULL,'x',NULL)") }),
@@ -433,7 +475,8 @@ struct SteeringTests {
         let early: [[String: Any]] = [["code": "waiting_input", "approval_age": 59], ["code": "permissions", "approvals": 2],
                                       ["code": "check_command", "cpu": "active"], ["code": "quiet", "cpu": "active"], ["code": "unknown"], ["code": ""]]
         for change in early {
-            let code = change["code"] as! String, w = world(for: code)
+            let code = change["code"] as! String, w = code == "waiting_input" ? World() : world(for: code)
+            if code == "waiting_input" { w.question("q1", at: -59) }
             await w.scan([w.row(code, "w1", change)])
             expect(w.sent.isEmpty, "\(change)")
         }
@@ -508,6 +551,305 @@ struct SteeringTests {
         crash.clock += 15
         await crash.pass(3000) { [crash.row("duplicate")] }
         expect(crash.sent.count == 1 && crash.status() == "uncertain", "after a crash")
+    }
+
+    /// A scan row for a blocked worker. No model takes part, so it holds no judgment.
+    static func blocked(_ w: World, _ worker: String = "w1", age: Int = 0, _ extra: [String: Any] = [:]) -> [String: Any] {
+        w.row("waiting_input", worker, ["approval_age": age, "approvals": 1, "source": "rule", "judgment": [String: Any](), "checked": 0].merging(extra) { $1 })
+    }
+
+    static func approvals() async {
+        let times = { (w: World, start: Int) in w.alerts.map { $0.time - start } }
+        // Every kind of approval reaches the lead on the first sweep, then every 120 s for as long as it stays open.
+        var fixed: Set<String> = []
+        for kind in ["command", "file-change", "file-read", "mcp-elicitation"] {
+            let w = World(), start = w.clock
+            w.run("w1", is: "waiting")
+            w.request("CANARY-\(kind)", kind: kind)
+            await w.scan([blocked(w)])
+            // The scan's step and revision change while the same request waits.
+            await w.pass(960) { [blocked(w, age: w.clock - start, ["event": "e\(w.clock)", "revision": "v\(w.clock / 60)"])] }
+            expect(times(w, start) == Array(stride(from: 0, through: 960, by: 120)), "\(kind) approval: \(times(w, start))")
+            expect(w.sent.count == w.alerts.count && w.sent.allSatisfy { $0.thread == "lead" && $0.run == "lead-r1" }, "\(kind): only alerts to the lead")
+            expect(Set(w.sent.map(\.request)).count == w.sent.count, "each alert has its own ID")
+            expect(w.status() == "steered", w.advice())
+            let text = w.text()
+            expect(text.hasPrefix("[Lookout]\n") && text.contains("\nNext: ") && text.contains("Worker w1") && !text.contains("CANARY"), text)
+            expect(text.contains("Do not stop, retry or approve anything"), text)
+            fixed.formUnion(w.sent.map { $0.text.split(separator: "\n").filter { !$0.hasPrefix("- ") }.joined(separator: "\n") })
+            w.close("CANARY-\(kind)", kind == "command" ? "cancelled" : "resolved")
+            // The report can be older than the answer, so T3 decides.
+            let count = w.sent.count
+            await w.pass(600) { [blocked(w, age: 1000)] }
+            expect(w.sent.count == count, "\(kind): an answer ends the alerts")
+        }
+        expect(fixed.count == 1, "the instructions are fixed: \(fixed)")
+        // The wording is free. Its meaning is not: act now within existing access, or replace the worker, and leave the decision and the user alone.
+        let guidance = fixed.first?.lowercased() ?? ""
+        for part in ["now", "already have", "without this approval", "replace it safely", "do not ask the user", "do not approve", "plain words"] {
+            expect(guidance.contains(part), "the instructions lack '\(part)': \(guidance)")
+        }
+
+        // Another request in the same run is new, even right after the last alert.
+        for status in ["resolved", "cancelled"] {
+            let w = World(), start = w.clock
+            w.request("a1")
+            await w.scan([blocked(w)])
+            w.clock += 15
+            w.close("a1", status); w.request("a2")
+            await w.scan([blocked(w)])
+            await w.pass(240) { [blocked(w, age: w.clock - start - 15)] }
+            expect(times(w, start) == [0, 15, 135, 255], "replaced after \(status): \(times(w, start))")
+        }
+
+        // A result with open commands hides the request behind another code.
+        var w = World(), start = w.clock
+        w.request("a1")
+        await w.scan([blocked(w, age: 0, ["code": "handoff", "signal": "handoff"])])
+        await w.pass(240) { [blocked(w, age: w.clock - start, ["code": "handoff", "signal": "handoff"])] }
+        expect(times(w, start) == [0, 120, 240], "approval behind a handoff: \(times(w, start))")
+
+        // A recent ordinary message to the lead does not delay an alert. The ordinary cooldown still holds other messages.
+        w = World(); start = w.clock
+        await w.scan([w.row("duplicate", "w2")])
+        w.clock += 15
+        w.request("a1")
+        await w.scan([blocked(w), w.row("permissions", "w3")])
+        expect(w.sent.count == 2 && times(w, start) == [15], "alert during the cooldown: \(w.sent)")
+
+        // Two workers share one message. A later worker does not wait for the first one's interval.
+        w = World(); start = w.clock
+        w.request("a1"); w.request("a2", in: "w2")
+        await w.scan([blocked(w), blocked(w, "w2")])
+        expect(w.sent.count == 1 && w.text().contains("Worker w1") && w.text().contains("Worker w2"), "one message for two workers: \(w.sent)")
+        w.clock += 30
+        w.request("a3", in: "w3")
+        await w.scan([blocked(w, age: 30), blocked(w, "w2", age: 30), blocked(w, "w3")])
+        expect(w.alerts.count == 2 && w.text(1).contains("Worker w3"), "a third worker: \(w.sent)")
+        expect(!w.text(1).contains("Worker w1") && !w.text(1).contains("Worker w2"), "a new request does not repeat the others early")
+        await w.pass(120) { [blocked(w, age: w.clock - start), blocked(w, "w2", age: w.clock - start), blocked(w, "w3", age: w.clock - start - 30)] }
+        expect(times(w, start) == [0, 30, 120, 150], "each request has its own interval: \(times(w, start))")
+        expect(w.text(2).contains("Worker w1") && w.text(2).contains("Worker w2") && !w.text(2).contains("Worker w3") && w.text(3).contains("Worker w3"), "\(w.sent)")
+
+        // One request, one alert, unless the send certainly failed.
+        for answer in ["uncertain", "surprise"] {
+            let w = World(), start = w.clock
+            w.answer = answer
+            w.request("a1")
+            await w.scan([blocked(w)])
+            w.answer = "steered"
+            await w.pass(1500) { [blocked(w, age: w.clock - start)] }
+            expect(times(w, start) == [0] && w.sent.count == 1 && w.status() == "uncertain", "\(answer) send: \(times(w, start))")
+            w.close("a1"); w.clock += 15; w.request("a2")
+            await w.scan([blocked(w)])
+            expect(w.alerts.count == 2, "a new request after an \(answer) send")
+        }
+        for answer in ["unavailable", "refused"] {
+            let w = World(), start = w.clock
+            w.answer = answer
+            w.request("a1")
+            await w.scan([blocked(w)])
+            await w.pass(1500) { [blocked(w, age: w.clock - start)] }
+            expect(times(w, start) == [0, 120, 240] && w.sent.count == 3, "\(answer): \(times(w, start))")
+        }
+        // Three failures in a row end the series. A delivered alert between them starts the count again.
+        w = World(); start = w.clock
+        w.request("a1")
+        var answers = ["refused", "refused", "steered", "unavailable", "refused", "unavailable"]
+        w.answer = answers[0]
+        w.duringSend = { [unowned w] in w.answer = answers.isEmpty ? "steered" : answers.removeFirst() }
+        await w.scan([blocked(w)])
+        await w.pass(1500) { [blocked(w, age: w.clock - start)] }
+        expect(times(w, start) == [0, 120, 240, 360, 480, 600], "failures after a delivery: \(times(w, start))")
+        w.duringSend = {}
+        // An unconfirmed repeat ends the series too, and so does a crash during a send.
+        w = World(); start = w.clock
+        w.request("a1")
+        await w.scan([blocked(w)])
+        w.answer = "uncertain"
+        await w.pass(120) { [blocked(w, age: w.clock - start)] }
+        w.answer = "steered"
+        await w.pass(900) { [blocked(w, age: w.clock - start)] }
+        expect(times(w, start) == [0, 120], "unconfirmed repeat: \(times(w, start))")
+        let crash = World()
+        var saved = Data()
+        crash.duringSend = { saved = try! Data(contentsOf: crash.state) }
+        crash.request("a1")
+        await crash.scan([blocked(crash)])
+        if !saved.isEmpty { try! saved.write(to: crash.state) }
+        await crash.pass(900) { [blocked(crash, age: 900)] }
+        expect(crash.alerts.count == 1 && crash.status() == "uncertain", "after a crash: \(crash.alerts.count)")
+
+        // An idle lead is woken. Sleep brings one alert, not one for each missed interval.
+        w = World(); start = w.clock
+        w.run("lead", is: "completed"); w.answer = "notified"
+        w.request("a1")
+        await w.scan([blocked(w)])
+        w.clock += 7200
+        await w.scan([blocked(w, age: 7200)])
+        await w.pass(105) { [blocked(w, age: 7300)] }
+        expect(times(w, start) == [0, 7200] && w.sent.allSatisfy { $0.run == nil }, "idle lead and sleep: \(w.sent)")
+
+        // An unconfirmed alert stays the last one for its request, even after more than a day asleep.
+        for missing in [false, true] {
+            let w = World(), start = w.clock
+            w.answer = "uncertain"
+            w.request("a1")
+            await w.scan([blocked(w)])
+            w.answer = "steered"
+            w.clock += 100_000
+            // A scan can also miss the worker for a while.
+            if missing { await w.scan([]); w.clock += 15 }
+            await w.scan([blocked(w, age: 100_000)])
+            await w.pass(240) { [blocked(w, age: 100_000)] }
+            expect(times(w, start) == [0], "a day after an unconfirmed alert, scan missed the worker \(missing): \(times(w, start))")
+        }
+
+        // One worker with two open approvals gets one line. A question beside an approval still gets its own single message.
+        w = World(); start = w.clock
+        w.request("a1"); w.request("a2", kind: "file-change"); w.question("q1")
+        await w.scan([blocked(w)])
+        expect(w.sent.count == 1 && w.text().components(separatedBy: "Worker w1").count == 2, "two approvals in one worker: \(w.sent)")
+        await w.pass(480) { [blocked(w, age: w.clock - start)] }
+        expect(times(w, start) == [0, 120, 240, 360, 480], "both approvals stay on one interval: \(times(w, start))")
+        expect(w.sent.filter { !w.alerts.contains($0) }.map { $0.time - start } == [60], "a question beside approvals")
+
+        // A long approval must not silence other signals to the same lead.
+        w = World(); start = w.clock
+        w.request("a1")
+        await w.scan([blocked(w)])
+        await w.pass(300) { [blocked(w, age: w.clock - start), w.row("duplicate", "w2")] }
+        expect(w.sent.count - w.alerts.count == 1 && times(w, start) == [0, 120, 240], "another signal during an approval: \(w.sent)")
+
+        // A nested worker's own lead hears about it, not the top lead.
+        w = World()
+        w.thread("mid", under: "lead"); w.thread("leaf", under: "mid")
+        w.request("a1", in: "leaf")
+        await w.scan([blocked(w, "leaf", age: 0, ["parent": "mid"])])
+        expect(w.alerts.map(\.thread) == ["mid"], "nested worker: \(w.sent)")
+
+        // The other safeguards still apply.
+        let vetoes: [(note: String, change: (World) -> Void)] = [
+            ("the lead has its own request", { $0.request("b1", in: "lead") }),
+            ("the lead was interrupted", { $0.item("lead", "run_interrupt_request", "completed") }),
+            ("the worker was interrupted", { $0.item("w1", "run_interrupt_request", "completed") }),
+            ("the worker's run ended", { $0.run("w1", is: "completed") }),
+            ("a newer run", { $0.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('w1-r2','w1',2,'running')") }),
+            ("the task was cancelled", { $0.task("w1", is: "interrupted", "disposed") }),
+            ("the user just spoke to the lead", { $0.say("lead", "wait") }),
+            ("the lead is starting", { $0.run("lead", is: "starting") }),
+            ("an archived worker", { $0.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='w1'") }),
+        ]
+        for (note, change) in vetoes {
+            let w = World()
+            w.request("a1")
+            change(w)
+            await w.scan([blocked(w, age: 90)])
+            expect(w.sent.isEmpty && w.status() == "held", "\(note): \(w.advice())")
+        }
+        // T3 closed the approval, but its item or an old scan still shows it. No alert and no general message goes out.
+        for (note, change) in [("the item is still waiting", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET status='waiting' WHERE turn_item_id='item-a1'") }),
+                               ("the scan is old", { _ in })] as [(String, (World) -> Void)] {
+            for alerted in [false, true] {
+                let w = World()
+                w.request("a1")
+                if alerted { await w.scan([blocked(w)]) }
+                w.clock += 150
+                w.close("a1"); change(w)
+                let count = w.sent.count
+                await w.scan([blocked(w, age: 150)])
+                await w.pass(300) { [blocked(w, age: 300)] }
+                expect(w.sent.count == count, "stale approval, \(note), alerted \(alerted): \(w.text(count))")
+            }
+        }
+        w = World()
+        w.request("a1", in: "lead")
+        await w.scan([blocked(w, "lead", age: 90)])
+        expect(w.sent.isEmpty, "a top-level thread's approval is for the user")
+
+        // A question waits 60 s and gets one message, whatever happened to an approval before it.
+        for earlier in [false, true] {
+            let w = World()
+            if earlier {
+                w.request("a1")
+                await w.scan([blocked(w)])
+                w.close("a1"); w.clock += 120
+            }
+            let start = w.clock, count = w.sent.count
+            w.question("q1")
+            await w.scan([blocked(w)])
+            await w.pass(1800) { [blocked(w, age: w.clock - start)] }
+            expect(w.sent.dropFirst(count).map { $0.time - start } == [60], "a question, earlier approval \(earlier): \(w.sent.dropFirst(count).map { $0.time - start })")
+            w.close("q1"); w.clock += 15; w.request("a2")
+            let alerts = w.alerts.count
+            await w.scan([blocked(w)])
+            expect(w.alerts.count == alerts + 1, "an approval after a question, earlier approval \(earlier)")
+        }
+    }
+
+    /// Every sequence of five steps, 60 s apart, against a model that knows only the requirements.
+    static func approvalSequences() async {
+        enum Step: String, CaseIterable { case wait, close, replace, busyLead, unconfirmed }
+        let steps = Step.allCases, length = 5, shards = 4
+        var total = 1
+        for _ in 0..<length { total *= steps.count }
+        let count = total
+        // Each shard has its own database and folder, so the shards share nothing.
+        let wrong = await withTaskGroup(of: [String].self) { group in
+            for shard in 0..<shards {
+                group.addTask {
+                    var wrong: [String] = []
+                    let w = World()
+                    defer { try? FileManager.default.removeItem(at: w.folder) }
+                    for number in stride(from: shard, to: count, by: shards) {
+                        if let note = await sequence(number, w) { wrong.append(note) }
+                    }
+                    return wrong
+                }
+            }
+            return await group.reduce(into: []) { $0 += $1 }
+        }
+        for note in wrong.sorted().prefix(3) { print("  \(note)") }
+        expect(wrong.isEmpty, "\(wrong.count) wrong approval sequences")
+
+        /// What went wrong, or nil.
+        @Sendable func sequence(_ number: Int, _ w: World) async -> String? {
+            var path: [Step] = [], rest = number
+            for _ in 0..<length { path.append(steps[rest % steps.count]); rest /= steps.count }
+
+            // The requirements alone say when an alert is due.
+            var open = true, last: Int?, confirmed = true, expected: [Int] = []
+            for (index, step) in path.enumerated() {
+                if step == .close {
+                    if !open { return nil }  // The same as waiting.
+                    open = false
+                }
+                if step == .replace { open = true; last = nil; confirmed = true }
+                let time = index * 60, due = open && confirmed && (last.map { time - $0 >= 120 } ?? true)
+                if step == .unconfirmed, !due { return nil }  // The same as waiting: nothing goes out.
+                if due { expected.append(time); last = time; confirmed = step != .unconfirmed }
+            }
+
+            // A new database for each sequence costs more than the checks do.
+            try? FileManager.default.removeItem(at: w.state)
+            w.sent = []
+            w.sql("DELETE FROM orchestration_v2_projection_runtime_requests; DELETE FROM orchestration_v2_projection_turn_items WHERE type='approval_request'")
+            w.clock += 1000
+            let start = w.clock
+            var id = 1, opened = start
+            w.request("a1")
+            for step in path {
+                if step == .close || step == .replace { w.close("a\(id)") }
+                if step == .replace { id += 1; opened = w.clock; w.request("a\(id)") }
+                w.answer = step == .unconfirmed ? "uncertain" : "steered"
+                var rows = [blocked(w, age: w.clock - opened, ["event": "e\(w.clock)"])]
+                if step == .busyLead { rows.append(w.row("duplicate", "w2")) }
+                await w.scan(rows)
+                w.clock += 60
+            }
+            let got = w.alerts.map { $0.time - start }
+            return got == expected ? nil : "sequence \(path.map(\.rawValue)): alerts at \(got), not \(expected)"
+        }
     }
 
     static func pauses() async {
@@ -587,7 +929,6 @@ struct SteeringTests {
     }
 
     static func scopes() async {
-        let requests = "orchestration_v2_projection_runtime_requests"
         let cases: [(note: String, files: Int, lines: Int, rounds: Int, tells: String?, change: (World) -> Void)] = [
             ("at every limit", 15, 500, 4, nil, { _ in }),
             ("files", 16, 16, 0, "16 files", { _ in }),
@@ -645,10 +986,10 @@ struct SteeringTests {
         }
         // An open request delays the message. Then it goes out once, even after more work, until the user starts a turn.
         let w = World.scoped(files: 16)
-        w.sql("INSERT INTO \(requests) VALUES('lead','pending')")
+        w.request("b1", in: "lead")
         await w.scan()
         expect(w.sent.isEmpty, "scope waits for the open request")
-        w.sql("DELETE FROM \(requests)")
+        w.close("b1")
         for minute in 0..<12 {
             w.clock += 60
             if minute == 5 { w.write("more", 600) }
@@ -708,8 +1049,8 @@ struct SteeringTests {
                 if dice == 3 { event += 1 }
                 w.run(thread, is: stopped.contains(thread) ? "interrupted" : idle.contains(thread) ? "completed" : "running")
             }
-            w.sql("DELETE FROM orchestration_v2_projection_runtime_requests")
-            for thread in pending { w.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('\(thread)','pending')") }
+            w.sql("DELETE FROM orchestration_v2_projection_runtime_requests; DELETE FROM orchestration_v2_projection_turn_items WHERE type='user_input_request'")
+            for thread in pending { w.question("q-\(thread)", in: thread, at: -90) }
             w.answer = ["steered", "steered", "steered", "uncertain", "unavailable", "refused"].randomElement(using: &random)!
             var codes: [String: String] = [:]
             for thread in threads { codes[thread] = Bool.random(using: &random) ? (leadFirst + workerFirst).randomElement(using: &random)! : "" }
