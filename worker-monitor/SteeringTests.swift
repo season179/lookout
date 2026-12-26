@@ -1,0 +1,746 @@
+import Foundation
+import SQLite3
+
+// Synthetic tests of the delivery policy. A fake sender records messages. No T3 server, login or real database.
+
+var failures = 0, checks = 0
+func expect(_ ok: Bool, _ note: String = "", line: Int = #line) {
+    checks += 1
+    if !ok { failures += 1; print("FAIL line \(line): \(note)") }
+}
+
+struct Sent: Equatable { let thread: String, run: String?, text: String, request: String, time: Int }
+
+/// A synthetic T3 database, a scan report and a clock.
+final class World {
+    let folder = FileManager.default.temporaryDirectory.appending(path: "steering-\(UUID().uuidString)")
+    var clock = 1_800_000_000
+    var sent: [Sent] = []
+    var answer = "steered"
+    var duringSend: () -> Void = {}
+    private var db: OpaquePointer?
+
+    init() {
+        try! FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        sqlite3_open(database, &db)
+        sql("""
+            PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
+            CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, payload_json TEXT DEFAULT '{}');
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT);
+            CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT, status TEXT);
+            CREATE TABLE orchestration_v2_projection_messages(thread_id TEXT, role TEXT, created_at TEXT, payload_json TEXT);
+            CREATE TABLE orchestration_v2_projection_subagents(thread_id TEXT, child_thread_id TEXT, status TEXT, started_at TEXT,
+              completed_at TEXT, updated_at TEXT, completion_delivery_state TEXT);
+            """)
+        thread("lead")
+        for worker in ["w1", "w2", "w3"] { thread(worker, under: "lead") }
+    }
+
+    deinit { sqlite3_close(db); try? FileManager.default.removeItem(at: folder) }
+
+    var database: String { folder.appending(path: "t3.sqlite").path }
+    var latest: URL { folder.appending(path: "latest.json") }
+    var state: URL { folder.appending(path: "steering.json") }
+    var saved: State { try! JSONDecoder().decode(State.self, from: Data(contentsOf: state)) }
+    var report: [[String: Any]] { try! JSONSerialization.jsonObject(with: Data(contentsOf: latest)) as! [[String: Any]] }
+    /// Empty when there is no such message, so that a missing send fails a check instead of the process.
+    func text(_ index: Int = 0) -> String { sent.indices.contains(index) ? sent[index].text : "" }
+    func status(_ index: Int = 0) -> String { report[index]["delivery"] as? String ?? "missing" }
+    func advice(_ index: Int = 0) -> String { report[index]["advice"] as! String }
+
+    func sql(_ text: String) {
+        let result = sqlite3_exec(db, text, nil, nil, nil)
+        precondition(result == SQLITE_OK, String(cString: sqlite3_errmsg(db)))
+    }
+
+    func iso(_ offset: Int = 0) -> String {
+        let format = ISO8601DateFormatter()
+        format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return format.string(from: Date(timeIntervalSince1970: TimeInterval(clock + offset)))
+    }
+
+    /// A thread with one running run, one old open command and, for a worker, an active task.
+    func thread(_ id: String, under lead: String? = nil, root: String = "lead") {
+        let lineage = lead.map { #"{"lineage":{"parentThreadId":"\#($0)","relationshipToParent":"subagent","rootThreadId":"\#(root)"}}"# } ?? #"{"lineage":{"parentThreadId":null}}"#
+        sql("""
+            INSERT INTO orchestration_v2_projection_threads VALUES('\(id)',NULL,NULL,'\(lineage)');
+            INSERT INTO orchestration_v2_projection_runs VALUES('\(id)-r1','\(id)',1,'running','{"startedAt":"\(iso(-1000))"}');
+            """)
+        item(id, "command_execution", "running", at: -900)
+        if let lead {
+            sql("INSERT INTO orchestration_v2_projection_subagents VALUES('\(lead)','\(id)','running','\(iso(-1000))',NULL,'\(iso(-1000))',NULL)")
+        }
+    }
+
+    func item(_ thread: String, _ type: String, _ status: String, at offset: Int = 0) {
+        sql("INSERT INTO orchestration_v2_projection_turn_items VALUES('\(thread)','\(thread)-r1','\(type)','\(status)','\(iso(offset))')")
+    }
+
+    func say(_ thread: String, _ text: String, by author: String = "user", via source: String = "web", at offset: Int = 0) {
+        sql("""
+            INSERT INTO orchestration_v2_projection_messages VALUES('\(thread)','user','\(iso(offset))',
+              json_object('createdBy','\(author)','creationSource','\(source)','text','\(text)'))
+            """)
+    }
+
+    func run(_ thread: String, is status: String) {
+        sql("UPDATE orchestration_v2_projection_runs SET status='\(status)' WHERE thread_id='\(thread)'")
+    }
+
+    func task(_ worker: String, is status: String, _ delivery: String) {
+        sql("""
+            UPDATE orchestration_v2_projection_subagents SET status='\(status)',completed_at='\(iso(-60))',
+              completion_delivery_state='\(delivery)' WHERE child_thread_id='\(worker)'
+            """)
+    }
+
+    /// A report row for a signal that is due. Its title, advice and unknown text must never reach a message.
+    func row(_ code: String, _ thread: String = "w1", _ extra: [String: Any] = [:]) -> [String: Any] {
+        let judged = ["risk", "delegation", "review_scope", "enough", "scope", "overbuild", "investigate"].contains(code)
+        var row: [String: Any] = [
+            "id": thread, "parent": thread.hasPrefix("lead") ? "" : "lead", "run": "\(thread)-r1", "name": "CANARY title", "code": code,
+            "advice": "CANARY advice.", "quiet": 400 + (Int(thread.suffix(1)) ?? 0) * 60, "pending": 1, "signal": judged ? "" : code,
+            "observed": clock, "checked": clock - 30, "event": "e1", "revision": "v1", "approval_age": 90, "approvals": 3,
+            "command_elapsed": 900, "baseline": 200, "cpu": "CANARY cpu", "source": "drex", "future": 0.1,
+            "judgment": ["progress": "CANARY model", "seconds": 45, "confidence": 0.9]]
+        row.merge(extra) { $1 }
+        return row
+    }
+
+    /// One scan and one delivery in a fresh process, as launchd would run them.
+    func scan(_ rows: [[String: Any]]) async {
+        try! JSONSerialization.data(withJSONObject: rows).write(to: latest)
+        do { try await deliver() } catch { expect(false, "delivery threw \(error)") }
+    }
+
+    func deliver() async throws {
+        try await Steering(folder: folder, database: database, now: { self.clock }, send: { thread, run, text, request in
+            self.sent.append(Sent(thread: thread, run: run, text: text, request: request, time: self.clock))
+            self.duringSend()
+            return self.answer
+        }).deliver()
+    }
+
+    /// Repeats a scan every 15 seconds.
+    func pass(_ seconds: Int, _ rows: () -> [[String: Any]]) async {
+        for _ in 0..<(seconds / 15) { clock += 15; await scan(rows()) }
+    }
+}
+
+/// Threads that share a real Git worktree, with the tables that a scope check reads.
+extension World {
+    var repo: URL { folder.appending(path: "repo") }
+
+    func git(_ args: String...) {
+        let process = Process()
+        process.executableURL = URL(filePath: "/usr/bin/git")
+        process.currentDirectoryURL = repo
+        process.arguments = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"] + args
+        try! process.run()
+        process.waitUntilExit()
+        precondition(process.terminationStatus == 0, "git \(args)")
+    }
+
+    func write(_ name: String, _ lines: Int = 1) {
+        try! Data(String(repeating: "new\n", count: lines).utf8).write(to: repo.appending(path: name))
+    }
+
+    /// The checkpoint also holds a file that Git does not track, as T3 records it. The user's turn began 800 s ago.
+    static func scoped(files: Int = 0, lines: Int = 0, rounds: Int = 0) -> World {
+        let w = World()
+        try! FileManager.default.createDirectory(at: w.repo, withIntermediateDirectories: true)
+        w.git("init", "-q")
+        try! Data("ignored*\n".utf8).write(to: w.repo.appending(path: ".gitignore"))
+        try! Data(String(repeating: "old\n", count: 10).utf8).write(to: w.repo.appending(path: "kept"))
+        w.write("untracked before", 600)
+        w.git("add", "-A"); w.git("commit", "-qm", "start")
+        w.sql("""
+            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN requested_at TEXT;
+            ALTER TABLE orchestration_v2_projection_turn_items ADD COLUMN payload_json TEXT DEFAULT '{}';
+            ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN payload_json TEXT DEFAULT '{}';
+            CREATE TABLE orchestration_v2_projection_checkpoints(thread_id TEXT, ordinal_within_scope INTEGER, app_run_ordinal INTEGER,
+              status TEXT, captured_at TEXT, payload_json TEXT);
+            UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath','\(w.repo.path)','$.projectId','p','$.lineage.rootThreadId','lead');
+            UPDATE orchestration_v2_projection_runs SET requested_at='\(w.iso(-800))',payload_json=json_set(payload_json,'$.startedAt','\(w.iso(-800))');
+            UPDATE orchestration_v2_projection_subagents SET started_at='\(w.iso(-790))';
+            """)
+        w.turn(1, at: -800)
+        w.git("rm", "-q", "--cached", "untracked before"); w.git("commit", "-qm", "untrack")
+        for index in 0..<files { w.write("CANARY \(index)", index == 0 ? max(1, lines - files + 1) : 1) }
+        for round in 0..<rounds { w.review(-700 + round * 100); w.edit(-640 + round * 100) }
+        return w
+    }
+
+    /// A turn of the lead and the checkpoint before it. T3 gives the first one the same time as the turn.
+    func turn(_ ordinal: Int, by author: String = "user", at offset: Int = 0) {
+        git("update-ref", "refs/t3/orchestration-v2/checkpoints/test/ordinal/\(ordinal - 1)", "HEAD")
+        if ordinal > 1 {
+            run("lead", is: "completed")
+            sql("INSERT INTO orchestration_v2_projection_runs VALUES('lead-r\(ordinal)','lead',\(ordinal),'running','{\"startedAt\":\"\(iso(offset))\"}','\(iso(offset))')")
+        }
+        sql("""
+            INSERT INTO orchestration_v2_projection_checkpoints VALUES('lead',\(ordinal - 1),\(ordinal > 1 ? "\(ordinal - 1)" : "NULL"),'ready','\(iso(offset))',
+              '{"ref":"refs/t3/orchestration-v2/checkpoints/test/ordinal/\(ordinal - 1)"}');
+            INSERT INTO orchestration_v2_projection_turn_items VALUES('lead','lead-r\(ordinal)','user_message','completed','\(iso(offset))',
+              '{"createdBy":"\(author)","inputIntent":"turn_start"}');
+            """)
+    }
+
+    func review(_ offset: Int, _ prompt: String = "Act as the review sub-agent for this task. Read the diff.", is status: String = "completed") {
+        sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','r\(offset)','\(status)','\(iso(offset))','\(iso(offset + 30))','\(iso(offset + 30))','acknowledged','{\"prompt\":\"\(prompt)\"}')")
+    }
+
+    func edit(_ offset: Int, by thread: String = "w1") {
+        sql("INSERT INTO orchestration_v2_projection_turn_items VALUES('\(thread)','\(thread)-r1','file_change','completed','\(iso(offset))','{}')")
+    }
+
+    func scan() async { await scan([row("", "lead", ["run": "lead-r\(turns)"]), row("", "w1")]) }
+    private var turns: Int { (try? FileManager.default.contentsOfDirectory(atPath: repo.path + "/.git/refs/t3/orchestration-v2/checkpoints/test/ordinal").count) ?? 1 }
+}
+
+let leadFirst = ["waiting_input", "handoff", "reconcile", "quota", "not_started", "permissions", "duplicate", "risk", "delegation", "review_scope"]
+let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "check_command", "slow", "quiet"]
+
+@main
+struct SteeringTests {
+    static func main() async {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        await routes()
+        await escalates()
+        await repeats()
+        await vetoes()
+        await leads()
+        await outcomes()
+        await pauses()
+        await files()
+        await scopes()
+        for seed in seeds { await simulate(seed) }
+        print("\(checks) checks, \(failures) failed")
+        exit(failures == 0 ? 0 : 1)
+    }
+
+    static var seeds: [UInt64] {
+        CommandLine.arguments.dropFirst().first.flatMap(UInt64.init).map { [$0] } ?? Array(1...16)
+    }
+
+    /// A signal is due: only its request may be open.
+    static func world(for code: String) -> World {
+        let w = World()
+        if code == "waiting_input" { w.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('w1','pending')") }
+        if code == "reconcile" {
+            w.sql("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='w1'")
+            w.run("w1", is: "failed")
+        }
+        if code == "quota" || code == "not_started" {
+            w.run("w1", is: "starting")
+            w.sql("UPDATE orchestration_v2_projection_runs SET payload_json='{\"startedAt\":null}' WHERE thread_id='w1'")
+        }
+        return w
+    }
+
+    static func routes() async {
+        expect(Set(rules.map(\.code)) == Set(leadFirst + workerFirst), "every code has one rule")
+        for code in leadFirst + workerFirst {
+            let w = world(for: code), target = leadFirst.contains(code) ? "lead" : "w1"
+            await w.scan([w.row(code)])
+            expect(w.sent.map(\.thread) == [target] && w.sent.first?.run == "\(target)-r1", "\(code) goes to \(target)")
+            expect(w.status() == "steered", code)
+            guard let text = w.sent.first?.text else { continue }
+            expect(text.hasPrefix("[Lookout]\n") && text.contains("\nNext: ") && !text.contains("CANARY"), text)
+            expect(text.contains(target == "w1" ? "- This run: " : "- Worker w1: "), text)
+        }
+        // A lead without a parent hears about its own work, unless only a person or its own lead could act.
+        for code in leadFirst + workerFirst {
+            let w = World(), alone = ["waiting_input", "handoff", "reconcile", "quota", "not_started"].contains(code)
+            w.sql("DELETE FROM orchestration_v2_projection_subagents")
+            await w.scan([w.row(code, "lead")])
+            expect(w.sent.map(\.thread) == (alone ? [] : ["lead"]), "\(code) in a lead")
+            expect(w.status() == (alone ? "held" : "steered"), code)
+        }
+        let w = World()
+        await w.scan([w.row("slow", "w1", ["cpu": "active", "command_elapsed": 3725, "quiet": 130])])
+        expect(w.text(0).contains("no visible activity for 2m 10s, 1 open command, running for 1h 2m, similar runs take about 3m 20s, the process is using CPU."), w.text(0))
+        let asks = World()
+        await asks.scan([asks.row("permissions")])
+        expect(asks.text().contains("3 permission requests in the last 10 minutes."), asks.text())
+        let lead = "thread:delegated-task:command%3Amcp%3A00000000-0000-4000-8000-000000000001%3Adelegate-task%3A01234567-89ab-4cde-8f01-23456789abcd"
+        expect(shortID(lead) == "01234567" && shortID("a\nb;$(x) é") == "abx" && shortID("é") == "unknown", "short IDs")
+    }
+
+    static func escalates() async {
+        for code in workerFirst {
+            let w = World()
+            await w.scan([w.row(code)])
+            await w.pass(105) { [w.row(code)] }
+            expect(w.sent.count == 1, "\(code) waits for the worker")
+            await w.pass(15) { [w.row(code)] }
+            expect(w.sent.map(\.thread) == ["w1", "lead"], "\(code) reaches the lead after 120 s")
+            expect(w.text(w.sent.count - 1).contains("messaged this worker 2m 0s ago"), w.text(w.sent.count - 1))
+            await w.pass(1200) { [w.row(code)] }
+            expect(w.sent.count == 2, "\(code) ends there")
+        }
+        // Progress restarts the wait. A scan without an activity marker cannot prove that nothing happened.
+        let w = World()
+        await w.scan([w.row("repeat")])
+        for step in 1...20 { await w.pass(60) { [w.row("repeat", "w1", ["event": "step \(step)"])] } }
+        expect(w.sent.count == 1, "progress prevents escalation")
+        await w.pass(120) { [w.row("repeat", "w1", ["event": "step 20"])] }
+        expect(w.sent.count == 2, "progress stopped")
+        // More output from the same command is not a new step for work that should stop. For silence, it is progress.
+        for code in workerFirst {
+            let w = World(), extra = ["enough", "scope", "overbuild", "investigate"].contains(code)
+            let output = { [w.row(code, "w1", ["event": "command_execution:7:active@\(w.iso())"])] }
+            await w.scan(output())
+            await w.pass(105, output)
+            expect(w.sent.count == 1, "\(code) with output waits for the worker")
+            await w.pass(495, output)
+            expect(w.sent.map(\.thread) == (extra ? ["w1", "lead"] : ["w1"]), "\(code) with output: \(w.sent.map(\.thread))")
+        }
+        for next in ["command_execution:7:completed@x", "command_execution:8:active@x", "assistant_message:8:active"] {
+            let w = World()
+            await w.scan([w.row("overbuild", "w1", ["event": "command_execution:7:active@a"])])
+            await w.pass(105) { [w.row("overbuild", "w1", ["event": "command_execution:7:active@\(w.iso())"])] }
+            await w.pass(105) { [w.row("overbuild", "w1", ["event": next])] }
+            expect(w.sent.count == 1, "\(next) is a new step")
+        }
+        let unmarked = World()
+        await unmarked.scan([unmarked.row("repeat", "w1", ["event": ""])])
+        await unmarked.pass(600) { [unmarked.row("repeat", "w1", ["event": ""])] }
+        expect(unmarked.sent.count == 1, "no marker, no escalation")
+    }
+
+    static func repeats() async {
+        // Related codes, new assessments and new processes are still one issue.
+        var w = World()
+        for (step, code) in ["quiet", "check_command", "slow", "investigate"].enumerated() {
+            // Progress every minute rules out escalation, and the cooldown has passed by the second code.
+            for half in ["a", "b"] { await w.pass(60) { [w.row(code, "w1", ["checked": w.clock, "event": "\(step)\(half)"])] } }
+        }
+        expect(w.sent.count == 1, "one issue, one message")
+
+        w = World()
+        await w.scan([w.row("duplicate")])
+        await w.pass(585) { [w.row("duplicate", "w1", ["revision": "v2"])] }
+        expect(w.sent.count == 1, "new direction does not repeat a message within 10 minutes")
+        await w.pass(15) { [w.row("duplicate", "w1", ["revision": "v2"])] }
+        expect(w.sent.count == 2, "new direction, then the same issue again")
+
+        w = World()
+        await w.scan([w.row("duplicate")])
+        await w.pass(600) { [w.row("")] }
+        await w.scan([w.row("duplicate")])
+        expect(w.sent.count == 1, "the signal flickered without new work")
+        await w.pass(60) { [w.row("")] }
+        await w.scan([w.row("duplicate", "w1", ["event": "e2"])])
+        expect(w.sent.count == 2, "a cleared issue came back after new work")
+
+        // Two workers with one problem make one message. A second problem waits for the cooldown.
+        w = World()
+        let rows = { [w.row("duplicate", "w1"), w.row("duplicate", "w2"), w.row("permissions", "w3")] }
+        await w.scan(rows())
+        expect(w.sent.count == 1 && w.text(0).contains("w3") && w.status(0) == "held", "most urgent first")
+        await w.pass(105, rows)
+        expect(w.sent.count == 1, "cooldown")
+        await w.pass(15, rows)
+        expect(w.sent.count == 2 && w.text(1).contains("Worker w1") && w.text(1).contains("Worker w2"), "grouped")
+        await w.pass(900, rows)
+        expect(w.sent.count == 2, "each worker counts as informed")
+
+        // A lead that shares the problem with its worker reads about both at once.
+        w = World()
+        let pair = { [w.row("duplicate", "lead"), w.row("duplicate", "w1")] }
+        await w.scan(pair())
+        await w.pass(900, pair)
+        expect(w.sent.count == 1 && w.text().contains("- This run: ") && w.text().contains("- Worker w1: "), "\(w.sent)")
+        expect(w.status(0) == "steered" && w.status(1) == "steered", "both rows show the delivery")
+    }
+
+    static func vetoes() async {
+        typealias Case = (note: String, code: String, change: (World) -> Void)
+        let subagents = "orchestration_v2_projection_subagents", runs = "orchestration_v2_projection_runs(run_id,thread_id,ordinal,status)", threads = "orchestration_v2_projection_threads"
+        let cases: [Case] = [
+            ("archived worker", "repeat", { $0.sql("UPDATE \(threads) SET archived_at='x' WHERE thread_id='w1'") }),
+            ("deleted lead", "duplicate", { $0.sql("UPDATE \(threads) SET deleted_at='x' WHERE thread_id='lead'") }),
+            ("another parent", "repeat", { $0.sql("UPDATE \(threads) SET payload_json=replace(payload_json,'lead','other') WHERE thread_id='w1'") }),
+            ("newer run", "repeat", { $0.sql("INSERT INTO \(runs) VALUES('w1-r2','w1',2,'running')") }),
+            ("ended run", "repeat", { $0.run("w1", is: "completed") }),
+            ("cancelled run", "handoff", { $0.run("w1", is: "cancelled") }),
+            ("interrupted worker", "repeat", { $0.item("w1", "run_interrupt_request", "completed") }),
+            ("interrupted lead", "duplicate", { $0.item("lead", "run_interrupt_request", "completed") }),
+            ("open approval in the worker", "repeat", { $0.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('w1','pending')") }),
+            ("open question in the worker", "repeat", { $0.item("w1", "user_input_request", "waiting", at: -90) }),
+            ("open approval in the lead", "duplicate", { $0.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('lead','pending')") }),
+            ("user spoke to the worker", "repeat", { $0.say("w1", "stop") }),
+            ("lead spoke to the worker", "repeat", { $0.say("w1", "stop", by: "agent", via: "mcp") }),
+            ("user spoke to the lead", "duplicate", { $0.say("lead", "stop") }),
+            ("user redirected the lead", "overbuild", { $0.say("lead", "include mobile", at: -20) }),
+            ("user quoted Lookout", "overbuild", { $0.say("w1", "[Lookout] keep going") }),
+            ("assignment cancelled before worker message", "overbuild", { $0.task("w1", is: "interrupted", "disposed") }),
+            ("user spoke after the assessment", "scope", { $0.say("w1", "wider", at: -20) }),
+            ("new output", "check_command", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET updated_at='\($0.iso())' WHERE thread_id='w1'") }),
+            ("the run started without output", "not_started", { $0.sql("UPDATE orchestration_v2_projection_runs SET status='running',payload_json='{\"startedAt\":\"\($0.iso())\"}' WHERE thread_id='w1'") }),
+            ("the limited run started", "quota", { $0.sql("UPDATE orchestration_v2_projection_runs SET payload_json='{\"startedAt\":\"\($0.iso())\"}' WHERE thread_id='w1'") }),
+            ("the unstarted run shows work", "not_started", { $0.item("w1", "reasoning", "running") }),
+            ("the command finished", "check_command", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'") }),
+            ("the command finished", "handoff", { $0.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed'") }),
+            ("the request was answered", "waiting_input", { $0.sql("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved'") }),
+            ("a follow-up run started", "reconcile", { $0.run("w1", is: "running") }),
+            ("a command is still open", "reconcile", { $0.item("w1", "command_execution", "running", at: -90) }),
+            ("a child still works", "reconcile", { $0.sql("INSERT INTO \(subagents) VALUES('w1','w9','running','x',NULL,'x',NULL)") }),
+            ("the assignment is closed", "reconcile", { $0.task("w1", is: "failed", "pending") }),
+            ("the user stopped the worker", "reconcile", { $0.run("w1", is: "interrupted") }),
+            ("the lead cancelled the task", "duplicate", { $0.task("w1", is: "interrupted", "disposed") }),
+            ("the lead has the result", "handoff", { $0.task("w1", is: "completed", "acknowledged") }),
+            ("a newer task was cancelled", "duplicate", { $0.sql("INSERT INTO \(subagents) VALUES('lead','w1','interrupted','\($0.iso())',NULL,'\($0.iso())',NULL)") }),
+            ("the lead is starting", "duplicate", { $0.run("lead", is: "starting") }),
+            ("the lead failed", "duplicate", { $0.run("lead", is: "failed") }),
+        ]
+        for (note, code, change) in cases {
+            let w = world(for: code)
+            change(w)
+            await w.scan([w.row(code)])
+            expect(w.sent.isEmpty && w.status() == "held", "\(note): \(w.advice())")
+        }
+        // The same kinds of change that must not block a message.
+        let harmless: [Case] = [
+            ("Lookout's own message", "repeat", { $0.say("w1", "[Lookout]\nx", by: "agent", via: "mcp") }),
+            ("Lookout's own message under the user's login", "repeat", { $0.say("w1", "[Lookout]\nx", via: "mcp") }),
+            ("a run marked running without a start", "not_started", { $0.run("w1", is: "running") }),
+            ("a T3 notice in the lead", "duplicate", { $0.say("lead", "Task done", by: "agent", via: "server") }),
+            ("direction before the scan", "repeat", { $0.say("w1", "go", at: -20) }),
+            ("direction before the assessment", "scope", { $0.say("w1", "go", at: -60) }),
+            ("activity during a loop", "repeat", { $0.item("w1", "command_execution", "completed") }),
+            ("activity during extra work", "overbuild", { $0.item("w1", "file_change", "completed") }),
+            ("a queued follow-up", "repeat", { $0.sql("INSERT INTO \(runs) VALUES('w1-r2','w1',2,'queued')") }),
+            ("the task is marked completed", "handoff", { $0.task("w1", is: "completed", "pending"); $0.run("w1", is: "completed") }),
+        ]
+        for (note, code, change) in harmless {
+            let w = world(for: code)
+            change(w)
+            await w.scan([w.row(code)])
+            expect(w.sent.count == 1, "\(note): \(w.advice())")
+        }
+        // The user redirects the top lead, two levels above the worker.
+        for (from, sends) in [("web", false), ("server", true)] {
+            let w = World()
+            w.thread("mid", under: "lead")
+            w.thread("leaf", under: "mid")
+            w.say("lead", "change", by: from == "web" ? "user" : "agent", via: from)
+            await w.scan([w.row("overbuild", "leaf", ["parent": "mid"])])
+            expect(w.sent.isEmpty != sends, "\(from) message to the top lead: \(w.advice())")
+        }
+        let early: [[String: Any]] = [["code": "waiting_input", "approval_age": 59], ["code": "permissions", "approvals": 2],
+                                      ["code": "check_command", "cpu": "active"], ["code": "quiet", "cpu": "active"], ["code": "unknown"], ["code": ""]]
+        for change in early {
+            let code = change["code"] as! String, w = world(for: code)
+            await w.scan([w.row(code, "w1", change)])
+            expect(w.sent.isEmpty, "\(change)")
+        }
+        let waiting = World()
+        await waiting.scan([waiting.row("quiet", "lead")])
+        expect(waiting.sent.isEmpty && waiting.advice().hasSuffix("[Delivery: held, workers active]"), "a lead may wait for its workers")
+    }
+
+    static func leads() async {
+        // An idle lead is woken once, and only for a task that it still owns.
+        for (code, status, delivery, wakes) in [("handoff", "running", "", true), ("handoff", "completed", "pending", true), ("handoff", "completed", "acknowledged", false),
+                                                ("risk", "running", "", true), ("risk", "completed", "pending", false), ("risk", "interrupted", "", false)] {
+            let w = World()
+            w.run("lead", is: "completed")
+            if status != "running" { w.task("w1", is: status, delivery) }
+            w.answer = "notified"
+            await w.scan([w.row(code)])
+            expect(w.sent.map(\.run) == (wakes ? [nil] : []) && w.status() == (wakes ? "notified" : "held"), "\(code) \(status) \(delivery)")
+        }
+        for status in ["completed", "failed"] {
+            let w = World()
+            w.run("lead", is: status)
+            w.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('lead-r2','lead',2,'queued')")
+            await w.scan([w.row("duplicate")])
+            expect(w.sent.isEmpty, "a \(status) lead with a queued turn")
+        }
+        // An idle worker is never started. Its lead hears about the command it left open.
+        let w = World()
+        w.run("w1", is: "completed")
+        await w.scan([w.row("check_command"), w.row("repeat", "w2")])
+        expect(w.sent.map(\.thread) == ["w2", "lead"] && w.sent.allSatisfy { $0.run != nil }, "\(w.sent)")
+        for code in workerFirst {
+            let w = World()
+            w.sql("DELETE FROM orchestration_v2_projection_turn_items")
+            w.run("w1", is: "completed")
+            await w.scan([w.row(code)])
+            expect(w.sent.isEmpty, "\(code) in an ended run")
+        }
+    }
+
+    static func outcomes() async {
+        for answer in ["uncertain", "surprise"] {
+            let w = World()
+            w.answer = answer
+            await w.scan([w.row("duplicate")])
+            await w.pass(3000) { [w.row("duplicate")] }
+            expect(w.sent.count == 1 && w.status() == "uncertain" && w.advice().hasSuffix("[Delivery: not confirmed]"), answer)
+        }
+        for answer in ["unavailable", "refused"] {
+            let w = World()
+            w.answer = answer
+            await w.scan([w.row("duplicate")])
+            await w.pass(3000) { [w.row("duplicate")] }
+            expect(w.sent.map { $0.time - (w.sent.first?.time ?? 0) } == [0, 120, 240] && w.status() == answer, "\(answer): \(w.sent.count)")
+            expect(Set(w.sent.map(\.request)).count == 3, "each attempt has its own ID")
+        }
+        // The lead learns that the worker may not know.
+        let w = World()
+        w.answer = "refused"
+        await w.scan([w.row("repeat")])
+        w.answer = "steered"
+        await w.pass(120) { [w.row("repeat")] }
+        expect(w.sent.map(\.thread) == ["w1", "lead"] && w.text(1).contains("could not confirm"), "refused by the worker")
+
+        // The process dies during a send. The reservation was already on disk, so nothing goes out twice.
+        let crash = World()
+        var saved = Data()
+        crash.duringSend = { saved = try! Data(contentsOf: crash.state) }
+        await crash.scan([crash.row("duplicate")])
+        expect(String(decoding: saved, as: UTF8.self).contains(#""outcome":"reserved""#) && String(decoding: saved, as: UTF8.self).contains(crash.sent.first?.request ?? "none"), "reserved first")
+        try! saved.write(to: crash.state)
+        crash.clock += 15
+        await crash.pass(3000) { [crash.row("duplicate")] }
+        expect(crash.sent.count == 1 && crash.status() == "uncertain", "after a crash")
+    }
+
+    static func pauses() async {
+        // After sleep, silence proves nothing until a run has had time to continue. A finished result still counts.
+        for (code, waits) in [("quiet", true), ("check_command", true), ("not_started", true), ("reconcile", true), ("scope", true), ("handoff", false), ("duplicate", false)] {
+            let w = world(for: code)
+            await w.scan([])
+            w.clock += 7200
+            await w.scan([w.row(code)])
+            expect(w.sent.isEmpty == waits, "\(code) after sleep")
+            await w.pass(165) { [w.row(code)] }
+            expect(w.sent.isEmpty == waits, "\(code) is still settling")
+            await w.pass(15) { [w.row(code)] }
+            expect(w.sent.count == 1, "\(code) has settled")
+        }
+        // Sleep is not time that a worker ignored a message.
+        let w = World()
+        await w.scan([w.row("repeat")])
+        w.clock += 7200
+        await w.scan([w.row("repeat")])
+        await w.pass(165) { [w.row("repeat")] }
+        expect(w.sent.count == 1, "no escalation because of sleep")
+        await w.pass(15) { [w.row("repeat")] }
+        expect(w.sent.count == 2, "no progress after sleep either")
+
+        for (count, quiet, sends) in [(3, 400, false), (2, 400, true), (3, 700, true)] {
+            let w = World()
+            await w.scan((1...count).map { w.row("quiet", "w\($0)", ["quiet": quiet + $0]) })
+            expect(w.sent.isEmpty != sends, "\(count) runs quiet since the same moment, \(quiet) s")
+        }
+    }
+
+    static func files() async {
+        // Old, future and overlapping deliveries change nothing.
+        for offset in [-46, 1] {
+            let w = World()
+            try! JSONSerialization.data(withJSONObject: [w.row("duplicate", "w1", ["observed": w.clock + offset])]).write(to: w.latest)
+            let before = try! Data(contentsOf: w.latest)
+            try! await w.deliver()
+            expect(w.sent.isEmpty, "scan at \(offset)")
+            expect(try! Data(contentsOf: w.latest) == before, "a stale report keeps its bytes")
+        }
+        var w = World()
+        let lock = open(w.folder.appending(path: "steering.lock").path, O_RDWR | O_CREAT, 0o600)
+        flock(lock, LOCK_EX)
+        await w.scan([w.row("duplicate")])
+        expect(w.sent.isEmpty && w.status() == "missing", "another delivery holds the lock")
+        close(lock)
+        await w.scan([w.row("duplicate")])
+        expect(w.sent.count == 1, "the lock is free")
+
+        // The status replaces the one that a cached row carries, and every other field survives.
+        await w.pass(60) { [w.row("duplicate", "w1", ["advice": w.advice(), "delivery": "held"]), w.row("", "w2", ["advice": "", "delivery": "steered"])] }
+        expect(w.advice() == "CANARY advice. [Delivery: lead steered]", w.advice())
+        expect(w.status(1) == "" && w.advice(1) == "", "no signal, no status")
+        var plain = w.report[0], source = w.row("duplicate")
+        for key in ["advice", "delivery"] { plain[key] = nil; source[key] = nil }
+        expect(NSDictionary(dictionary: plain) == NSDictionary(dictionary: source), "other fields")
+
+        // A newer scan wins over the status.
+        w = World()
+        let newer = Data("[]".utf8), file = w.latest
+        w.duringSend = { try! newer.write(to: file) }
+        await w.scan([w.row("duplicate")])
+        expect(w.sent.count == 1, "sent")
+        expect(try! Data(contentsOf: file) == newer, "newer scan kept")
+
+        // Without readable history or T3 state, nothing goes out.
+        w = World()
+        try! Data("{".utf8).write(to: w.state)
+        try! JSONSerialization.data(withJSONObject: [w.row("duplicate")]).write(to: w.latest)
+        do { try await w.deliver(); expect(false, "damaged history") } catch { expect(w.sent.isEmpty, "damaged history") }
+        w = World()
+        w.sql("DROP TABLE orchestration_v2_projection_subagents")
+        await w.scan([w.row("duplicate")])
+        expect(w.sent.isEmpty && w.advice().hasSuffix("[Delivery: held, T3 unreadable]"), w.advice())
+    }
+
+    static func scopes() async {
+        let requests = "orchestration_v2_projection_runtime_requests"
+        let cases: [(note: String, files: Int, lines: Int, rounds: Int, tells: String?, change: (World) -> Void)] = [
+            ("at every limit", 15, 500, 4, nil, { _ in }),
+            ("files", 16, 16, 0, "16 files", { _ in }),
+            ("file count survives unavailable line counts", 16, 16, 0, "16 files", { w in
+                try! FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: w.repo.appending(path: "CANARY 0").path)
+            }),
+            ("lines in a new file", 1, 501, 0, "501 lines", { _ in }),
+            ("committed, added and deleted lines", 0, 0, 0, "501 lines", { $0.write("kept", 491); $0.git("commit", "-qam", "work") }),
+            ("at the limit with deleted lines", 0, 0, 0, nil, { $0.write("kept", 490) }),
+            ("an ignored file", 15, 15, 0, nil, { $0.write("ignored", 900) }),
+            ("unusual names", 14, 14, 0, "16 files", { $0.write("é\n\"x\""); $0.write("-tab\t") }),
+            ("review rounds", 0, 0, 5, "5 review", { _ in }),
+            ("worker already running when the task began", 0, 0, 5, "5 review", { w in
+                w.sql("UPDATE orchestration_v2_projection_subagents SET started_at='\(w.iso(-950))' WHERE child_thread_id='w1'")
+            }),
+            ("parallel reviews before one edit", 0, 0, 4, nil, { $0.review(-690); $0.review(-680) }),
+            ("a fifth review without a fix", 0, 0, 4, nil, { $0.review(-100) }),
+            ("a fix by the lead", 0, 0, 4, "5 review", { $0.review(-100); $0.edit(-50, by: "lead") }),
+            ("another kind of worker", 0, 0, 4, nil, { $0.review(-100, "Research this."); $0.edit(-50) }),
+            ("a failed review", 0, 0, 4, nil, { $0.review(-100, is: "failed"); $0.edit(-50) }),
+            ("a round before the user's turn", 0, 0, 4, nil, { $0.review(-950); $0.edit(-900) }),
+            ("a later turn from an agent", 16, 16, 0, "16 files", { $0.git("add", "-A"); $0.git("commit", "-qm", "x"); $0.turn(2, by: "agent", at: -30) }),
+            ("a later turn from the user", 16, 16, 5, nil, { $0.git("add", "-A"); $0.git("commit", "-qm", "x"); $0.turn(2, at: -30) }),
+            ("queued before the previous task's edits", 16, 16, 5, nil, { w in
+                w.git("add", "-A"); w.git("commit", "-qm", "previous"); w.turn(2, at: -30)
+                w.sql("""
+                    UPDATE orchestration_v2_projection_runs SET requested_at='\(w.iso(-730))' WHERE run_id='lead-r2';
+                    UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.inputIntent','queued_turn') WHERE run_id='lead-r2';
+                    UPDATE orchestration_v2_projection_checkpoints SET captured_at='\(w.iso(-29))' WHERE app_run_ordinal=1;
+                    """)
+            }),
+            ("no checkpoint", 16, 16, 0, nil, {
+                $0.sql("UPDATE orchestration_v2_projection_checkpoints SET status='missing'")
+            }),
+            ("a worker's own checkout, with 4 files that also landed", 12, 12, 0, "16 files", { w in
+                w.git("worktree", "add", "-q", "--detach", "../own")
+                w.git("update-ref", "refs/t3/orchestration-v2/checkpoints/own/ordinal/0", "HEAD")
+                w.sql("""
+                    INSERT INTO orchestration_v2_projection_checkpoints VALUES('w1',0,NULL,'ready','\(w.iso(-700))','{"ref":"refs/t3/orchestration-v2/checkpoints/later/ordinal/0"}');
+                    INSERT INTO orchestration_v2_projection_checkpoints VALUES('w2',0,NULL,'ready','\(w.iso(-790))','{"ref":"refs/t3/orchestration-v2/checkpoints/own/ordinal/0"}');
+                    UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath','\(w.folder.path)/own') WHERE thread_id IN ('w1','w2');
+                    """)
+                for index in 8..<16 { w.write("../own/CANARY \(index)") }
+            }),
+            ("an idle lead", 16, 16, 0, nil, { $0.run("lead", is: "completed") }),
+        ]
+        for (note, files, lines, rounds, tells, change) in cases {
+            let w = World.scoped(files: files, lines: lines, rounds: rounds)
+            change(w)
+            await w.scan()
+            expect(w.sent.map(\.thread) == (tells == nil ? [] : ["lead"]), "scope, \(note): \(w.sent)")
+            guard let tells, let text = w.sent.first?.text else { continue }
+            expect(text.hasPrefix("[Lookout]\n") && text.contains(tells) && !text.contains("CANARY"), "\(note): \(text)")
+            expect(text.lowercased().contains("user") && text.lowercased().contains("approv"), "asks the user: \(text)")
+        }
+        // An open request delays the message. Then it goes out once, even after more work, until the user starts a turn.
+        let w = World.scoped(files: 16)
+        w.sql("INSERT INTO \(requests) VALUES('lead','pending')")
+        await w.scan()
+        expect(w.sent.isEmpty, "scope waits for the open request")
+        w.sql("DELETE FROM \(requests)")
+        for minute in 0..<12 {
+            w.clock += 60
+            if minute == 5 { w.write("more", 600) }
+            await w.scan()
+        }
+        expect(w.sent.map(\.thread) == ["lead"], "one scope message: \(w.sent)")
+        w.turn(2, by: "agent")
+        w.clock += 180
+        await w.scan()
+        expect(w.sent.count == 1, "an automatic continuation cannot repeat a reminder")
+        w.git("add", "-A"); w.git("commit", "-qm", "approved")
+        w.turn(3)
+        for index in 0..<16 { w.write("next \(index)") }
+        w.clock += 60
+        await w.scan()
+        expect(w.sent.map(\.run) == ["lead-r1", "lead-r3"], "a new turn can exceed the limits again: \(w.sent.map(\.run))")
+
+        let combined = World.scoped(files: 15, lines: 500, rounds: 4)
+        await combined.scan([combined.row("risk", "lead")])
+        combined.clock += 45
+        combined.write("sixteenth")
+        combined.review(-40); combined.edit(-5)
+        await combined.scan()
+        let notice = combined.text(1)
+        expect(combined.sent.map(\.thread) == ["lead", "lead"] && notice.contains("16 files") &&
+               notice.contains("501 lines") && notice.contains("5 review"), "combine limits despite a recent unrelated nudge")
+    }
+
+    struct Random: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    /// Random scans, outcomes, pauses and changes in T3. Checks every message against the requirements.
+    static func simulate(_ seed: UInt64) async {
+        var random = Random(state: seed)
+        let w = World(), threads = ["lead", "w1", "w2", "w3"]
+        var pending: Set<String> = [], idle: Set<String> = [], stopped: Set<String> = [], event = 0
+        var last: [String: Int] = [:], issues: [String: [(time: Int, stage: String, outcome: String)]] = [:]
+        let family = { (code: String) in
+            ["enough", "scope", "overbuild"].contains(code) ? "scope" : ["investigate", "check_command", "slow", "quiet"].contains(code) ? "stall" : code
+        }
+        for _ in 0..<250 {
+            w.clock += Int.random(in: 0..<40, using: &random) == 0 ? 1000 : 15
+            for thread in threads {
+                // Blocking states start rarely and end soon, so that most scans can still send.
+                let dice = Int.random(in: 0..<30, using: &random)
+                if dice == 0 { pending.insert(thread) } else if dice > 24 { pending.remove(thread) }
+                if dice == 1 { idle.insert(thread) } else if dice > 24 { idle.remove(thread) }
+                if dice == 2 { stopped.insert(thread) } else if dice > 24 { stopped.remove(thread) }
+                if dice == 3 { event += 1 }
+                w.run(thread, is: stopped.contains(thread) ? "interrupted" : idle.contains(thread) ? "completed" : "running")
+            }
+            w.sql("DELETE FROM orchestration_v2_projection_runtime_requests")
+            for thread in pending { w.sql("INSERT INTO orchestration_v2_projection_runtime_requests VALUES('\(thread)','pending')") }
+            w.answer = ["steered", "steered", "steered", "uncertain", "unavailable", "refused"].randomElement(using: &random)!
+            var codes: [String: String] = [:]
+            for thread in threads { codes[thread] = Bool.random(using: &random) ? (leadFirst + workerFirst).randomElement(using: &random)! : "" }
+            let count = w.sent.count
+            await w.scan(threads.map { w.row(codes[$0]!, $0, ["event": "e\(event)", "revision": "v\(event / 9)"]) })
+
+            for message in w.sent[count...] {
+                let to = message.thread, note = "seed \(seed): \(message)"
+                expect(!pending.contains(to), "open request, \(note)")
+                expect(!stopped.contains(to), "interrupted, \(note)")
+                expect(idle.contains(to) ? to == "lead" && message.run == nil : message.run == "\(to)-r1", "run, \(note)")
+                expect(message.time - last[to, default: 0] >= 120, "cooldown, \(note)")
+                expect(!message.text.contains("CANARY") && message.text.hasPrefix("[Lookout]\n"), "text, \(note)")
+                last[to] = message.time
+                let about = threads.filter { message.text.contains($0 == to ? "- This run:" : "- Worker \($0):") }
+                expect(!about.isEmpty, "subject, \(note)")
+                for thread in about {
+                    let code = codes[thread]!, key = "\(thread) \(family(code))", stage = to == thread ? "self" : "lead"
+                    expect(!stopped.contains(thread), "interrupted subject, \(note)")
+                    let earlier = issues[key, default: []].last
+                    if let earlier, message.time - earlier.time < 600 {
+                        let failed = ["unavailable", "refused"].contains(earlier.outcome)
+                        expect(failed || earlier.stage == "self" && stage == "lead", "repeated, \(note)")
+                    }
+                    if stage == "lead", workerFirst.contains(code), !idle.contains(thread) {
+                        expect(earlier?.stage == "self" || earlier?.stage == "lead", "lead before worker, \(note)")
+                    }
+                    issues[key, default: []].append((message.time, stage, w.answer))
+                }
+            }
+        }
+        expect(w.sent.count > 10, "seed \(seed) sent only \(w.sent.count)")
+    }
+}

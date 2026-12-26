@@ -47,12 +47,13 @@ SQL
 # worker ID START END RUN_STATUS [TITLE]
 worker() {
   echo "INSERT INTO orchestration_v2_projection_threads VALUES($(q "$1"),$(q "${5:-$1}"),$(t "$2"),$(t "${3:-$2}"),NULL,NULL,
-    json_object('lineage',json_object('parentThreadId','root','relationshipToParent','subagent')));"
+    json_object('projectId','project-1','lineage',json_object('parentThreadId','root','relationshipToParent','subagent')));"
   run "$1" 1 "$2" "$3" "$4"
 }
 # run ID ORDINAL START END STATUS
 run() {
-  echo "INSERT INTO orchestration_v2_projection_runs VALUES($(q "$1-r$2"),$(q "$1"),$2,'$5',$(t "$3"),$(t "$4"),'{}');"
+  echo "INSERT INTO orchestration_v2_projection_runs VALUES($(q "$1-r$2"),$(q "$1"),$2,'$5',$(t "$3"),$(t "$4"),
+    json_object('providerInstanceId','codex','requestedAt',$(t "$3"),'startedAt',$(t "$3"),'completedAt',$(t "$4")));"
 }
 # item ID ORDINAL TYPE STATUS START END EXTRA_JSON [UPDATED] [RUN_ORDINAL]
 item() {
@@ -117,7 +118,7 @@ fixtures() {
   worker root 07:00:00 '' running
   msg root 1 07:24:50 'I am coordinating.'
   echo "UPDATE orchestration_v2_projection_threads SET payload_json=
-    '{\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null}}' WHERE thread_id='root';"
+    '{\"projectId\":\"project-1\",\"lineage\":{\"parentThreadId\":null,\"relationshipToParent\":null}}' WHERE thread_id='root';"
   n=0
   for title in "${titles[@]}"; do
     n=$((n + 1))
@@ -185,7 +186,8 @@ n=0; for title in "${titles[@]}"; do n=$((n + 1)); want "title$n" ''; done
 at 07:23:59.999; want silent ''
 at 07:24:00.000; want silent check_command
 at 07:24:59.999; want quiet ''
-at 07:19:00.000; want handoff check_command; want ended check_command
+# Earlier runs of this command took four minutes, so twelve silent minutes or more are slow.
+at 07:19:00.000; want handoff slow; want ended slow
 at 07:21:00.000; want handoff handoff; want ended handoff; want finished absent
 at 07:22:00.001; want handoff handoff; want ended absent
 at 06:59:00.000; want handoff absent; want silent absent; want progress check_command
@@ -210,7 +212,8 @@ exec 9>"$tmp/sql"
   msg live 1 00:00:00 working
   now="strftime('%Y-%m-%dT%H:%M:%fZ','now')"
   echo "UPDATE orchestration_v2_projection_threads SET created_at=$now, updated_at=$now;"
-  echo "UPDATE orchestration_v2_projection_runs SET requested_at=$now;"
+  echo "UPDATE orchestration_v2_projection_runs SET requested_at=$now,
+    payload_json=json_set(payload_json,'\$.requestedAt',$now,'\$.startedAt',$now);"
   echo "UPDATE orchestration_v2_projection_turn_items SET updated_at=$now,
     payload_json=json_set(payload_json,'\$.startedAt',$now,'\$.completedAt',$now);"
   echo ".shell touch '$tmp/ready'"

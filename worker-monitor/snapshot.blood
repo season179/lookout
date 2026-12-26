@@ -1,6 +1,46 @@
 namespace monitor
 
+/// Selects `shown`, a SQL expression over `x`, unless `text` looks like it holds a credential.
+/// `text` must reach further than `shown`, so that a cut cannot hide the name before a value.
+priv fn guarded(text: str, shown: str) -> str {
+    // Match a delimiter next to the name after removing quotes. A later colon in prose is unrelated.
+    let long = "[a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-][a-z0-9_-]*"
+    // Check each URL separately, including repeated schemes. Split only a JSON-quoted
+    // string so that punctuation inside the evidence cannot create SQL or malformed JSON.
+    """
+    (SELECT CASE WHEN y GLOB '*-----begin *' OR y GLOB '*[^a-z0-9]sk-$long' OR y GLOB '*[^a-z0-9]sk_live_*' OR y GLOB '*[^a-z0-9]sk_test_*'
+        OR y GLOB '*gh[pousr]_$long' OR y GLOB '*github_pat_*' OR y GLOB '*glpat-*' OR y GLOB '*npm_$long' OR y GLOB '*xox[abprs]-*'
+        OR y GLOB '*akia$long' OR y GLOB '*aiza$long' OR y GLOB '*[^a-z0-9_]eyj$long.*'
+        OR (z GLOB '*://*:*@*' AND EXISTS(
+          SELECT 1 FROM json_each(replace(json_array(z),' ','","')) WHERE value GLOB '*://*:*@*'))
+        OR z GLOB '*authorization:*' OR z GLOB '*authorization :*'
+        OR (z GLOB '*bearer $long' AND EXISTS(
+          SELECT 1 FROM (SELECT value,lead(value) OVER (ORDER BY key) AS value_next FROM json_each(replace(json_array(z),' ','","'))) w
+          WHERE w.value='bearer' AND (length(w.value_next)>=18 OR w.value_next GLOB '*[0-9+/_=.-]*')))
+        OR z GLOB '*--password *' OR z GLOB '*--token *' OR z GLOB '*--api-key *'
+        OR EXISTS(SELECT 1 FROM names WHERE instr(z,n)>0 AND (z GLOB '*'||n||'[=:]*' OR z GLOB '*'||n||' [=:]*'))
+      THEN '[withheld: possible credential]' ELSE $shown END
+     FROM (SELECT x,y,replace(replace(y,char(34),''),char(39),'') AS z
+       FROM (SELECT x,' '||replace(replace(replace(replace(lower(x),char(92),''),char(10),' '),char(13),' '),char(9),' ')||' ' AS y FROM (SELECT $text AS x))))
+    """
+}
+
+/// T3 registers a wait by default. A cancellation releases only the named tasks in this run.
+priv fn registered(run: str) -> str {
+    """
+    EXISTS(SELECT 1 FROM (
+      SELECT coalesce(json_extract(b.payload_json,'$.input.waiting'),1) AS waiting,
+             row_number() OVER (PARTITION BY task.value ORDER BY b.ordinal DESC) AS pos
+      FROM orchestration_v2_projection_turn_items b JOIN json_each(b.payload_json,'$.input.taskIds') task
+      WHERE b.run_id=$run AND b.type='dynamic_tool' AND b.status='completed'
+        AND json_extract(b.payload_json,'$.toolName') LIKE '%background_wait'
+        AND coalesce(json_extract(b.payload_json,'$.completedAt'),b.updated_at)<=(SELECT ts FROM clock)
+    ) WHERE pos=1 AND waiting)
+    """
+}
+
 /// Only constants and a validated UTC time enter this query. No transcript is executed.
+/// Every section reads through a thread or run index, and shows only what existed at the clock.
 priv fn query(at: str) -> str {
     let live = at.is_empty()
     let clock = if live { "strftime('%Y-%m-%dT%H:%M:%fZ','now')" } else { "'$at'" }
@@ -18,76 +58,317 @@ priv fn query(at: str) -> str {
              WHERE i.run_id=orchestration_v2_projection_runs.run_id AND i.type='command_execution' AND (i.updated_at>ts OR i.status IN ('pending','running','waiting'))))
         """
     }
+    // "Verdict: pending" is not a verdict, but "Verdict: PASS, pending command does not block" is.
+    let undecided = "head GLOB '*verdict will *' OR head GLOB '*verdict is pending*'"
+    let gap = ""
+    for _ in 0..6 {
+        gap.push("[^a-z]")
+        undecided.push(" OR head GLOB '*verdict${gap}pending*'")
+    }
+    // A person may also write "[Lookout]". Only a message that an agent sent is Lookout's own.
+    let own = "(coalesce(ltrim(json_extract(i.payload_json,'$.text')),'') LIKE '[Lookout]%' AND (json_extract(i.payload_json,'$.creationSource') IS 'mcp' OR json_extract(i.payload_json,'$.createdBy') IS 'agent'))"
+    let ask = guarded("substr(trim(json_extract(i.payload_json,'$.text')),1,1800)", "substr(x,1,1500)")
+    let result = guarded("substr(json_extract(i.payload_json,'$.output'),-600)", "substr(x,-120)")
+    let shown_command = guarded("substr(c.cmd,1,1024)", "replace(CASE WHEN length(x)>170 THEN substr(x,1,70)||' … '||substr(x,-100) ELSE x END,char(10),' ')")
+    let diff = guarded("substr(json_extract(i.payload_json,'$.diffStr'),1,600)", "substr(x,1,180)")
+    let assignment = guarded("substr(json_extract(i.payload_json,'$.prompt'),1,600)", "substr(x,1,180)")
+    let review = guarded("substr(trim(json_extract(i.payload_json,'$.result')),1,600)", "substr(x,1,200)")
+    let fault = guarded("substr(json_extract(i.payload_json,'$.failure.message'),1,600)", "substr(x,1,200)")
+    let lookup = guarded("substr(coalesce(json_extract(i.payload_json,'$.input.path'),json_extract(i.payload_json,'$.input')),-600)", "substr(x,-140)")
+    let refusal = guarded("substr(json_extract(i.payload_json,'$.output'),1,600)", "substr(x,1,120)")
+    let earlier = guarded("substr(trim(json_extract(i.payload_json,'$.text')),1,600)", "substr(x,1,240)")
+    let remark = guarded("substr(v.msg,1,600)", "substr(x,1,100)")
+    let worker_wait = registered("r.run_id")
+    let message_wait = registered("m.run_id")
     """
     WITH
-    clock(ts) AS (SELECT $clock),
+    names(n) AS (VALUES ('password'),('passwd'),('secret'),('token'),('apikey'),('api_key'),('api-key'),('access_key'),('access-key'),
+      ('private_key'),('private-key'),('secret_key'),('secret-key')),
+    clock(ts,day_ago,hour_ago,ten_ago,minute_ago) AS (
+      SELECT ts,strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-1 day'),strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-1 hour'),strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-10 minutes'),
+             strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-60 seconds') FROM (SELECT $clock AS ts)
+    ),
     candidates AS MATERIALIZED (
       $candidates
     ),
+    -- Runs of the last day that ended while the lead's assignment stayed open. A worker may end its
+    -- turn on purpose while T3 waits on its background work, so a registered wait rules it out.
+    lapsed AS MATERIALIZED (
+     SELECT r.run_id,r.completed_at,r.status='failed' AS broke FROM clock c CROSS JOIN orchestration_v2_projection_runs r
+     CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+     CROSS JOIN orchestration_v2_projection_turn_items i ON i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
+     JOIN orchestration_v2_projection_threads l ON l.thread_id=i.thread_id AND (l.archived_at IS NULL OR l.archived_at>c.ts) AND (l.deleted_at IS NULL OR l.deleted_at>c.ts)
+     WHERE r.status IN ('completed','failed') AND r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago
+       AND json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
+       AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
+       AND json_extract(i.payload_json,'$.childThreadId')=r.thread_id AND json_extract(i.payload_json,'$.startedAt')<r.completed_at
+       AND (i.status IN ('pending','running','waiting') OR json_extract(i.payload_json,'$.completedAt')>c.ts)
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=c.ts)
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items o WHERE o.thread_id=r.thread_id AND o.type IN ('command_execution','dynamic_tool','subagent')
+         AND coalesce(json_extract(o.payload_json,'$.startedAt'),o.updated_at)<=c.ts
+         AND (o.status IN ('pending','running','waiting') OR json_extract(o.payload_json,'$.completedAt')>c.ts))
+       AND NOT $worker_wait
+    ),
     runs AS MATERIALIZED (
-     SELECT r.run_id, r.thread_id, c.ts, r.requested_at,
+     SELECT r.run_id, r.thread_id, r.ordinal, c.ts, c.ten_ago, c.minute_ago, r.requested_at,
             coalesce(r.completed_at <= c.ts,0) AS ended,
             substr(t.title,1,140) AS name,
             CASE WHEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
-                 THEN coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),'') ELSE '' END AS parent
-     FROM candidates q JOIN orchestration_v2_projection_runs r ON r.run_id=q.run_id
+                 THEN coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),'') ELSE '' END AS parent,
+            CASE WHEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
+                 THEN coalesce(json_extract(t.payload_json,'$.lineage.rootThreadId'),json_extract(t.payload_json,'$.lineage.parentThreadId'),'') ELSE '' END AS root,
+            json_extract(t.payload_json,'$.projectId') AS project,
+            json_extract(t.payload_json,'$.worktreePath') AS folder,
+            json_extract(r.payload_json,'$.providerInstanceId') AS provider,
+            coalesce(json_extract(r.payload_json,'$.startedAt')<=c.ts,0) AS started,
+            -- A run that waits its turn behind an earlier run, or that a person holds, is not late.
+            coalesce(json_extract(r.payload_json,'$.queueHeld'),0)
+              OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs p WHERE p.thread_id=r.thread_id AND p.ordinal<r.ordinal
+                        AND p.requested_at<=c.ts AND (p.completed_at IS NULL OR p.completed_at>c.minute_ago)) AS queued
+     FROM (SELECT run_id FROM candidates UNION SELECT run_id FROM lapsed) q JOIN orchestration_v2_projection_runs r ON r.run_id=q.run_id
      JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id CROSS JOIN clock c
      WHERE r.requested_at <= c.ts AND (t.archived_at IS NULL OR t.archived_at>c.ts)
            AND (t.deleted_at IS NULL OR t.deleted_at>c.ts)
     ),
+    -- Instructions to each observed thread and to its root. Lookout's own messages are not evidence.
+    asks AS MATERIALIZED (
+     SELECT thread_id,ordinal,started,who,text,
+        row_number() OVER(PARTITION BY thread_id ORDER BY ordinal,started) AS first,
+        row_number() OVER(PARTITION BY thread_id ORDER BY ordinal DESC,started DESC) AS last,
+        row_number() OVER(PARTITION BY thread_id,who ORDER BY ordinal,started) AS own_first,
+        row_number() OVER(PARTITION BY thread_id,who ORDER BY ordinal DESC,started DESC) AS own_last
+     FROM (
+       SELECT i.thread_id,i.ordinal,coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS started,
+          coalesce(json_extract(i.payload_json,'$.createdBy'),'user') AS who,$ask AS text
+       FROM (SELECT thread_id FROM runs UNION SELECT root FROM runs WHERE root<>'') s
+       CROSS JOIN orchestration_v2_projection_turn_items i ON i.thread_id=s.thread_id
+       WHERE i.type='user_message' AND NOT $own
+     ) WHERE started<=(SELECT ts FROM clock) AND length(text)>0
+    ),
     events AS MATERIALIZED (
-     SELECT i.run_id,i.ordinal,i.type,i.status,r.ts,
+     SELECT i.rowid AS item,i.run_id,i.ordinal,i.type,i.status,r.ts,r.ended,
         coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS started,
         CASE WHEN i.status NOT IN ('running','pending','waiting')
              THEN coalesce(json_extract(i.payload_json,'$.completedAt'),i.updated_at) END AS finished,
         i.updated_at,
         CASE WHEN i.type='command_execution' THEN substr(trim(json_extract(i.payload_json,'$.input')),1,1024) END AS cmd,
-        substr(json_extract(i.payload_json,'$.output'),-120) AS result,
-        CASE WHEN i.type='assistant_message' THEN lower(substr(trim(json_extract(i.payload_json,'$.text')),1,100)) END AS msg
+        CASE WHEN i.type='command_execution' THEN json_extract(i.payload_json,'$.exitCode') END AS code,
+        CASE WHEN i.type='command_execution' THEN hex(sha3(coalesce(json_extract(i.payload_json,'$.output'),''),256)) END AS output,
+        CASE WHEN i.type='assistant_message' THEN lower(trim(json_extract(i.payload_json,'$.text'),' *#_>'||char(9,10,13))) END AS msg,
+        json_extract(i.payload_json,'$.phase') AS phase
      FROM runs r CROSS JOIN orchestration_v2_projection_turn_items i ON i.run_id=r.run_id
-     WHERE i.type IN ('command_execution','assistant_message','file_change','dynamic_tool','tool_call','user_message','approval_request','user_input_request','reasoning')
+     WHERE i.type IN ('command_execution','assistant_message','file_change','dynamic_tool','tool_call','user_message','approval_request','user_input_request','reasoning','subagent')
+       AND NOT (i.type='user_message' AND $own)
     ),
     visible AS MATERIALIZED (
      SELECT *, (finished IS NULL OR finished>ts) AS open,
             CASE WHEN updated_at<=ts THEN updated_at ELSE started END AS seen
      FROM events WHERE started<=ts
     ),
+    -- The oldest outstanding command stands for the run.
+    waits AS MATERIALIZED (
+     SELECT run_id,cmd,started,item FROM (
+       SELECT *,row_number() OVER(PARTITION BY run_id ORDER BY ordinal) AS n FROM visible WHERE type='command_execution' AND open
+     ) WHERE n=1
+    ),
     summary AS (
-     SELECT run_id, max(seen) AS seen,
-       count(*) FILTER(WHERE type='command_execution' AND open) AS pending,
-       min(seen) FILTER(WHERE type='command_execution' AND open) AS cmd_seen,
-       max(type IN ('approval_request','user_input_request') AND open) AS blocked,
-       max(finished) FILTER(WHERE type='assistant_message' AND NOT open AND length(msg)>0) AS verdict
-     FROM visible GROUP BY run_id
+     SELECT v.run_id,
+       -- "Still waiting" is not progress, so a status message cannot hide a silent command.
+       max(v.seen) FILTER(WHERE NOT (v.type='assistant_message' AND w.started IS NOT NULL AND v.started>w.started)) AS seen,
+       count(*) FILTER(WHERE v.type='command_execution' AND v.open) AS pending,
+       min(v.seen) FILTER(WHERE v.type='command_execution' AND v.open) AS cmd_seen,
+       max(v.type IN ('approval_request','user_input_request') AND v.open) AS blocked,
+       min(v.started) FILTER(WHERE v.type IN ('approval_request','user_input_request') AND v.open) AS asked,
+       max(v.type<>'user_message') AS worked
+     FROM visible v LEFT JOIN waits w ON w.run_id=v.run_id GROUP BY v.run_id
+    ),
+    -- Providers end turns with "waiting for the tests", sometimes marked as a final answer. An ended
+    -- run has a result if it gives a verdict or promises nothing more. An active run needs both, unless
+    -- it says that the work still running does not block the verdict.
+    messages AS (
+     SELECT run_id,started,finished,ended,phase,
+       (head GLOB 'pass[^a-z0-9 ]*' OR head GLOB 'pass [^a-z0-9]*' OR head GLOB 'pass no *' OR head GLOB 'pass with *'
+         OR head GLOB 'fail[^a-z0-9 ]*' OR head GLOB 'fail [^a-z0-9]*' OR head GLOB 'verdict[^a-z]*' OR head GLOB '*verdict:*'
+         OR head GLOB 'approved[^a-z ]*' OR head GLOB 'approved [^a-z]*' OR head GLOB 'approved with*' OR head GLOB 'changes requested*'
+         OR head GLOB 'blockers[^a-z]*' OR substr(head,1,200) GLOB '*no blocking *' OR substr(head,1,200) GLOB '*no findings*')
+         AND NOT ($undecided) AND ends NOT GLOB '* so far*' AS verdict,
+       head GLOB 'running *' OR ends GLOB '*waiting for *' OR ends GLOB '*waiting on *' OR ends GLOB '*still running*' OR ends GLOB '*still going*'
+         OR ends GLOB '*is running*' OR ends GLOB '*are running*' OR ends GLOB '*in progress*' OR ends GLOB '*report back*'
+         OR ends GLOB '*i''ll *' OR ends GLOB '*i’ll *' OR ends GLOB '*i will *' OR ends GLOB '*once it *' OR ends GLOB '*once they *' OR ends GLOB '*once the *'
+         OR ends GLOB '*when it finish*' OR ends GLOB '*when they finish*' OR ends GLOB '* continues.*' OR ends GLOB '* continue.*'
+         OR ends GLOB '*in the background*' OR ends GLOB '* so far*'
+         OR substr(msg,-140) GLOB '*started *run.' OR substr(msg,-140) GLOB '*started *tests.'
+         OR ends GLOB '*awaiting *' OR ends GLOB '*wait for *' OR head GLOB 'launched *' OR head GLOB 'i launched *'
+         OR head GLOB 'started *' OR head GLOB 'i started *' OR ends GLOB '*kicked off *'
+         OR $message_wait AS interim,
+       ends GLOB '*not block*' OR ends GLOB '*n''t block*' OR ends GLOB '*n’t block*' OR ends GLOB '*not affect*'
+         OR ends GLOB '*non-block*' OR ends GLOB '*nonblock*' AS harmless,
+       ends GLOB '* now[ .,:]*' OR ends GLOB '* now running*' OR ends GLOB '*i am *ing *' OR ends GLOB '*i''m *ing *' OR ends GLOB '*i’m *ing *'
+         OR ends GLOB '*next i *' OR ends GLOB '*next, i *' AS busy
+     FROM (SELECT *,substr(msg,1,600)||' ' AS head,substr(msg,1,600)||' '||substr(msg,-600)||' ' AS ends
+           FROM visible WHERE type='assistant_message' AND NOT open AND length(msg)>0) m
+    ),
+    results AS (
+     SELECT m.run_id,max(m.finished) AS finished FROM messages m
+     WHERE CASE WHEN m.ended THEN m.verdict OR (NOT m.interim AND m.phase IS NOT 'commentary')
+                ELSE (m.verdict AND m.harmless) OR ((m.verdict OR m.phase='final_answer') AND NOT m.interim AND NOT m.busy) END
+       AND NOT EXISTS(SELECT 1 FROM visible v WHERE v.run_id=m.run_id AND v.started>m.started AND v.type NOT IN ('assistant_message','reasoning'))
+     GROUP BY m.run_id
     ),
     commands AS (
-     SELECT run_id,cmd,open,ordinal,row_number() OVER(PARTITION BY run_id ORDER BY ordinal DESC) AS n
+     SELECT run_id,cmd,open,ordinal,item,status,code,started,finished,
+       CASE WHEN open THEN NULL WHEN status='completed' AND coalesce(code,0)=0 THEN 'ok '||coalesce(output,'') ELSE 'failed '||coalesce(code,'?')||' '||coalesce(output,'') END AS outcome,
+       row_number() OVER(PARTITION BY run_id ORDER BY ordinal DESC) AS n
      FROM visible WHERE type='command_execution'
     ),
+    -- A repeat needs the same command and the same output, with no edit or instruction in between.
     last_cmd AS (
-     SELECT c.run_id,c.cmd,CASE WHEN EXISTS(SELECT 1 FROM visible v WHERE v.run_id=c.run_id AND v.ordinal>c.ordinal AND v.type IN ('file_change','user_message')) THEN 0 ELSE coalesce(min(x.n) FILTER(WHERE x.cmd IS NOT c.cmd)-1,count(*)) END AS repeats
+     SELECT c.run_id,c.cmd,CASE WHEN EXISTS(SELECT 1 FROM visible v WHERE v.run_id=c.run_id AND v.ordinal>c.ordinal AND v.type IN ('file_change','user_message')) THEN 0
+        ELSE coalesce(min(x.n) FILTER(WHERE x.cmd IS NOT c.cmd OR (NOT x.open AND x.outcome IS NOT
+          (SELECT f.outcome FROM commands f WHERE f.run_id=c.run_id AND NOT f.open ORDER BY f.n LIMIT 1))
+          OR EXISTS(SELECT 1 FROM visible v WHERE v.run_id=c.run_id AND v.ordinal>x.ordinal AND v.ordinal<c.ordinal AND v.type IN ('file_change','user_message')))-1,count(*)) END AS repeats
      FROM commands c JOIN commands x ON x.run_id=c.run_id AND x.n<=10
      WHERE c.n=1 GROUP BY c.run_id
+    ),
+    -- History of an outstanding command: this thread, its root and the project's 40 newest threads.
+    pool AS MATERIALIZED (
+     SELECT project,thread_id FROM (
+       SELECT p.project,t.thread_id,row_number() OVER(PARTITION BY p.project ORDER BY t.created_at DESC) AS n
+       FROM (SELECT DISTINCT r.project FROM runs r JOIN waits w ON w.run_id=r.run_id WHERE r.project IS NOT NULL) p
+       CROSS JOIN orchestration_v2_projection_threads t ON json_extract(t.payload_json,'$.projectId')=p.project
+       WHERE t.created_at<=(SELECT ts FROM clock)
+     ) WHERE n<=40
+     UNION SELECT r.project,r.thread_id FROM runs r JOIN waits w ON w.run_id=r.run_id WHERE r.project IS NOT NULL
+     UNION SELECT r.project,r.root FROM runs r JOIN waits w ON w.run_id=r.run_id WHERE r.project IS NOT NULL AND r.root<>''
+    ),
+    past AS MATERIALIZED (
+     SELECT w.run_id,h.thread_id,h.ok,h.finished,h.seconds,
+        row_number() OVER(PARTITION BY w.run_id,h.ok ORDER BY h.finished DESC) AS n
+     FROM (
+       SELECT p.project,i.thread_id,i.rowid AS item,substr(trim(json_extract(i.payload_json,'$.input')),1,1024) AS cmd,
+          i.status='completed' AND coalesce(json_extract(i.payload_json,'$.exitCode'),0)=0 AS ok,
+          json_extract(i.payload_json,'$.completedAt') AS finished,
+          (julianday(json_extract(i.payload_json,'$.completedAt'))-julianday(json_extract(i.payload_json,'$.startedAt')))*86400 AS seconds
+       FROM pool p CROSS JOIN orchestration_v2_projection_turn_items i ON i.thread_id=p.thread_id
+       WHERE i.type='command_execution' AND i.status IN ('completed','failed')
+     ) h JOIN runs r ON r.project=h.project JOIN waits w ON w.run_id=r.run_id AND w.cmd=h.cmd AND w.item<>h.item
+     WHERE h.finished<=r.ts AND h.seconds>=0
+    ),
+    typical AS (
+     SELECT run_id,max(1,CAST(round(avg(seconds)) AS INTEGER)) AS seconds FROM (
+       SELECT run_id,seconds,row_number() OVER(PARTITION BY run_id ORDER BY seconds) AS n,count(*) OVER(PARTITION BY run_id) AS total
+       FROM past WHERE ok AND n<=9
+     ) WHERE n IN ((total+1)/2,(total+2)/2) GROUP BY run_id
+    ),
+    -- Usage limits still in force. A later start on the same provider ends them.
+    limits AS MATERIALIZED (
+     SELECT DISTINCT e.provider FROM (
+       SELECT json_extract(x.payload_json,'$.providerInstanceId') AS provider,
+          coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS hit,json_extract(i.payload_json,'$.failure.resetAt') AS reset
+       FROM orchestration_v2_projection_turn_items i JOIN orchestration_v2_projection_runs x ON x.run_id=i.run_id
+       WHERE i.type='error' AND i.status='failed'
+         AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.failure.class') = 'usage_limit' ELSE 0 END
+         AND EXISTS(SELECT 1 FROM runs WHERE NOT started)
+     ) e CROSS JOIN clock c
+     WHERE e.hit<=c.ts AND coalesce(e.reset>c.ts,e.hit>c.hour_ago)
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs x WHERE x.requested_at>e.hit AND x.requested_at<=c.ts
+         AND (x.status<>'failed' OR x.completed_at>c.ts)
+         AND json_extract(x.payload_json,'$.providerInstanceId')=e.provider AND json_extract(x.payload_json,'$.startedAt')<=c.ts)
+    ),
+    -- Failures that ended a run in the same project lately. The partial index holds only failures.
+    faults AS MATERIALIZED (
+     SELECT json_extract(t.payload_json,'$.projectId') AS project,i.thread_id,coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS hit,
+        json_extract(i.payload_json,'$.failure.class')||CASE json_extract(i.payload_json,'$.failure.retryable') WHEN 0 THEN ', not retryable' ELSE '' END AS kind,$fault AS text
+     FROM (
+       SELECT thread_id,updated_at,CASE WHEN json_valid(payload_json) THEN payload_json ELSE '{}' END AS payload_json
+       FROM orchestration_v2_projection_turn_items
+       WHERE type='error' AND status='failed' AND updated_at>=(SELECT strftime('%Y-%m-%dT%H:%M:%fZ',ts,'-2 hours') FROM clock)
+     ) i JOIN orchestration_v2_projection_threads t ON t.thread_id=i.thread_id
     )
     SELECT r.thread_id AS id,r.parent,r.run_id AS run,r.name,
-           coalesce((SELECT cmd FROM commands WHERE run_id=r.run_id AND open ORDER BY n DESC LIMIT 1),l.cmd,'') AS command,
+           coalesce(w.cmd,l.cmd,'') AS command,
            coalesce((SELECT group_concat(note,' | ') FROM (
-             SELECT type || ' ' || CASE WHEN open THEN 'active'
-                    ELSE status || ' ' || coalesce(substr(result,1,120),msg,'') END AS note
-             FROM visible WHERE run_id=r.run_id AND type NOT IN ('reasoning','user_message')
-             ORDER BY ordinal DESC LIMIT 6
+             SELECT v.type || ' ' || CASE WHEN v.open THEN 'active'
+                    ELSE v.status || ' ' || coalesce((SELECT $result FROM orchestration_v2_projection_turn_items i WHERE i.rowid=v.item),CASE WHEN v.msg IS NOT NULL THEN $remark END,'') END AS note
+             FROM visible v WHERE v.run_id=r.run_id AND v.type NOT IN ('reasoning','user_message')
+             ORDER BY v.ordinal DESC LIMIT 6
            )),'') AS activity,
-           CASE WHEN r.ended AND s.verdict IS NOT NULL THEN 'reported'
-              ELSE '' END AS outcome,
+           coalesce((SELECT text FROM asks WHERE thread_id=r.thread_id AND first=1),'') AS brief,
+           coalesce((SELECT group_concat(who||': '||substr(text,1,500),char(10)) FROM (
+             SELECT who,text FROM asks WHERE thread_id=r.thread_id AND first>1 AND last<=3 ORDER BY last)),'') AS direction,
+           CASE WHEN r.root='' THEN '' ELSE coalesce(
+             (SELECT group_concat(note,char(10)) FROM (
+                SELECT CASE WHEN a.own_first=1 THEN 'original request: ' WHEN a.started>b.started THEN 'user, after this assignment: ' ELSE 'user, before this assignment: ' END
+                       ||substr(a.text,1,CASE WHEN a.own_first=1 THEN 700 ELSE 400 END) AS note
+                FROM asks a LEFT JOIN asks b ON b.thread_id=r.thread_id AND b.first=1
+                WHERE a.thread_id=r.root AND a.who='user' AND (a.own_first=1 OR a.own_last<=3) ORDER BY a.own_first=1 DESC,a.own_last)),
+             (SELECT 'original request: '||substr(text,1,700) FROM asks WHERE thread_id=r.root AND first=1),'') END AS goal,
+           substr(notes,1,5000) AS work,
+           coalesce((SELECT ordinal||'@'||started FROM asks WHERE thread_id=r.thread_id AND last=1),'')||'/'||
+             coalesce((SELECT ordinal||'@'||started FROM asks WHERE thread_id=r.root AND who='user' AND own_last=1),'') AS revision,
+           coalesce((SELECT type||':'||ordinal||':'||CASE WHEN open THEN 'active' ELSE status END||CASE WHEN type='command_execution' THEN '@'||seen ELSE '' END FROM visible
+             WHERE run_id=r.run_id AND type<>'reasoning' ORDER BY seen DESC,ordinal DESC LIMIT 1),'') AS event,
+           CASE WHEN o.finished IS NOT NULL AND (r.ended OR (r.parent<>'' AND s.pending>0)) THEN 'reported' ELSE '' END AS outcome,
            CASE WHEN r.parent='' THEN 'lead' ELSE 'worker' END AS role,
            max(0,unixepoch(r.ts)-unixepoch(r.requested_at)) AS age,
            max(0,unixepoch(r.ts)-unixepoch(coalesce(s.seen,r.requested_at))) AS quiet,
            coalesce(unixepoch(r.ts)-unixepoch(s.cmd_seen),0) AS command_age,
+           max(0,coalesce(unixepoch(r.ts)-unixepoch(w.started),0)) AS command_elapsed,
+           coalesce((SELECT seconds FROM typical WHERE run_id=r.run_id),0) AS baseline,
            coalesce(l.repeats,0) AS repeats,coalesce(s.pending,0) AS pending,
-           coalesce(unixepoch(r.ts)-unixepoch(s.verdict),0) AS verdict_age,
-           coalesce(s.blocked,0) AS blocked,1-r.ended AS running
-    FROM runs r LEFT JOIN summary s ON r.run_id=s.run_id LEFT JOIN last_cmd l ON l.run_id=r.run_id
-    WHERE NOT r.ended OR (r.parent<>'' AND s.pending>0)
+           coalesce(unixepoch(r.ts)-unixepoch(o.finished),0) AS verdict_age,
+           coalesce(s.blocked,0) AS blocked,
+           max(0,coalesce(unixepoch(r.ts)-unixepoch(s.asked),0)) AS approval_age,
+             (SELECT count(*) FROM orchestration_v2_projection_turn_items i WHERE i.thread_id=r.thread_id AND i.type='approval_request'
+               AND coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) BETWEEN r.ten_ago AND r.ts) AS approvals,
+           r.started OR coalesce(s.worked,0) AS started,
+           NOT r.started AND NOT coalesce(s.worked,0) AND r.provider IN (SELECT provider FROM limits) IS 1 AS quota,
+           coalesce((SELECT max(0,unixepoch(r.ts)-unixepoch(p.completed_at)) FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL)),0) AS unclosed,
+           1-r.ended AS running
+    FROM (
+      SELECT r.*,
+        coalesce((SELECT 'same command as the pending one: '||sum(ok)||' passed, '||sum(NOT ok)||' failed before; last '||
+             (SELECT CASE WHEN ok THEN 'passed' ELSE 'failed' END||' at '||finished||CASE thread_id WHEN r.thread_id THEN ' in this thread' WHEN r.root THEN ' in the lead thread' ELSE ' in another thread' END
+              FROM past WHERE run_id=r.run_id ORDER BY finished DESC LIMIT 1)
+          FROM past WHERE run_id=r.run_id HAVING count(*)>0)||char(10),'')||
+        coalesce((SELECT group_concat(note,char(10)) FROM (
+          SELECT 'command '||$shown_command||' ['||CASE WHEN c.open THEN 'active' ELSE c.status||coalesce(' exit '||c.code,'')||' '||max(0,unixepoch(c.finished)-unixepoch(c.started))||'s' END||']'||
+             CASE WHEN c.times>1 THEN ' run '||c.times||' times' ELSE '' END||
+             CASE WHEN c.outcome LIKE 'failed%' THEN coalesce(' => '||replace((SELECT $result FROM orchestration_v2_projection_turn_items i WHERE i.rowid=c.item),char(10),' '),'') ELSE '' END AS note
+          FROM (SELECT *,count(*) OVER(PARTITION BY cmd) AS times,row_number() OVER(PARTITION BY cmd ORDER BY n) AS k FROM commands WHERE run_id=r.run_id) c
+          WHERE c.k=1 ORDER BY c.open DESC,c.n LIMIT 6))||char(10),'')||
+        coalesce((SELECT group_concat('said: '||text,char(10)) FROM (
+          SELECT $earlier AS text FROM visible v JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item
+          WHERE v.run_id=r.run_id AND v.type='assistant_message' AND NOT v.open ORDER BY v.ordinal DESC LIMIT 2))||char(10),'')||
+        coalesce((SELECT group_concat(note,char(10)) FROM (
+          SELECT 'failed tool '||coalesce(json_extract(i.payload_json,'$.toolName'),'')||' ('||count(*) OVER()||' failed in this run) '||coalesce($lookup,'')||' => '||coalesce($refusal,'') AS note
+          FROM visible v JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item
+          WHERE v.run_id=r.run_id AND v.type IN ('dynamic_tool','tool_call') AND v.status='failed' AND NOT v.open ORDER BY v.ordinal DESC LIMIT 3))||char(10),'')||
+        coalesce((SELECT group_concat('recent failure in this project ['||kind||']: '||text,char(10)) FROM (
+          SELECT DISTINCT kind,text FROM faults WHERE project=r.project AND hit<=r.ts AND hit>=strftime('%Y-%m-%dT%H:%M:%fZ',r.ts,'-2 hours') ORDER BY hit DESC LIMIT 2))||char(10),'')||
+        coalesce((SELECT group_concat(note,char(10)) FROM (
+          SELECT 'delegated '||coalesce(json_extract(i.payload_json,'$.title'),'task')||' ['||
+             CASE WHEN i.status IN ('pending','running','waiting') OR json_extract(i.payload_json,'$.completedAt')>r.ts THEN 'active' ELSE i.status END||']: '||
+             coalesce($assignment,'')||CASE WHEN json_extract(i.payload_json,'$.completedAt')<=r.ts THEN coalesce(' => '||$review,'') ELSE '' END AS note
+          FROM orchestration_v2_projection_turn_items i WHERE i.thread_id=r.thread_id AND i.type='subagent'
+            AND coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at)<=r.ts ORDER BY i.ordinal DESC LIMIT 5))||char(10),'')||
+        coalesce((SELECT group_concat(note,char(10)) FROM (
+          SELECT coalesce(json_extract(i.payload_json,'$.operation'),'changed')||' '||path||': '||
+             CASE WHEN lower(path) GLOB '*.env*' OR lower(path) GLOB '*secret*' OR lower(path) GLOB '*credential*' OR lower(path) GLOB '*.pem' OR lower(path) GLOB '*.key'
+                  THEN '[withheld]' WHEN i.status NOT IN ('pending','running','waiting') AND coalesce(json_extract(i.payload_json,'$.completedAt'),i.updated_at)<=r.ts THEN coalesce($diff,'') ELSE '[active]' END AS note
+          FROM (
+            SELECT rowid AS item,replace(coalesce(json_extract(payload_json,'$.fileName'),'file'),coalesce(r.folder||'/',char(0)),'') AS path,max(ordinal) AS ordinal
+            FROM orchestration_v2_projection_turn_items WHERE thread_id=r.thread_id AND type='file_change'
+              AND coalesce(json_extract(payload_json,'$.startedAt'),updated_at)<=r.ts GROUP BY 2 ORDER BY 3 DESC LIMIT 6
+          ) f JOIN orchestration_v2_projection_turn_items i ON i.rowid=f.item ORDER BY f.ordinal DESC))||char(10),'')||
+        coalesce((SELECT 'previous run ended with: '||$earlier FROM orchestration_v2_projection_turn_items i
+          WHERE i.run_id=(SELECT p.run_id FROM orchestration_v2_projection_runs p WHERE p.thread_id=r.thread_id AND p.ordinal<r.ordinal AND p.completed_at<=r.ts ORDER BY p.ordinal DESC LIMIT 1)
+            AND i.type='assistant_message' ORDER BY i.ordinal DESC LIMIT 1),'') AS notes
+      FROM runs r
+    ) r LEFT JOIN summary s ON r.run_id=s.run_id LEFT JOIN last_cmd l ON l.run_id=r.run_id
+      LEFT JOIN waits w ON w.run_id=r.run_id LEFT JOIN results o ON o.run_id=r.run_id
+    WHERE (NOT r.ended AND (r.started OR s.worked OR NOT r.queued)) OR (r.parent<>'' AND s.pending>0)
+       OR EXISTS(SELECT 1 FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL))
     ORDER BY id,run;
     """
 }

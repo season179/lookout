@@ -1,6 +1,6 @@
 # Lookout
 
-Lookout watches T3 work and disk usage on this Mac. Two independent Blood programs run under separate login jobs. The command combines their reports. Neither job deletes files, interrupts work, answers prompts or sends chat messages.
+Lookout watches T3 work and disk usage on this Mac. Two independent Blood programs run under separate login jobs. The command combines their reports. The worker job can also [send guidance in T3](worker-monitor/README.md#send-guidance-in-t3) when enabled. Neither job deletes files, interrupts work or answers prompts.
 
 ```sh
 lookout             # Current worker signals, free space and inventory
@@ -18,7 +18,7 @@ Each task shows its T3 title, the latest progress estimate or reason to check it
 
 Each task shows the interval Drex chose and the time remaining. For example, **Drex chose 75s · in 42s** means 33 seconds have passed since the assessment. The interval can change with every answer. **Drex intervals** groups current tasks by their chosen interval, shortest first. It excludes local decisions, retries and deferred checks.
 
-Lookout picks up due tasks on the next 15-second scan. A change in the task's warning can bring the check forward. Local rules handle requests for input and handoffs without asking Drex. If a request fails, the menu shows when Lookout will retry.
+Lookout picks up due tasks on the next 15-second scan. A change in the task's warning can bring the check forward. Local rules handle clear problems such as handoffs and missed starts. Drex skips unchanged evidence. If a request fails, the menu shows when Lookout will retry.
 
 - An open command is one T3 has yet to mark finished. A long test run can have several.
 - Drex may have too little evidence to judge progress. The next assessment can change that estimate.
@@ -47,7 +47,7 @@ The disk job samples the Data volume every five minutes while the Mac is awake. 
 | Free space falls at least 10 GB between successive samples up to 15 minutes apart | Check for a spike. Consecutive spikes share one warning. |
 | A measured item grows by at least 5 GB since the last inventory | Flag the item by name. |
 
-Lookout groups new disk alerts in one macOS notification per scan. Click it to open that alert's report in Lookout.app. Choose **Disk Alerts…** in the menu to browse saved alerts. Notifications need permission for Lookout in System Settings. The local history keeps the last 50 alerts even if delivery fails. Worker signals remain available through the command in shadow mode.
+Lookout groups new disk alerts in one macOS notification per scan. Click it to open that alert's report in Lookout.app. Choose **Disk Alerts…** in the menu to browse saved alerts. Notifications need permission for Lookout in System Settings. The local history keeps the last 50 alerts even if delivery fails. Use `lookout alerts` for the reason behind each worker flag and the delivery status when guidance is enabled.
 
 Amounts use decimal GB. Growth is a positive change between two successful measurements. Missing and inaccessible items have no baseline. An absent or sleeping service can miss short bursts. Small consecutive drops may only surface at the next inventory. The desktop command marks worker data stale after a minute and disk data after eleven minutes.
 
@@ -81,7 +81,7 @@ From this folder with Blood 0.0.23, the Xcode command line tools and macOS tools
 (cd disk-monitor && blood test && blood check && blood lint && blood build -o lookout-disk && ./verify.sh)
 ./check-service.sh
 ./disk-app/verify.sh
-(cd worker-monitor && blood test && blood check && blood lint && blood build -o monitor && ./verify.sh)
+(cd worker-monitor && blood test && blood check && blood lint && blood build -o monitor && ./verify.sh && ./verify-guidance.sh && ./verify-steering.sh && ./verify-service.sh)
 ```
 
 For a new installation, install the app first. The disk service refuses to start without it.
