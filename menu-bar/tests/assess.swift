@@ -384,5 +384,19 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
             checkMenu("seconds \(damaged) is not counted", spread([judged(damaged, due: 45)]), [])
         }
         checkMenu("a stale report has no spread", spread([row("drex", seen: 100, asked: 100)]) + spread([]), [])
+
+        // The cleanup count, with doubt about an old or partial check.
+        func cleanup(_ waiting: Any, age: Int = 30, complete: Any = true) -> String? {
+            let report: [String: Any] = ["now": 1_800_000_000 - age, "complete": complete, "visibleCount": waiting, "incidents": []]
+            return assessCleanup(data: try! JSONSerialization.data(withJSONObject: report), now: now).badge
+        }
+        let badges: [(String, String?, String?)] = [
+            ("nothing waiting", cleanup(0), nil), ("some waiting", cleanup(3), "3 waiting"), ("at the age limit", cleanup(3, age: 660), "3 waiting"),
+            ("old", cleanup(3, age: 661), "3 waiting · out of date"), ("old and empty", cleanup(0, age: 661), "out of date"),
+            ("partial", cleanup(1, complete: false), "1 waiting · check incomplete"), ("partial and empty", cleanup(0, complete: false), "check incomplete"),
+            ("future", cleanup(3, age: -60), "unavailable"), ("negative", cleanup(-1), "unavailable"), ("wrong type", cleanup("3"), "unavailable"),
+            ("no report", assessCleanup(data: nil, now: now).badge, nil), ("damaged", assessCleanup(data: Data("{".utf8), now: now).badge, "unavailable"),
+        ]
+        for (name, got, want) in badges { check("cleanup \(name): want \(want ?? "nil"), got \(got ?? "nil")", got == want) }
     }
 }

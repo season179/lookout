@@ -1,9 +1,9 @@
 import AppKit
 
 /// Reads the report and its date from one open file, so that the two always match.
-func readReport() -> (data: Data, modified: Date)? {
+func readReport(_ path: String) -> (data: Data, modified: Date)? {
     let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
-    let file = open(home + "/.local/state/t3-worker-monitor/latest.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    let file = open(home + "/.local/state/" + path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     guard file >= 0 else { return nil }
     let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
     // Checked again after the read, because the file can grow.
@@ -166,6 +166,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let headline = LineView(.title)
     private let summary = LineView(.plain)
+    private let cleanup = NSMenuItem(title: "Worktree Cleanup…", action: #selector(openCleanup), keyEquivalent: "")
     /// The items between the summary and the actions.
     private var body: [NSMenuItem] = []
     private var tasks: [TaskView] = []
@@ -182,6 +183,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for row in [headline, summary] { menu.addItem(menuItem(row)) }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Disk Alerts…", action: #selector(openDiskAlerts), keyEquivalent: "").target = self
+        cleanup.target = self
+        menu.addItem(cleanup)
         menu.addItem(withTitle: "Quit Lookout Menu", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
         refresh()
@@ -197,27 +200,39 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) { refresh() }
 
-    @objc private func openDiskAlerts() {
+    @objc private func openDiskAlerts() { openApp("Disk Alerts", link: nil) }
+
+    /// A plain open shows disk alerts. The link shows worktree cleanup, also when the app is already open.
+    @objc private func openCleanup() { openApp("Worktree Cleanup", link: URL(string: "local-lookout://cleanup")) }
+
+    private func openApp(_ name: String, link: URL?) {
         let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
         let app = URL(fileURLWithPath: home + "/Applications/Lookout.app")
         guard Bundle(url: app)?.bundleIdentifier == "local.lookout.diskreport" else {
-            return explain("The Lookout app is not installed. Run ./disk-app/install.sh in the Lookout folder.")
+            return explain(name, "The Lookout app is not installed. Run ./disk-app/install.sh in the Lookout folder.")
         }
-        NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+        let finish: @Sendable (NSRunningApplication?, Error?) -> Void = { _, error in
             guard let reason = error?.localizedDescription else { return }
-            Task { @MainActor in self.explain(reason) }
+            Task { @MainActor in self.explain(name, reason) }
+        }
+        let options = NSWorkspace.OpenConfiguration()
+        if let link {
+            NSWorkspace.shared.open([link], withApplicationAt: app, configuration: options, completionHandler: finish)
+        } else {
+            NSWorkspace.shared.openApplication(at: app, configuration: options, completionHandler: finish)
         }
     }
 
-    private func explain(_ reason: String) {
+    private func explain(_ name: String, _ reason: String) {
         let alert = NSAlert()
-        alert.messageText = "Disk Alerts cannot open"
+        alert.messageText = name + " cannot open"
         alert.informativeText = reason
         NSApp.activate()
         alert.runModal()
     }
 
     @objc private func refresh() {
+        showCleanup(now: Date())
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(retryRead), object: nil)
         let status = check()
         if status.health == .unavailable, shown != nil, shown != .unavailable {
@@ -228,10 +243,16 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSMenuDelegate {
         show(status, now: Date())
     }
 
+    private func showCleanup(now: Date) {
+        let status = assessCleanup(data: readReport("lookout/cleanup.json")?.data, now: now)
+        if cleanup.badge?.stringValue != status.badge { cleanup.badge = status.badge.map { NSMenuItemBadge(string: $0) } }
+        if cleanup.toolTip != status.explanation { cleanup.toolTip = status.explanation }
+    }
+
     @objc private func retryRead() { show(check(), now: Date()) }
 
     private func check() -> Status {
-        let report = readReport()
+        let report = readReport("t3-worker-monitor/latest.json")
         return assess(data: report?.data, modified: report?.modified, now: Date(), lastDrex: lastDrex)
     }
 

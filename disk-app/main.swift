@@ -1,17 +1,17 @@
-// Lookout.app: shows saved disk alerts and posts their notifications.
+// Lookout.app: shows saved disk alerts and waiting worktree cleanups, and posts their notifications.
 import AppKit
 import UserNotifications
 
-/// One category gives every disk alert a View Report button. A click on the notification itself does the same.
+/// One category gives every notification a View Report button. A click on the notification itself does the same.
 private let category = "disk-report", viewReport = "view-report"
 
-private func registerCategory() {
+func registerCategory() {
     let view = UNNotificationAction(identifier: viewReport, title: "View Report", options: [.foreground])
     UNUserNotificationCenter.current().setNotificationCategories(
         [UNNotificationCategory(identifier: category, actions: [view], intentIdentifiers: [])])
 }
 
-private func fail(_ message: String, _ code: Int32 = 1) -> Never {
+func fail(_ message: String, _ code: Int32 = 1) -> Never {
     FileHandle.standardError.write(Data((message + "\n").utf8))
     exit(code)
 }
@@ -34,10 +34,16 @@ private func notify(_ id: String) async -> Never {
 }
 
 @MainActor
-final class Lookout: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+final class Lookout: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private let setup: Bool
     private let reports = Reports()
+    private let cleanup = Cleanup(load: { CleanupStore.load() }, save: { try CleanupStore.snooze($0, until: $1) })
     private lazy var window = makeReportWindow(reports)
+    private lazy var cleanupWindow: NSWindow = {
+        let window = makeCleanupWindow(cleanup)
+        window.delegate = self
+        return window
+    }()
     private var opened = false
 
     init(setup: Bool) { self.setup = setup }
@@ -45,9 +51,12 @@ final class Lookout: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
     func applicationDidFinishLaunching(_ notification: Notification) {
         registerCategory()
         reports.fixPermission = { [weak self] in self?.fixPermission() }
+        cleanup.fixPermission = { [weak self] in self?.fixPermission() }
         let launch = notification.userInfo ?? [:]
         if let response = launch[NSApplication.launchUserNotificationUserInfoKey] as? UNNotificationResponse {
             open(response.notification.request.identifier, response.actionIdentifier)
+        } else if opened {
+            // A link from the menu arrives before launch ends.
         } else if setup {
             askPermission { [weak self] in self?.endSetup() }
             // Without an answer, the window can still ask later.
@@ -69,16 +78,31 @@ final class Lookout: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
     /// A click can arrive before or after launch ends. It always wins over the newest alert.
     private func open(_ id: String, _ action: String) {
         guard [UNNotificationDefaultActionIdentifier, viewReport].contains(action) else { return }
+        // Disk alerts use a plain UUID, so the prefix cannot match one.
+        guard !id.hasPrefix("cleanup-") else { return openCleanup(notice: id) }
         reports.show(id: id)
-        present()
+        present(window)
     }
+
+    private func openCleanup(notice: String?) {
+        cleanup.show(notice: notice)
+        cleanup.watch(true)
+        present(cleanupWindow)
+    }
+
+    /// The menu opens this link in this app, also when the app is already open.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if urls.contains(where: { $0.scheme == "local-lookout" && $0.host() == "cleanup" }) { openCleanup(notice: nil) }
+    }
+
+    func windowWillClose(_ notification: Notification) { cleanup.watch(false) }
 
     private func openLatest() {
         reports.showLatest()
-        present()
+        present(window)
     }
 
-    private func present() {
+    private func present(_ window: NSWindow) {
         opened = true
         NSApp.setActivationPolicy(.regular)
         checkPermission()
@@ -95,6 +119,7 @@ final class Lookout: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
     func applicationDidBecomeActive(_ notification: Notification) {
         guard opened else { return }
         reports.reload()
+        cleanup.reload()
         checkPermission()
     }
 
@@ -124,7 +149,12 @@ final class Lookout: NSObject, NSApplicationDelegate, UNUserNotificationCenterDe
             case .denied: .denied
             default: .unknown
             }
-            DispatchQueue.main.async { MainActor.assumeIsolated { self.reports.permission = permission } }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.reports.permission = permission
+                    self.cleanup.permission = permission
+                }
+            }
         }
     }
 
@@ -182,6 +212,13 @@ case "--notify":
     // Lookout stops this program after 5 seconds. End first, with a reason.
     DispatchQueue.global().asyncAfter(deadline: .now() + 4) { fail("macOS did not answer in time.") }
     Task.detached { await notify(arguments[1]) }
+    dispatchMain()
+case "--cleanup-scan":
+    guard arguments.count == 1 else { fail("Usage: --cleanup-scan", 64) }
+    Task.detached {
+        do { try await runCleanupScan() } catch { fail("The cleanup check failed: \(error.localizedDescription)") }
+        exit(0)
+    }
     dispatchMain()
 case "--setup" where arguments.count == 1:
     MainActor.assumeIsolated { runApp(setup: true) }

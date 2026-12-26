@@ -265,6 +265,43 @@ private func valid(_ row: Row, latest: Date) -> Bool {
     }
 }
 
+// MARK: - Worktree cleanup
+
+/// What the menu says about the saved worktree cleanup report.
+struct CleanupStatus: Equatable {
+    /// Beside the menu item. Nil when there is nothing to say.
+    let badge: String?
+    /// The tooltip.
+    let explanation: String
+}
+
+private struct CleanupSummary: Decodable {
+    let now: Int
+    let complete: Bool
+    let visibleCount: Int
+}
+
+/// The cleanup check runs every five minutes. Its report is stale after eleven minutes, as in `lookout`.
+private let cleanupStaleAfter: TimeInterval = 660
+
+func assessCleanup(data: Data?, now: Date) -> CleanupStatus {
+    guard let data else { return CleanupStatus(badge: nil, explanation: "Lookout has no readable worktree cleanup report.") }
+    guard let report = try? JSONDecoder().decode(CleanupSummary.self, from: data),
+          report.visibleCount >= 0, (1...253_402_300_799).contains(report.now),
+          TimeInterval(report.now) <= now.addingTimeInterval(clockSlack).timeIntervalSince1970
+    else { return CleanupStatus(badge: "unavailable", explanation: "The worktree cleanup report is not valid.") }
+    let waiting = report.visibleCount == 0 ? nil : "\(report.visibleCount) waiting"
+    let found = report.visibleCount == 0 ? "No worktrees were waiting for cleanup"
+        : count(report.visibleCount, "worktree") + (report.visibleCount == 1 ? " was" : " were") + " waiting for cleanup"
+    let age = now.timeIntervalSince1970 - TimeInterval(report.now)
+    func doubt(_ mark: String, _ reason: String) -> CleanupStatus {
+        CleanupStatus(badge: [waiting, mark].compactMap { $0 }.joined(separator: " · "), explanation: found + ". " + reason)
+    }
+    if age > cleanupStaleAfter { return doubt("out of date", "The last check was \(distance(age)) ago.") }
+    if !report.complete { return doubt("check incomplete", "The last check could not finish, so this can be out of date.") }
+    return CleanupStatus(badge: waiting, explanation: found + " at the last check.")
+}
+
 // MARK: - Wording
 
 extension Status {

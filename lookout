@@ -12,6 +12,7 @@ if (( $# > 1 )); then echo 'Expected one Lookout command' >&2; exit 2; fi
 here=$(cd "$(dirname "$0")" && pwd)
 dir="$HOME/.local/state/lookout"
 disk="$dir/latest.json"
+cleanup="$dir/cleanup.json"
 app="$HOME/Applications/Lookout.app/Contents/MacOS/Lookout"
 workers="$HOME/.local/state/t3-worker-monitor/latest.json"
 
@@ -88,6 +89,13 @@ sample() {
     # The app reads the saved event by its identifier.
     timeout -k 1 5 "$app" --notify "$id" </dev/null >/dev/null 9>&- || echo 'Notification unavailable. See lookout alerts.' >&2
   fi
+  # The same five-minute job, independent snapshots. Never wait on Clove
+  # before publishing the disk report or delivering a disk warning.
+  # Refresh an existing report even after Clove is removed.
+  if [[ ! -L "$HOME/.clove" && ( -d "$HOME/.clove" || -f "$cleanup" ) ]]; then
+    (cd "$HOME" && timeout -k 1 25 "$app" --cleanup-scan </dev/null 9>&-) ||
+      echo 'Worktree check unavailable. See lookout cleanup.' >&2
+  fi
 }
 
 # Prints the bytes that each running local container has written, or fails.
@@ -126,7 +134,16 @@ recent_files() {
 
 # Missing or interrupted snapshots on one side must not hide the other.
 summary() {
-  local w=null d=null wt=0
+  local w=null d=null c=null wt=0
+  if [[ -f "$cleanup" && ! -L "$cleanup" && -O "$cleanup" && $(stat -f %z "$cleanup") -le 4000000 ]]; then
+    c=$(jq -cse '
+      select(length==1) | .[0] | select(type=="object" and (.now|type=="number") and
+        (.complete|type=="boolean") and (.incidents|type=="array") and
+        all(.incidents[]; (.seconds|type=="number") and (.failures|type=="number") and
+          (.snoozedUntil|type=="number") and (.observation |
+            (.pending|type=="boolean") and all(.name,.repo,.path,.detail,.activity; type=="string") and
+            (.holders|type=="array" and all(.[]; (.pid|type=="number") and all(.app,.reference;type=="string"))))))' "$cleanup" 2>/dev/null) || c=null
+  fi
   if [[ -f "$workers" ]]; then
     w=$(jq -cse 'select(length == 1) | .[0] | select(type == "array" and
       all(.[]; (.name|type)=="string" and (.code|type)=="string" and (.advice|type)=="string"))' "$workers" 2>/dev/null) || w=null
@@ -142,8 +159,9 @@ summary() {
         ((if .events==null then [] else .events end)|type=="array" and all(.[]; (.now|time_ok) and (.alerts|type=="array" and all(.[];type=="string")))))
     ' "$disk" 2>/dev/null) || d=null
   fi
-  printf '%s\n%s\n' "$w" "$d" | jq -s --argjson wt "$wt" '
-    {workers: .[0], disk: .[1], workers_stale: (.[0] == null or now - $wt > 60),
+  printf '%s\n%s\n%s\n' "$w" "$d" "$c" | jq -s --argjson wt "$wt" '
+    {workers: .[0], disk: .[1], cleanup: .[2], workers_stale: (.[0] == null or now - $wt > 60),
+     cleanup_stale: (.[2] == null or .[2].now > now or now - .[2].now > 660),
      disk_stale: (.[1] == null or now - .[1].now > 660)}'
 }
 
@@ -160,20 +178,22 @@ case ${1:-status} in
       if length == 0 then "No recorded model fallbacks." else
         reverse[] | "\(.checked|todateiso8601) · \(.name|@json) · \(.provider|@json) · \(.model|@json) · \(.fallback_reason|@json)"
       end' "$history" 2>/dev/null; then echo 'Fallback history unavailable. See lookout alerts.' >&2; exit 1; fi ;;
-  status|alerts|disk)
+  status|alerts|disk|cleanup)
     summary | jq -r --arg mode "${1:-status}" '
       def gb: if .>0 and .<10000000 then "<0.01 GB"
         else ((. / 10000000 | floor) / 100 | tostring) + " GB" end;
       def shown($default): (select(type == "string" and . != "") // $default) | @json;
+      def use:
+        {likely:"likely background reference",active:"in use",uncertain:"may be in use",unknown:"use unknown"}[.] // "use unknown";
       def signals: (.workers // [])[] |
         (select(.code != "") | "  [\(.code)] \(.name | @json) · \(.advice)"),
         (select(.source == "fallback") |
           "  [fallback] \(.name|@json) · \(.model|shown("Unknown model")) · \(.fallback_reason|shown("Reason unavailable from this scan."))");
-      if $mode != "disk" then
+      if $mode != "disk" and $mode != "cleanup" then
         (if .workers == null then "Workers unavailable" else
          "Workers · \(.workers|length) runs\(if .workers_stale then " · STALE" else "" end)",signals end)
       else empty end,
-      if .disk == null then "Disk unavailable" else
+      if $mode == "cleanup" then empty elif .disk == null then "Disk unavailable" else
         "Disk · \(.disk.free|gb) free · \(.disk.level)\(if .disk_stale then " · STALE" else "" end)",
         if $mode != "alerts" then
           "  Inventory from \(.disk.scanned|todateiso8601)",
@@ -184,6 +204,19 @@ case ${1:-status} in
         else
           ((.disk.events // []) | reverse[] | "  \(.now|todateiso8601) · \(.alerts | join(" "))")
         end
+      end,
+      if $mode == "disk" then empty
+      elif .cleanup == null then (if $mode == "cleanup" then "Worktree check unavailable" else empty end)
+      else
+        [.cleanup.incidents[] | select(.seconds >= 1800 and (.observation.pending or .failures >= 2))] as $waiting |
+        select($mode == "cleanup" or ($waiting|length) > 0) |
+        "Worktrees waiting for cleanup · \($waiting|length)\(if .cleanup_stale then " · STALE" else "" end)\(if .cleanup.complete then "" else " · INCOMPLETE" end)",
+        ($waiting[] | .observation as $o |
+          "  \($o.repo|@json) · \($o.name|@json) · \(.seconds/60|floor) min · \($o.activity|use)\(if .snoozedUntil > now then " · snoozed" else "" end)",
+          (if $mode == "cleanup" then
+            "    \($o.path|@json) · \($o.detail|@json)",
+            ($o.holders[] | "    \(.app|@json) (\(.pid)) · \(.reference|@json)")
+           else empty end))
       end' ;;
-  *) echo "Usage: lookout [status|disk|alerts|fallbacks|--json|scan]" >&2; exit 2 ;;
+  *) echo "Usage: lookout [status|disk|alerts|cleanup|fallbacks|--json|scan]" >&2; exit 2 ;;
 esac

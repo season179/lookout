@@ -1,17 +1,17 @@
 #!/bin/bash
 # Exercise real locking, state replacement and readout with isolated home and probes.
-# Usage: check-service.sh [basics|regressions]. Without an argument, both parts run.
+# Usage: check-service.sh [basics|regressions|cleanup]. Without an argument, all parts run.
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all}
-case $part in all|basics|regressions) ;; *) echo 'use basics or regressions' >&2; exit 2 ;; esac
+case $part in all|basics|regressions|cleanup) ;; *) echo 'use basics, regressions or cleanup' >&2; exit 2 ;; esac
 root=$PWD
 realhome=$HOME
 testroot=$(cd "$(mktemp -d)" && pwd -P)
 server=
 trap '[[ -z $server ]] || kill "$server" 2>/dev/null; rm -rf "$testroot"' EXIT
 
-if [[ $part != regressions ]]; then
+if [[ $part == all || $part == basics ]]; then
 export HOME="$testroot"
 # HOME is isolated, so the script finds only this fake app.
 cp lookout "$HOME/lookout"
@@ -120,6 +120,13 @@ case $1 in
     jq -r --arg id "$2" '.events[] | select(.id == $id) | .alerts | join(" ")' \
       "$HOME/.local/state/lookout/latest.json" >> "$HOME/notifications"
     [[ ! -e "$HOME/notify-fails" ]] ;;
+  --cleanup-scan)
+    # Lock descriptor 9 must be closed here.
+    [[ -e /dev/fd/9 ]] && lock=held || lock=free
+    echo "$PWD $# $lock $(jq .now "$HOME/.local/state/lookout/latest.json") $(grep -c . "$HOME/notifications" 2>/dev/null)" >> "$HOME/cleanup.log"
+    if [[ -e "$HOME/cleanup-hangs" ]]; then trap '' TERM; for (( n = 0; n < 20; n++ )); do sleep 1; done; fi
+    [[ ! -e "$HOME/cleanup-fails" ]] || exit 1
+    cp "$HOME/cleanup" "$HOME/.local/state/lookout/cleanup.json" ;;
   *) exit 64 ;;
 esac
 SH
@@ -153,6 +160,119 @@ sample() { # sample FREE LEVEL ALERTS
 }
 lookout() { box "$HOME/src/lookout" "$@"; }
 service() { box "$HOME/src/service.sh" "$@"; }
+
+# Worktree cleanup.
+if [[ $part != regressions ]]; then
+row() { # row NAME SECONDS PENDING FAILURES SNOOZED
+  jq -nc --arg name "$1" --argjson seconds "$2" --argjson pending "$3" --argjson failures "$4" --argjson snoozed "$5" '
+    {id:$name,$seconds,$failures,snoozedUntil:$snoozed,observation:{id:$name,repo:"repo",$name,path:"/w/\($name)",detail:"why",
+      activity:"likely",$pending,failed:false,holders:[{pid:42,app:"Editor",reference:"cwd"}]}}'
+}
+report() { # report AGE COMPLETE ROW...
+  local age=$1 complete=$2; shift 2
+  printf '%s\n' "$@" | jq -cs --argjson age "$age" --argjson complete "$complete" \
+    '{now:(now|floor - $age),$complete,incidents:.,visibleCount:0}'
+}
+readout() { lookout "$1" > "$HOME/readout" 2>/dev/null; }
+json() { readout --json && jq -e "$1" "$HOME/readout"; }
+calls() { [[ $(cat "$HOME/cleanup.log" 2>/dev/null | wc -l | tr -d ' ') == "$1" ]]; }
+
+case_home cleanup
+check 'cleanup: a scan without Clove succeeds' lookout scan
+check 'cleanup: nothing is asked without Clove' absent "$HOME/cleanup.log"
+check 'cleanup: Clove state is not created' absent "$HOME/.clove"
+check 'cleanup: no report is not an error' json '.cleanup==null and .cleanup_stale and .disk!=null'
+check 'cleanup: no report is reported as unavailable' readout cleanup
+check 'cleanup: the text says unavailable' has 'Worktree check unavailable' "$HOME/readout"
+mkdir "$HOME/target"; ln -s "$HOME/target" "$HOME/.clove"
+check 'cleanup: a scan with linked Clove state succeeds' lookout scan
+check 'cleanup: linked Clove state is not checked' absent "$HOME/cleanup.log"
+rm "$HOME/.clove"; mkdir "$HOME/.clove"
+report 0 true "$(row waiting 1800 true 0 0)" "$(row early 1799 true 0 0)" "$(row once 7200 false 1 0)" \
+  "$(row twice 7200 false 2 0)" "$(row later 7200 true 0 99999999999)" > "$HOME/cleanup"
+sample 150000000000 warning '["pressure"]'
+check 'cleanup: a scan with Clove succeeds' lookout scan
+check 'cleanup: the app is asked once, last, from home, without the lock' \
+  test "$(cat "$HOME/cleanup.log")" = "$HOME 1 free $(jq .now "$file") 1"
+# jq reads its own variables here.
+# shellcheck disable=SC2016
+check 'cleanup: --json carries the saved report' json '.cleanup.incidents|length==5'
+check 'cleanup: a new report is current' json '.cleanup_stale==false and .disk_stale==false and .workers_stale'
+check 'cleanup: the command works' readout cleanup
+check 'cleanup: only waiting worktrees are counted' has 'Worktrees waiting for cleanup · 3' "$HOME/readout"
+for text in '"waiting" · 30 min' '"twice"' '/w/waiting' '"Editor" (42)' ' · snoozed'; do
+  check "cleanup: shows $text" has "$text" "$HOME/readout"
+done
+for text in early once STALE INCOMPLETE 'Disk ·' 'Workers'; do check "cleanup: hides $text" refused grep -q "$text" "$HOME/readout"; done
+for command in status alerts; do
+  check "cleanup: $command works" readout "$command"
+  check "cleanup: $command lists waiting worktrees" has 'Worktrees waiting for cleanup · 3' "$HOME/readout"
+done
+check 'cleanup: disk works' readout disk
+check 'cleanup: disk stays about the disk' refused grep -q Worktree "$HOME/readout"
+
+saved="$state/cleanup.json"
+cp "$saved" "$HOME/saved"
+printf 'not json' > "$HOME/sample"
+check 'cleanup: a failed disk scan fails' refused "$HOME/src/lookout" scan
+check 'cleanup: a failed disk scan does not check worktrees' calls 1
+sample 400000000000 ok '[]'
+touch "$HOME/cleanup-fails"
+check 'cleanup: a failed check does not fail the scan' lookout scan
+check 'cleanup: the failed check was attempted' calls 2
+check 'cleanup: a failed check keeps the old report' cmp "$HOME/saved" "$saved"
+check 'cleanup: a failed check keeps the new disk report' jq -e '.free==400000000000 and (.events|length)==1' "$file"
+rm "$HOME/cleanup-fails"
+# The time limit is shortened only in this copy.
+sed -i '' 's/timeout -k 1 25 /timeout -k 1 1 /' "$HOME/src/lookout"
+check 'cleanup: the limit was shortened for this test' refused cmp "$root/lookout" "$HOME/src/lookout"
+touch "$HOME/cleanup-hangs"
+SECONDS=0
+# The outer limit ends this test if the command has none.
+limited() { (cd "$HOME" && timeout -k 1 10 /usr/bin/sandbox-exec -f "$testroot/profile" "$HOME/src/lookout" scan); }
+check 'cleanup: a hung check does not fail the scan' limited
+check 'cleanup: a hung check is stopped' test "$SECONDS" -lt 8
+rm "$HOME/cleanup-hangs"
+check 'cleanup: the next scan is not locked out' lookout scan
+mv "$HOME/.clove" "$HOME/removed"
+report 0 true > "$HOME/cleanup"
+check 'cleanup: a scan after Clove removal succeeds' lookout scan
+check 'cleanup: a previous report is cleared' json '.cleanup.incidents==[]'
+mv "$HOME/removed" "$HOME/.clove"
+rm "$app"
+check 'cleanup: a missing app does not fail the scan' lookout scan
+
+report 700 false "$(row waiting 1800 true 0 0)" > "$saved"
+check 'cleanup: an old partial report is readable' readout cleanup
+check 'cleanup: an old partial report is marked' has 'cleanup · 1 · STALE · INCOMPLETE' "$HOME/readout"
+report -3600 true > "$saved"
+check 'cleanup: a report from the future is stale' json '.cleanup!=null and .cleanup_stale'
+report 0 true > "$saved"
+check 'cleanup: an empty report is readable' readout cleanup
+check 'cleanup: an empty report counts zero' has 'Worktrees waiting for cleanup · 0' "$HOME/readout"
+check 'cleanup: status with an empty report works' readout status
+check 'cleanup: status does not mention an empty report' refused grep -q Worktrees "$HOME/readout"
+report 0 true "$(row $'x\033[31m\ny' 1800 true 0 0)" > "$saved"
+check 'cleanup: a hostile name is readable' readout cleanup
+check 'cleanup: a name cannot control the terminal' refused grep -q $'\033' "$HOME/readout"
+for damage in '.now="x"' '.complete=1' '.incidents={}' '.incidents[0].seconds=null' '.incidents[0].observation=1' \
+  '.incidents[0].observation.holders[0].app=1' 'del(.incidents[0].observation.path)' '.,.' 'empty'; do
+  jq -c "$damage" "$HOME/saved" > "$saved"
+  check "cleanup: $damage does not hide the disk" json '.cleanup==null and .cleanup_stale and .disk!=null'
+  check "cleanup: status works after $damage" readout status
+done
+rm "$saved"; ln -s "$HOME/saved" "$saved"
+check 'cleanup: a linked report is not read' json '.cleanup==null and .disk!=null'
+rm "$saved"; (cat "$HOME/saved"; head -c 4200000 /dev/zero | tr '\0' ' ') > "$saved"
+check 'cleanup: an oversized report is not read' json '.cleanup==null and .disk!=null'
+cp "$HOME/saved" "$saved"; echo '{' > "$file"
+check 'cleanup: a damaged disk report does not hide worktrees' json '.disk==null and (.cleanup.incidents|length)==5'
+fi
+if [[ $part == cleanup ]]; then
+  echo "Cleanup checks: $passed passed, $failed failed"
+  [[ $failed == 0 ]]
+  exit
+fi
 
 # Installation.
 case_home fresh
@@ -199,6 +319,11 @@ upgrade_home() {
   cp "$bin/lookout" "$HOME/before"
   touch "$HOME/loaded"
 }
+upgrade_home upgrade-reports
+git -C "$root" show fc651e0:lookout > "$bin/lookout"
+check 'upgrade: the command from before worktree cleanup is replaced' upgrade
+cp "$root/lookout" "$HOME/before"
+check 'upgrade: the newer command is also the only change' unchanged
 upgrade_home upgrade
 check 'upgrade: the previous command is replaced' upgrade
 cp "$root/lookout" "$HOME/before"
@@ -244,7 +369,7 @@ done
 
 # Extra arguments.
 case_home arguments
-for command in scan status disk alerts fallbacks --json; do
+for command in scan status disk alerts cleanup fallbacks --json; do
   check "lookout $command: an extra argument is refused" refused "$HOME/src/lookout" "$command" extra
 done
 check 'lookout scan extra: nothing is saved' absent "$file"
