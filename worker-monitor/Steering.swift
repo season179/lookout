@@ -358,11 +358,14 @@ final class T3 {
     private func backgroundTasks(_ row: Row) throws -> (count: Int, needsUser: Bool, settled: Bool)? {
         try value("""
             SELECT json_array_length(p.payload_json,'$.pendingBackgroundTasks'),
-                   EXISTS(SELECT 1 FROM json_each(p.payload_json,'$.pendingBackgroundTasks') WHERE json_extract(value,'$.needsUserAction')=1),
-                   coalesce(p.updated_at>=json_extract(r.payload_json,'$.completedAt') AND p.updated_at<=?,0)
+                   EXISTS(SELECT 1 FROM json_each(p.payload_json,'$.pendingBackgroundTasks')
+                     WHERE CASE WHEN type='object' THEN json_extract(value,'$.needsUserAction')=1 END),
+                   p.updated_at<=?
             FROM orchestration_v2_projection_runs r JOIN orchestration_v2_projection_provider_threads p
               ON p.provider_thread_id=json_extract(r.payload_json,'$.providerThreadId') AND p.thread_id=r.thread_id AND p.last_run_ordinal=r.ordinal
-            WHERE r.run_id=? AND r.thread_id=? AND json_type(p.payload_json,'$.pendingBackgroundTasks')='array'
+            WHERE r.run_id=? AND r.thread_id=?
+              AND CASE WHEN json_valid(p.payload_json) THEN json_type(p.payload_json,'$.pendingBackgroundTasks')='array'
+                AND (p.updated_at>=r.completed_at OR json_array_length(p.payload_json,'$.pendingBackgroundTasks')>0) END
             """, stamp(row.observed - Limit.backgroundGrace), row.run, row.id).flatMap { found in
                 Int(found[0]).map { ($0, found[1] == "1", found[2] == "1") }
             }

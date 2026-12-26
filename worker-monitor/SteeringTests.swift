@@ -291,7 +291,8 @@ struct SteeringTests {
                 """)
             w.run("w1", is: "completed")
             w.sql("""
-                UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.providerThreadId','pt-1','$.completedAt','\(w.iso(-3700))') WHERE run_id='w1-r1';
+                ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at TEXT;
+                UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.providerThreadId','pt-1'),completed_at='\(w.iso(-3700))' WHERE run_id='w1-r1';
                 INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt-1','w1',1,
                   '{"pendingBackgroundTasks":\(code == "background_slow" ? #"[{"taskId":"b1","kind":"command","awaited":true}]"# : "[]")}','\(w.iso(-3700))');
                 """)
@@ -540,6 +541,8 @@ struct SteeringTests {
         }
         // The same kinds of change that must not block a message.
         let harmless: [Case] = [
+            ("stale empty list", "background_slow", { $0.sql("UPDATE \(roster) SET payload_json='{\"pendingBackgroundTasks\":[]}',updated_at='\($0.iso(-3800))'") }),
+            ("damaged task list", "background_slow", { $0.sql("UPDATE \(roster) SET payload_json='not-json'") }),
             ("Lookout's own message", "repeat", { $0.say("w1", "[Lookout]\nx", by: "agent", via: "mcp") }),
             ("Lookout's own message under the user's login", "repeat", { $0.say("w1", "[Lookout]\nx", via: "mcp") }),
             ("a run marked running without a start", "not_started", { $0.run("w1", is: "running") }),

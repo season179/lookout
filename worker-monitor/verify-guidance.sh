@@ -348,6 +348,8 @@ none='{"pendingBackgroundTasks":[]}' task='{"pendingBackgroundTasks":[{"taskId":
   waiter closed 06:00:00 06:20:00 completed completed 06:30:00
   waiter unregistered 06:00:00 06:20:00 running none
   waiter refused 06:00:00 06:20:00 running failed
+  waiter unmatched 06:00:00 06:20:00 running
+  echo "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.output.structuredContent.matched',json('[]')) WHERE turn_item_id='unmatched-i2';"
   waiter released 06:00:00 06:20:00 running
   item released 4 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1"],"waiting":false}}'
   waiter partly 06:00:00 06:20:00 running
@@ -360,7 +362,7 @@ none='{"pendingBackgroundTasks":[]}' task='{"pendingBackgroundTasks":[{"taskId":
 at 06:19:59; same 'healthy background' "$(field healthy background)" 0
 at 06:21:01; parked healthy ''
 at 06:50:00; parked healthy ''; parked partly ''
-for id in closed unregistered refused released; do want $id absent; done
+for id in closed unregistered refused released unmatched; do want $id absent; done
 same 'woken run' "$(field woken run)" woken-r2; same 'woken background' "$(field woken background)" 0
 clean
 scan 'no model for a wait' --at 2026-12-25T06:50:00.000Z --provider "$tmp/model" --model fake

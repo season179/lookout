@@ -30,10 +30,13 @@ priv fn registered(run: str) -> str {
     """
     EXISTS(SELECT 1 FROM (
       SELECT coalesce(json_extract(b.payload_json,'$.input.waiting'),1) AS waiting,
-             row_number() OVER (PARTITION BY task.value ORDER BY b.ordinal DESC) AS pos
+             row_number() OVER (PARTITION BY task.value ORDER BY b.ordinal DESC,b.rowid DESC) AS pos
       FROM orchestration_v2_projection_turn_items b JOIN json_each(b.payload_json,'$.input.taskIds') task
       WHERE b.run_id=$run AND b.type='dynamic_tool' AND b.status='completed'
         AND json_extract(b.payload_json,'$.toolName') LIKE '%background_wait'
+        AND json_extract(b.payload_json,'$.output.isError') IS NOT 1
+        AND (json_type(b.payload_json,'$.output.structuredContent.matched') IS NOT 'array'
+          OR task.value IN (SELECT value FROM json_each(b.payload_json,'$.output.structuredContent.matched')))
         AND coalesce(json_extract(b.payload_json,'$.completedAt'),b.updated_at)<=(SELECT ts FROM clock)
     ) WHERE pos=1 AND waiting)
     """
@@ -82,6 +85,14 @@ priv fn query(at: str) -> str {
     let message_wait = registered("m.run_id")
     // Outside this time, only a registered wait makes an ended run worth reading.
     let lapsable = "(r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago)"
+    // A live scan can find even multi-day waits through T3's index of open items.
+    let recent_or_open = if live {
+        """
+        (r.completed_at>c.day_ago OR r.thread_id IN (
+          SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.childThreadId') END
+          FROM orchestration_v2_projection_turn_items WHERE status IN ('pending','running','waiting') AND type='subagent'))
+        """
+    } else { "1" }
     // T3 overwrites this list, so a replay cannot know what it held. Zero means listed or unknown.
     let unlisted = if live {
         """
@@ -108,7 +119,8 @@ priv fn query(at: str) -> str {
     assigned AS MATERIALIZED (
      SELECT r.run_id,r.thread_id,r.ordinal,r.completed_at,r.status FROM clock c CROSS JOIN orchestration_v2_projection_runs r
      CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
-     WHERE r.status IN ('completed','failed') AND r.completed_at<=c.ts
+     WHERE r.status IN ('completed','failed') AND r.completed_at<=c.ts AND $recent_or_open
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=c.ts)
        AND CASE WHEN NOT json_valid(t.payload_json) THEN $lapsable
          WHEN json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
            OR NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
@@ -127,7 +139,6 @@ priv fn query(at: str) -> str {
        AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
        AND json_extract(i.payload_json,'$.childThreadId')=r.thread_id AND json_extract(i.payload_json,'$.startedAt')<r.completed_at
        AND (i.status IN ('pending','running','waiting') OR json_extract(i.payload_json,'$.completedAt')>c.ts)
-       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=c.ts)
        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items o WHERE o.thread_id=r.thread_id AND o.type IN ('command_execution','dynamic_tool','subagent')
          AND coalesce(json_extract(o.payload_json,'$.startedAt'),o.updated_at)<=c.ts
          AND (o.status IN ('pending','running','waiting') OR json_extract(o.payload_json,'$.completedAt')>c.ts))
@@ -523,6 +534,9 @@ test "a damaged record stops a scan only if it can show whether an ended run lef
         }
         assert !scan_survives(tool)
         assert scan_survives("$newer$tool")
+        for age in ["-20 seconds","-2 days"] {
+            assert scan_survives("${newer}${tool}UPDATE orchestration_v2_projection_runs SET completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','$age') WHERE run_id='worker-run';")
+        }
         assert scan_survives("$unassigned$tool")
     }
 }
