@@ -194,6 +194,19 @@ priv fn query(at: str) -> str {
        max(v.type<>'user_message') AS worked
      FROM visible v LEFT JOIN waits w ON w.run_id=v.run_id GROUP BY v.run_id
     ),
+    -- A message can be a result only if no tool step or instruction started after it.
+    last_step AS MATERIALIZED (
+     SELECT run_id,max(started) AS started FROM visible WHERE type NOT IN ('assistant_message','reasoning') GROUP BY run_id
+    ),
+    closing AS MATERIALIZED (
+     SELECT run_id,started,finished,ended,phase,msg FROM visible
+     WHERE type='assistant_message' AND NOT open AND length(msg)>0
+       AND NOT EXISTS(SELECT 1 FROM last_step l WHERE l.run_id=visible.run_id AND l.started>visible.started)
+    ),
+    -- The registered wait is a property of the run, so it is read once for each run that needs it.
+    waited AS MATERIALIZED (
+     SELECT m.run_id FROM (SELECT DISTINCT run_id FROM closing) m WHERE $message_wait
+    ),
     -- Providers end turns with "waiting for the tests", sometimes marked as a final answer. An ended
     -- run has a result if it gives a verdict or promises nothing more. An active run needs both, unless
     -- it says that the work still running does not block the verdict.
@@ -212,19 +225,17 @@ priv fn query(at: str) -> str {
          OR substr(msg,-140) GLOB '*started *run.' OR substr(msg,-140) GLOB '*started *tests.'
          OR ends GLOB '*awaiting *' OR ends GLOB '*wait for *' OR head GLOB 'launched *' OR head GLOB 'i launched *'
          OR head GLOB 'started *' OR head GLOB 'i started *' OR ends GLOB '*kicked off *'
-         OR $message_wait AS interim,
+         OR run_id IN (SELECT run_id FROM waited) AS interim,
        ends GLOB '*not block*' OR ends GLOB '*n''t block*' OR ends GLOB '*n’t block*' OR ends GLOB '*not affect*'
          OR ends GLOB '*non-block*' OR ends GLOB '*nonblock*' AS harmless,
        ends GLOB '* now[ .,:]*' OR ends GLOB '* now running*' OR ends GLOB '*i am *ing *' OR ends GLOB '*i''m *ing *' OR ends GLOB '*i’m *ing *'
          OR ends GLOB '*next i *' OR ends GLOB '*next, i *' AS busy
-     FROM (SELECT *,substr(msg,1,600)||' ' AS head,substr(msg,1,600)||' '||substr(msg,-600)||' ' AS ends
-           FROM visible WHERE type='assistant_message' AND NOT open AND length(msg)>0) m
+     FROM (SELECT *,substr(msg,1,600)||' ' AS head,substr(msg,1,600)||' '||substr(msg,-600)||' ' AS ends FROM closing)
     ),
     results AS (
      SELECT m.run_id,max(m.finished) AS finished FROM messages m
      WHERE CASE WHEN m.ended THEN m.verdict OR (NOT m.interim AND m.phase IS NOT 'commentary')
                 ELSE (m.verdict AND m.harmless) OR ((m.verdict OR m.phase='final_answer') AND NOT m.interim AND NOT m.busy) END
-       AND NOT EXISTS(SELECT 1 FROM visible v WHERE v.run_id=m.run_id AND v.started>m.started AND v.type NOT IN ('assistant_message','reasoning'))
      GROUP BY m.run_id
     ),
     commands AS (
@@ -302,8 +313,9 @@ priv fn query(at: str) -> str {
            coalesce((SELECT group_concat(note,' | ') FROM (
              SELECT v.type || ' ' || CASE WHEN v.open THEN 'active'
                     ELSE v.status || ' ' || coalesce((SELECT $result FROM orchestration_v2_projection_turn_items i WHERE i.rowid=v.item),CASE WHEN v.msg IS NOT NULL THEN $remark END,'') END AS note
-             FROM visible v WHERE v.run_id=r.run_id AND v.type NOT IN ('reasoning','user_message')
-             ORDER BY v.ordinal DESC LIMIT 6
+             -- Here and in the notes below, choose the rows first, so that no other row's text is read and checked.
+             FROM (SELECT type,open,status,item,msg,ordinal FROM visible WHERE run_id=r.run_id AND type NOT IN ('reasoning','user_message')
+                   ORDER BY ordinal DESC LIMIT 6) v ORDER BY v.ordinal DESC
            )),'') AS activity,
            coalesce((SELECT text FROM asks WHERE thread_id=r.thread_id AND first=1),'') AS brief,
            coalesce((SELECT group_concat(who||': '||substr(text,1,500),char(10)) FROM (
@@ -347,15 +359,17 @@ priv fn query(at: str) -> str {
           SELECT 'command '||$shown_command||' ['||CASE WHEN c.open THEN 'active' ELSE c.status||coalesce(' exit '||c.code,'')||' '||max(0,unixepoch(c.finished)-unixepoch(c.started))||'s' END||']'||
              CASE WHEN c.times>1 THEN ' run '||c.times||' times' ELSE '' END||
              CASE WHEN c.outcome LIKE 'failed%' THEN coalesce(' => '||replace((SELECT $result FROM orchestration_v2_projection_turn_items i WHERE i.rowid=c.item),char(10),' '),'') ELSE '' END AS note
-          FROM (SELECT *,count(*) OVER(PARTITION BY cmd) AS times,row_number() OVER(PARTITION BY cmd ORDER BY n) AS k FROM commands WHERE run_id=r.run_id) c
-          WHERE c.k=1 ORDER BY c.open DESC,c.n LIMIT 6))||char(10),'')||
+          FROM (SELECT * FROM (SELECT *,count(*) OVER(PARTITION BY cmd) AS times,row_number() OVER(PARTITION BY cmd ORDER BY n) AS k FROM commands WHERE run_id=r.run_id)
+                WHERE k=1 ORDER BY open DESC,n LIMIT 6) c ORDER BY c.open DESC,c.n))||char(10),'')||
         coalesce((SELECT group_concat('said: '||text,char(10)) FROM (
-          SELECT $earlier AS text FROM visible v JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item
-          WHERE v.run_id=r.run_id AND v.type='assistant_message' AND NOT v.open ORDER BY v.ordinal DESC LIMIT 2))||char(10),'')||
+          SELECT $earlier AS text
+          FROM (SELECT item,ordinal FROM visible WHERE run_id=r.run_id AND type='assistant_message' AND NOT open ORDER BY ordinal DESC LIMIT 2) v
+          CROSS JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item ORDER BY v.ordinal DESC))||char(10),'')||
         coalesce((SELECT group_concat(note,char(10)) FROM (
-          SELECT 'failed tool '||coalesce(json_extract(i.payload_json,'$.toolName'),'')||' ('||count(*) OVER()||' failed in this run) '||coalesce($lookup,'')||' => '||coalesce($refusal,'') AS note
-          FROM visible v JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item
-          WHERE v.run_id=r.run_id AND v.type IN ('dynamic_tool','tool_call') AND v.status='failed' AND NOT v.open ORDER BY v.ordinal DESC LIMIT 3))||char(10),'')||
+          SELECT 'failed tool '||coalesce(json_extract(i.payload_json,'$.toolName'),'')||' ('||v.failures||' failed in this run) '||coalesce($lookup,'')||' => '||coalesce($refusal,'') AS note
+          FROM (SELECT item,ordinal,count(*) OVER() AS failures FROM visible
+                WHERE run_id=r.run_id AND type IN ('dynamic_tool','tool_call') AND status='failed' AND NOT open ORDER BY ordinal DESC LIMIT 3) v
+          CROSS JOIN orchestration_v2_projection_turn_items i ON i.rowid=v.item ORDER BY v.ordinal DESC))||char(10),'')||
         coalesce((SELECT group_concat('recent failure in this project ['||kind||']: '||text,char(10)) FROM (
           SELECT DISTINCT kind,text FROM faults WHERE project=r.project AND hit<=r.ts AND hit>=strftime('%Y-%m-%dT%H:%M:%fZ',r.ts,'-2 hours') ORDER BY hit DESC LIMIT 2))||char(10),'')||
         coalesce((SELECT group_concat(note,char(10)) FROM (
