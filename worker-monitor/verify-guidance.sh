@@ -550,6 +550,7 @@ step() {
   {
     for id in $moving; do
       if [ $1 = 2 ]; then item $id 12 file_change completed -0 -0 '{"fileName":"PRIVATE-file"}'
+      elif [ $id$1 = match0 ]; then cmd match 0 completed -0 -0 'make step-0' ok # T3 numbers items from zero.
       else cmd $id $((10 + $1)) completed -0 -0 "make step-$1" ok; fi
     done
     for id in stream talk waits; do msg $id $((10 + $1)) -0 "PRIVATE-note-$1"; done

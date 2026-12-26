@@ -413,6 +413,18 @@ struct SteeringTests {
         await w.pass(900, busy)
         expect(w.sent.count == 2, "repeated extra work ends there")
 
+        // Each new step hides the alert until the next assessment. One long streak is still one message.
+        w = World()
+        var first = w.clock - 170
+        let blinking = { [w.row((w.clock - 1_800_000_000) % 75 == 0 ? "repeated_overbuild" : "", "w1", ["event": "step \(w.clock)", "streak": ["first": first]])] }
+        await w.scan(blinking())
+        await w.pass(1500, blinking)
+        expect(w.sent.map(\.thread) == ["lead"], "one long streak: \(w.sent.map(\.time))")
+        await w.pass(60) { [w.row("", "w1", ["event": "step \(w.clock)"])] }
+        first = w.clock
+        await w.pass(240, blinking)
+        expect(w.sent.map(\.thread) == ["lead", "lead"], "a new streak after a clear: \(w.sent.map(\.time))")
+
         // A lead that shares the problem with its worker reads about both at once.
         w = World()
         let pair = { [w.row("duplicate", "lead"), w.row("duplicate", "w1")] }
