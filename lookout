@@ -44,7 +44,7 @@ sample() {
     def previous($now): if length == 1 then (.[0] | select(type=="object" and (.now|time_ok) and .now <= $now and
       (.free|type=="number" and .>=0) and (.scanned|time_ok))) // null else null end;
     def whole: type=="number" and .>=0 and .<=9007199254740991 and .==floor;
-    def usage: select(type=="object" and (.start|time_ok) and (.end|time_ok) and .start <= .end) // null |
+    def usage: select(type=="object" and (.start|time_ok and whole) and (.end|time_ok and whole) and .start <= .end) // null |
       # Damaged container readings must not hide the totals.
       if . != null and (.containers | type=="array" and all(.[]; type=="object" and (.id|type=="string") and
         (.bytes|whole)) | not) then .containers = null else . end;
@@ -162,7 +162,8 @@ docker_get() { # docker_get PATH FILTER
   answer='' reason=''
   if (( SECONDS >= 9 )); then reason='not checked, the time limit was reached'; return 1; fi
   local out
-  out=$(timeout -k 1 4 /usr/bin/curl -q --unix-socket "$socket" --noproxy '*' --proto '=http' -fsS \
+  out=$(set +e  # Capture both exit codes even when the request fails.
+    timeout -k 1 4 /usr/bin/curl -q --unix-socket "$socket" --noproxy '*' --proto '=http' -fsS \
     --max-time 3 --max-filesize 4194304 "http://localhost/$1" </dev/null 2>/dev/null 9>&- |
     jq -rse 'def whole: type=="number" and .>=0 and .<=9007199254740991 and .==floor;
       select(length == 1) | .[0] | '"$2" 2>/dev/null

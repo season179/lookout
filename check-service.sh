@@ -826,7 +826,8 @@ damaged() { # damaged EDIT
   jq "$1" "$file" > "$HOME/damaged"; cp "$HOME/damaged" "$file"
   check "docker: a scan survives a prior $1" alert
 }
-for edit in '.docker.end=99999999999' '.docker.start=.docker.end+1' '.docker.end="x"' 'del(.docker.start)' '.docker="text"' '.docker=[]' \
+for edit in '.docker.start-=0.5' '.docker.start-=1|.docker.end-=0.5' \
+  '.docker.end=99999999999' '.docker.start=.docker.end+1' '.docker.end="x"' 'del(.docker.start)' '.docker="text"' '.docker=[]' \
   '.docker=null' 'del(.docker)' '.now=99999999999' '.docker.start-=900000|.docker.end-=900000|.now-=900000'; do
   damaged "$edit"
   check "docker: a prior $edit is not compared" grew '.images==null and .buildCache==null and .volumes==null and .groups==[] and .containersAvailable==false'

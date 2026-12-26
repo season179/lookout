@@ -259,8 +259,9 @@ extension DiskEvent {
         guard let docker else { return "Not available. Lookout could not compare Docker sizes for this alert." }
         guard docker.containersAvailable else { return "Not available. Lookout could not compare running containers." }
         guard dockerGrowth.isEmpty else { return nil }
-        return docker.failures.isEmpty ? "No growth found in running containers."
-            : "No growth found in the running containers that Lookout could compare."
+        let partial = docker.failures.contains { $0.hasPrefix("Container ") || $0.hasPrefix("Running containers:") }
+        return partial ? "No growth found in the running containers that Lookout could compare."
+            : "No growth found in running containers."
     }
 
     /// Parts and containers without a comparison, each with its reason.

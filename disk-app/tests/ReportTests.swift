@@ -130,6 +130,9 @@ struct ReportTests {
             && blocked?.docker?.images == 4_000_000_000 && blocked?.dockerGap != nil, blocked?.dockerGap as Any)
         let quiet = docker(measured.replacing("2000000000", with: "0"))
         let clean = docker(#""groups":[],"images":0,"buildCache":0,"volumes":0,"failures":[],"containersAvailable":true"#)
+        let volumeOnly = docker(#""groups":[],"images":0,"buildCache":0,"volumes":null,"failures":["Volumes: timed out"],"containersAvailable":true"#)
+        check("missing volumes leave container coverage unchanged", volumeOnly?.dockerGap == clean?.dockerGap
+              && volumeOnly?.dockerFailures == ["Volumes: timed out"])
         check("no growth, partial and unavailable each say something different",
               Set([blocked, quiet, clean].map { $0?.dockerGap ?? "" }).count == 3 && clean?.dockerFailures == [])
         let nothing = docker(#""groups":[],"images":null,"buildCache":null,"volumes":null,"failures":["Docker: no earlier reading"],"containersAvailable":false"#)

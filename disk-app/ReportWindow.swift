@@ -194,9 +194,17 @@ struct EventView: View {
             gap(event.dockerGap)
             rows(event.dockerGrowth.map { ($0.name, "+" + size($0.bytes), nil) })
             note(event.dockerNote)
-            if !event.dockerFailures.isEmpty {
+            let failures = event.dockerFailures
+            if !failures.isEmpty {
                 subheading("Missing measurements")
-                ForEach(Array(event.dockerFailures.enumerated()), id: \.offset) { note($0.element) }
+                ForEach(failures.indices.prefix(10), id: \.self) { note(failures[$0]) }
+                if failures.count > 10 {
+                    DisclosureGroup("More missing measurements (\(failures.count - 10))") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(failures.indices.dropFirst(10), id: \.self) { note(failures[$0]) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
             }
         }
     }
