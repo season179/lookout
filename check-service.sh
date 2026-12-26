@@ -483,13 +483,17 @@ case_home fallbacks
 monitor="$HOME/.local/state/t3-worker-monitor"
 mkdir -p "$monitor"
 check 'fallbacks: no history is not an error' lookout fallbacks
-echo '[{"code":"","name":"task one","advice":"","source":"fallback","fallback_reason":"Current reason."},
+echo '{}' > "$monitor/fallbacks.json"
+check 'fallbacks: reject damaged history' refused "$HOME/src/lookout" fallbacks
+echo '[{"code":"","name":"task one","model":"m","advice":"","source":"fallback","fallback_reason":"Current reason."},
+  {"code":"","name":"legacy","advice":"","source":"fallback","fallback_reason":""},
   {"code":"","name":"task two","advice":"","source":"local","fallback_reason":""}]' > "$monitor/latest.json"
 echo '[{"id":"a","run":"a-r1","name":"task old","model":"m","provider":"drex","checked":1800000000,"fallback_reason":"Past reason."},
   {"id":"b","run":"b-r1","name":"task \u001b[31mnew","model":"m","provider":"drex","checked":1800000060,"fallback_reason":"Later reason."}]' > "$monitor/fallbacks.json"
 for command in status alerts; do
   lookout "$command" > "$HOME/readout" 2>/dev/null || true
-  check "$command: shows the reason without a signal" grep -q 'task one.*Current reason\.' "$HOME/readout"
+  check "$command: shows the reason without a signal" has '"task one" · "m" · "Current reason."' "$HOME/readout"
+  check "$command: older report" has '"legacy" · "Unknown model" · "Reason unavailable from this scan."' "$HOME/readout"
   check "$command: a run without a fallback stays hidden" refused grep -q 'task two' "$HOME/readout"
 done
 check 'fallbacks: the history is readable' lookout fallbacks

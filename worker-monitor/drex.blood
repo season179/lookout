@@ -139,10 +139,8 @@ priv fn drex_reply(raw: str) -> Result<Judgment, str> {
     if n < 4 || raw.byte(n - 4) != '\n' { return .Err("Drex sent no HTTP status.") }
     let status = std.num.parse_u64(raw[n - 3..n]) ?? 0
     if status < 100 { return .Err("Drex sent no HTTP status.") }
-    if status >= 400 { return .Err(http_reason("Drex", status)) }
-    let answer = drex_response(raw[0..n - 4])
-    if status >= 300 && answer.is_err() { return .Err(http_reason("Drex", status)) }
-    answer
+    if status < 200 || status >= 300 { return .Err(http_reason("Drex", status)) }
+    drex_response(raw[0..n - 4])
 }
 
 priv fn drex_run_reason(f: RunFailure) -> str {
@@ -181,11 +179,12 @@ priv fn drex(evidence: str, model: str) -> Result<Judgment, str> needs { std.sys
     let key = drex_key()?
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.env = .Some(["NACE_API_KEY=$key", "BODY=${drex_request(evidence, model)}"])
-    cmd.args = ["-q","--silent","--write-out","\\n%{http_code}","--max-time","4","--proto","=https",
+    cmd.args = ["-q","--fail","--silent","--write-out","\\n%{http_code}","--max-time","4","--proto","=https",
         "--variable","%NACE_API_KEY","--expand-header","Authorization: Bearer {{NACE_API_KEY}}",
         "--variable","%BODY","--expand-data-binary","{{BODY}}","-H","Content-Type: application/json",
         "https://console.nace.ai/v1/systemone"]
-    match run_limited(move cmd, 5) {
+    // On HTTP errors curl exits 22 and --fail omits the potentially binary body.
+    match run_limited(move cmd, 5, 22) {
         .Ok(raw) => drex_reply(raw)
         .Err(f) => .Err(drex_run_reason(f))
     }
@@ -285,7 +284,8 @@ test "drex: a reply is judged by its HTTP status first" {
     let body = drex_sample(drex_sample_answer("choice", "waiting", "0.5"), drex_sample_answer("choice", "s15", "0.5"))
     assert drex_reply("$body\n200").is_ok()
     assert drex_reply("$body\n\n200").is_ok()
-    for status in 400..=599 {
+    for status in 100..=599 {
+        if status >= 200 && status < 300 { continue }
         assert drex_test_reason("$body\n$status") == drex_test_reason("SECRET\n$status")
         assert drex_test_reason("$body\n$status").contains("(HTTP $status)")
     }

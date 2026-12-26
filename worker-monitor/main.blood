@@ -84,7 +84,7 @@ priv fn run_reason(who: str, f: RunFailure) -> str {
     }
 }
 
-priv fn run_limited(move cmd: std.sys.Command, seconds: u64) -> Result<str, RunFailure> needs { std.sys.Process } {
+priv fn run_limited(move cmd: std.sys.Command, seconds: u64, allowed_exit: u8 = 0) -> Result<str, RunFailure> needs { std.sys.Process } {
     cmd.timeout_ns = seconds * 1000000000
     let out = match try std.sys.run_bytes(cmd, 8388608) {
         .Ok(done) => done
@@ -94,7 +94,7 @@ priv fn run_limited(move cmd: std.sys.Command, seconds: u64) -> Result<str, RunF
     if out.timed_out { return .Err(.Timeout) }
     if out.truncated { return .Err(.Oversized) }
     match out.status {
-        .Code { code } => { if code != 0 { return .Err(.Exit { code }) } }
+        .Code { code } => { if code != 0 && code != allowed_exit { return .Err(.Exit { code }) } }
         .Signal { number } => return .Err(.Signal { number })
         .Unknown => return .Err(.Unknown)
     }
