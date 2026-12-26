@@ -50,6 +50,7 @@ Each sweep checks local facts even when a model decision is cached. It selects o
 | A worker's question has waited a minute, or a run asked for three approvals in ten minutes, even if resolved | The lead checks for a path that is already allowed. A thread with an open request cannot receive a message. |
 | Identical pending commands under one lead, overlapping assignments or review outside scope | The lead checks ownership, the original request and whether the issue also occurs on the base version. |
 | Extra work, drift or enough evidence to answer | The worker checks the latest request and whether another step could change the answer. A concrete safety risk goes directly to the lead to explain. |
+| Extra work suspected on several steps in a row | The lead decides which remaining step could change the outcome, then justifies it or wraps up. Required checks, real bug fixes and safety work stay. |
 | Repeated failures, a setup problem or a quiet command | The worker checks what actually started, its log, prerequisites and the last result. The lead hears about an unresolved issue after two minutes without progress. |
 
 An active lead doing its own work gets guidance directly. Lookout can wake a normally finished lead for an outstanding assignment. It uses T3's steer mode for running threads and queues a turn only for an idle lead. It checks again before sending. T3 can change runs between the last check and receipt. A mismatched receipt is unconfirmed.
@@ -83,7 +84,7 @@ The local default is a small rules-based decision tree. It sets the next delay a
 1. What best describes progress against the request, including whether intervention would help?
 2. When should Lookout check again?
 
-Local signals take priority without a Drex call. The first answer alone supplies the confidence for intervention. A new instruction invalidates a saved judgment. New activity invalidates old guidance. If nothing changes, Lookout retains the answer for up to 315 seconds and checks again sooner if new evidence arrives after the chosen interval. At that limit, Lookout reassesses an unresolved warning and retires a healthy answer. Lookout’s own messages do not count as progress.
+Local signals take priority without a Drex call. The first answer alone supplies the confidence for intervention. A new instruction invalidates a saved judgment. New activity invalidates old guidance, except a repeated overbuild alert, which lasts until its next assessment. If nothing changes, Lookout retains the answer for up to 315 seconds and checks again sooner if new evidence arrives after the chosen interval. At that limit, Lookout reassesses an unresolved warning and retires a healthy answer. Lookout’s own messages do not count as progress.
 
 The adapter uses the system curl. The default model is pinned to drex-max-v2.5.
 
@@ -96,6 +97,8 @@ Choose another decision model with `./service.sh start /absolute/path/to/adapter
 ```
 
 Drex labels are `advancing`, `waiting`, `looping`, `blocked`, `delegation`, `review_scope`, `overbuild`, `risk` and `unknown`. The overbuild choice includes going off track and continuing after enough evidence. External adapters can also distinguish `scope` and `enough`. Confidence ranges from 0 to 1. Drex can choose 15, 30, 45, 75, 120, 195 or 315 seconds directly on each assessment. It can jump from 315 to 15 and back. Other adapters may return any whole number of seconds from 15 through 315. The monitor checks each due time on the next 15-second sweep. A change of signal, provider or model invalidates the previous decision. Intervention requires a score of at least 0.85. Scope judgments also require a brief or direction and evidence of work. This is a starting threshold, not a measured accuracy guarantee. A provider cannot clear a rule signal.
+
+Weaker `overbuild` answers can add up. Lookout reports `repeated_overbuild` after three or more in a row on different work steps, at least 120 seconds from first to last, if the latest scores at least 0.50. New output from the same command is not a new step. The count starts again after any other answer, a failed check, a local signal, new instructions, a new run or more than six minutes without an answer. It adds no model calls.
 
 An adapter has five seconds. After seven seconds of assessment work no more calls start in this sweep. Deferred jobs keep priority in the next sweep. Sleep and overload may delay assessments. The recorded source distinguishes rule, local, drex, external adapter path, fallback and deferred.
 

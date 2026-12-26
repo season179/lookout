@@ -65,6 +65,9 @@ let rules: [Rule] = [
     Rule(code: "review_scope", family: "review_scope", leadFirst: true,
          what: "A review may have moved beyond the original request.",
          next: "Compare each open finding with the request and with the base version. Keep real regressions. Separate new issues so that they do not hold up this change."),
+    Rule(code: "repeated_overbuild", family: "scope", leadFirst: true,
+         what: "Several recent steps in a row may be more than the request needs.",
+         next: "Decide which remaining step could materially change the outcome. If one could, justify it and continue. Otherwise wrap up, or drop the optional work. Keep required checks, fixes for real bugs and safety work."),
     Rule(code: "enough", family: "scope",
          what: "There may already be enough evidence to deliver.",
          next: "Check whether a remaining step could change the answer. If none can, deliver now and name what is unverified."),
@@ -488,7 +491,7 @@ func message(_ rule: Rule, to target: String, _ rows: [(row: Row, earlier: Incid
         var line = "- \(row.id == target ? "This run" : "Worker \(shortID(row.id))"): \(facts(row, now: now))."
         if let earlier, earlier.stage == .worker, row.id != target {
             line += earlier.reached
-                ? " Lookout messaged this worker \(duration(now - earlier.sent)) ago and sees no new step since."
+                ? " Lookout messaged this worker \(duration(now - earlier.sent)) ago and \(rule.leadFirst ? "still sees this pattern" : "sees no new step since")."
                 : " Lookout could not confirm that its message reached this worker."
         }
         lines.append(line)
@@ -820,7 +823,10 @@ struct Steering {
         if !rule.leadFirst || rule.checks.contains(.silence), time - resumed < Limit.settle { throw Hold.resumed }
         let first: (Stage, String) = row.parent.isEmpty ? (.solo, row.id) : rule.leadFirst ? (.lead, row.parent) : (.worker, row.id)
         guard let incident else { return first }
-        if incident.stage == .worker, !row.event.isEmpty, time - incident.since >= Limit.cooldown { return (.lead, row.parent) }
+        // New steps are part of a repeated pattern, so they do not restart the wait for the lead.
+        if incident.stage == .worker, !row.event.isEmpty, time - (rule.leadFirst ? incident.sent : incident.since) >= Limit.cooldown {
+            return (.lead, row.parent)
+        }
         // Only a send that certainly failed is tried again.
         if incident.notSent, incident.attempts < Limit.attempts, time - incident.sent >= Limit.cooldown {
             return (incident.stage, incident.target)

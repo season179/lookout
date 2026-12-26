@@ -1,5 +1,17 @@
 namespace monitor
 
+/// Consecutive overbuild judgments in one run under the same instructions. Holds counters and times only.
+@derive(std.Json, Copy)
+priv struct Streak {
+    /// Distinct work steps judged so far, and the highest item number among them.
+    steps: u64 = 0
+    item: u64 = 0
+    /// Times of the first and latest counted steps, then of the latest judgment.
+    first: u64 = 0
+    last: u64 = 0
+    judged: u64 = 0
+}
+
 @derive(std.Json)
 priv struct Report {
     id: str
@@ -30,6 +42,7 @@ priv struct Report {
     cpu: str = "unknown"
     delivery: str = ""
     permissions_sent: u64 = 0
+    streak: Streak = Streak {}
 }
 
 priv fn state_path(home: str) -> str {
@@ -84,15 +97,60 @@ priv fn duplicate(s: Sample, all: Vec<Sample>) -> bool {
     false
 }
 
+/// Missing or redacted instructions can change what counts as scope.
+priv fn scope_evidence(s: Sample) -> bool {
+    let withheld = "[withheld: possible credential]"
+    if s.brief.contains(withheld) || s.direction.contains(withheld) || s.goal.contains(withheld) { return false }
+    !(s.brief.is_empty() && s.direction.is_empty() && s.goal.is_empty()) && !(s.work.is_empty() && s.activity.is_empty())
+}
+
 priv fn guidance_code(s: Sample, j: Judgment) -> str {
     if j.confidence < 0.85 { return "" }
     if j.progress == "blocked" || j.progress == "looping" { return "investigate" }
-    // Missing or redacted instructions can change what counts as scope.
-    let withheld = "[withheld: possible credential]"
-    if s.brief.contains(withheld) || s.direction.contains(withheld) || s.goal.contains(withheld) { return "" }
-    if !guidance(j.progress) || (s.brief.is_empty() && s.direction.is_empty() && s.goal.is_empty()) ||
-        (s.work.is_empty() && s.activity.is_empty()) { return "" }
+    if !guidance(j.progress) || !scope_evidence(s) { return "" }
     j.progress.clone()
+}
+
+/// One weak overbuild judgment proves little. Several in a row on new steps deserve a question to the lead.
+priv const STREAK_STEPS: u64 = 3
+priv const STREAK_SECONDS: u64 = 120
+priv const STREAK_CONFIDENCE: f64 = 0.5
+/// The longest cached judgment, plus a few late sweeps. A longer gap starts again.
+priv const STREAK_GAP: u64 = MAX_DELAY + 45
+
+/// The item number of the latest work step, or zero. Later output or completion keeps the number.
+priv fn work_item(s: Sample) -> u64 {
+    let parts = s.event.split(":")
+    if parts.len() < 3 { return 0 }
+    let talk: Vec<str> = ["user_message", "approval_request", "user_input_request"]
+    if talk.contains(parts[0]) { return 0 }
+    // A status message about an open command is not a new step.
+    if parts[0] == "assistant_message" && s.pending > 0 { return 0 }
+    std.num.parse_u64(parts[1]) ?? 0
+}
+
+/// Whether an earlier streak still describes this run, its instructions and its judge.
+priv fn same_streak(p: Report, now: u64, o: Options, s: Sample) -> bool {
+    p.run == s.run && p.revision == s.revision && p.parent == s.parent && p.provider == o.provider && p.model == o.model &&
+        p.streak.judged <= now && now - p.streak.judged <= STREAK_GAP
+}
+
+/// Adds one fresh overbuild judgment. The caller drops the streak after any other result.
+priv fn extend(old: Streak, now: u64, s: Sample) -> Streak {
+    let next = old
+    next.judged = now
+    let item = work_item(s)
+    if item > old.item {
+        if old.steps == 0 { next.first = now }
+        next.steps += 1
+        next.item = item
+        next.last = now
+    }
+    next
+}
+
+priv fn repeated(k: Streak, j: Judgment) -> bool {
+    k.steps >= STREAK_STEPS && k.last - k.first >= STREAK_SECONDS && j.confidence >= STREAK_CONFIDENCE
 }
 
 priv fn advice_for(code: str) -> str {
@@ -103,6 +161,7 @@ priv fn advice_for(code: str) -> str {
         "review_scope" => "Check whether this finding is caused by the change and blocks the requested result."
         "scope" => "Compare current work with the latest brief and return to the requested outcome."
         "overbuild" => "Possible overengineering. Check whether a simpler step or the evidence already available would satisfy the request."
+        "repeated_overbuild" => "Several steps in a row look like more than the request needs. Ask which remaining step could change the outcome."
         "enough" => "Check if the requested result can be delivered now. Separate any optional follow-up."
         "risk" => "A concrete risk may justify wider work. Preserve safeguards and explain the change of scope."
         _ => explain(code)
@@ -129,7 +188,8 @@ priv fn hold_unchanged(p: Report, now: u64) -> bool {
 priv fn reuse(old: Report, now: u64, signal: str, o: Options, s: Sample) -> bool {
     if old.revision != s.revision || old.parent != s.parent { return false }
     // New work invalidates advice immediately. Healthy work still gets its full interval.
-    if old.signal.is_empty() && (!old.code.is_empty() || old.source == "rule") && old.event != s.event {
+    // A repeated pattern outlasts one step, so it keeps the interval too and adds no calls.
+    if old.signal.is_empty() && (!(old.code.is_empty() || old.code == "repeated_overbuild") || old.source == "rule") && old.event != s.event {
         // Streaming output from the same open command should not cause a call on every scan.
         let .Ok(at) = try old.event.find(":active@") else { return false }
         if old.source == "rule" || !s.event.starts_with(old.event[0..at+8]) { return false }
@@ -188,6 +248,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
         let silence: u64 = 0
         let cached: Option<Report> = .None
         let original_due = now
+        let streak = Streak {}
         for p in prev {
             if p.run == s.run {
                 if p.source == "deferred" && p.provider == o.provider && p.model == o.model && p.signal == signal {
@@ -195,6 +256,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
                 }
                 prior = p.judgment.progress.clone()
                 silence = p.quiet
+                if same_streak(p, now, o, s) { streak = p.streak }
                 unchanged = same_evidence(p, now, signal, o, s, probe)
                 if reuse(p, now, signal, o, s) {
                     cached = .Some(p.clone())
@@ -203,7 +265,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
                         let kept = p.clone()
                         kept.due = p.checked + MAX_DELAY
                         cached = .Some(move kept)
-                    } else if !p.code.is_empty() {
+                    } else if !p.code.is_empty() && p.code != "repeated_overbuild" {
                         // Reassess an unresolved warning at the safety limit.
                         unchanged = false
                     }
@@ -266,14 +328,18 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
             }
         }
         let due = if source == "deferred" { original_due } else { now + j.seconds }
-        if code.is_empty() { code = guidance_code(s, j) }
+        if source == o.provider && signal.is_empty() && j.progress == "overbuild" && scope_evidence(s) {
+            streak = extend(streak, now, s)
+        } else if source != "deferred" || !signal.is_empty() { streak = Streak {} }
+        if code.is_empty() { code = if repeated(streak, j) { "repeated_overbuild" } else { guidance_code(s, j) } }
         let advice = advice_for(code)
         results.push(Report {
             id: s.id.clone(), parent: s.parent.clone(), run: s.run.clone(), name: s.name.clone(), code: code, advice: advice,
             quiet: s.quiet, pending: s.pending, process_matches: n, provider: o.provider.clone(), model: o.model.clone(),
             source: source, fallback_reason: reason, judgment: j, observed: now, checked: now, due: due, signal: signal,
             revision: s.revision.clone(), event: s.event.clone(), assessed_event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
-            command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone(), permissions_sent: permissions_sent
+            command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone(), permissions_sent: permissions_sent,
+            streak: streak
         })
     }
     results
