@@ -14,7 +14,8 @@ bin="$HOME/.local/bin"
 dest="$bin/lookout"
 dir="$HOME/.local/state/lookout"
 app="$HOME/Applications/Lookout.app"
-# Only replace known copies from ea05dae and 27011f2.
+# Only replace known copies from ea05dae, 27011f2 and fc651e0.
+disk_reports=5f7d9e01c554b046312288191bc5d83cc2359134cadedfa746898606fc947c58
 previous=01aec3249b690d8c8897453c791068a01e1dedc1d64d2dc41220e533f9076fb8
 prior=504a8a40f475b17277e1b798e3e5e5d60b3cdc109a0161da5b011eb3978924f7
 
@@ -34,7 +35,7 @@ if cmp -s lookout "$dest"; then
   exit
 fi
 digest=$(shasum -a 256 < "$dest")
-[[ $digest == "$previous  -" || $digest == "$prior  -" ]] || fail "Refusing to overwrite $dest"
+[[ $digest == "$previous  -" || $digest == "$prior  -" || $digest == "$disk_reports  -" ]] || fail "Refusing to overwrite $dest"
 
 # A rename leaves a command that is already running on the old file.
 tmp=$(mktemp "$bin/.lookout.XXXXXXXX")

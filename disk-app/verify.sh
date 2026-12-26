@@ -1,10 +1,10 @@
 #!/bin/bash
 # Test the disk report app without the real HOME, jobs, notifications or the network.
-# Usage: verify.sh [report|recent|bundle]. Without an argument, all parts run.
+# Usage: verify.sh [report|recent|cleanup|bundle]. Without an argument, all parts run.
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all}
-case $part in all|report|recent|bundle) ;; *) echo 'use report, recent or bundle' >&2; exit 2 ;; esac
+case $part in all|report|recent|cleanup|bundle) ;; *) echo 'use report, recent, cleanup or bundle' >&2; exit 2 ;; esac
 realhome=$HOME
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 server=
@@ -57,6 +57,17 @@ if [[ $part == all || $part == recent ]]; then
   swiftc -parse-as-library -warnings-as-errors Recent.swift tests/RecentTests.swift -o "$tmp/recent"
   "$tmp/recent"
 fi
+if [[ $part == all || $part == cleanup ]]; then
+  swiftc -O -parse-as-library -warnings-as-errors CleanupTypes.swift CleanupPolicy.swift CleanupStore.swift \
+    tests/CleanupTests.swift -o "$tmp/cleanup"
+  "$tmp/cleanup"
+  swiftc -parse-as-library -warnings-as-errors CleanupTypes.swift CleanupWindow.swift Report.swift ReportWindow.swift \
+    tests/CleanupWindowTests.swift -o "$tmp/cleanup-window"
+  "$tmp/cleanup-window"
+  swiftc -parse-as-library -warnings-as-errors CleanupTypes.swift CleanupProbe.swift CleanupEvidence.swift \
+    tests/CleanupProbeTests.swift -o "$tmp/cleanup-probe"
+  "$tmp/cleanup-probe"
+fi
 [[ $part == all || $part == bundle ]] || exit 0
 
 app="$tmp/Lookout.app"
@@ -100,7 +111,7 @@ search() { profile=read-only run --recent $((now - 300)) "$now" > "$tmp/groups";
 check 'recent: a read-only search succeeds' search
 check 'recent: the output has the shape that lookout accepts' jq -se 'length == 1 and (.[0] |
   (.partial|type=="boolean") and (.groups|type=="array") and all(.groups[]; (.name|type=="string") and (.bytes|type=="number")))' "$tmp/groups"
-for args in '--recent' '--recent x y' "--recent $now" '--notify' '--unknown'; do
+for args in '--recent' '--recent x y' "--recent $now" '--notify' '--cleanup-scan extra' '--unknown'; do
   # Word splitting builds the argument list.
   # shellcheck disable=SC2086
   check "arguments: '$args' is refused" declined run $args
@@ -110,5 +121,42 @@ check 'notify: a missing report is refused' declined run --notify "$id"
 mkdir -p "$HOME/.local/state/lookout"
 echo '{' > "$HOME/.local/state/lookout/latest.json"
 check 'notify: a damaged report is refused' declined run --notify "$id"
+
+# The real worktree check, on a made-up clone. No case here is old enough to send a notification.
+cleanup="$HOME/.local/state/lookout/cleanup.json"
+rows() { jq -e "$1" "$cleanup"; }
+tree() { (cd "$HOME/.clove" && find . -exec stat -f '%Sp %z %m %N' {} + | sort && find . -type f -exec shasum {} + | sort); }
+check 'cleanup: a scan without Clove succeeds' run --cleanup-scan
+check 'cleanup: a scan without Clove finds nothing' rows '.complete and .visibleCount==0 and .incidents==[]'
+clone="$HOME/.clove/repos/example/clones/demo"
+mkdir -p "$clone"
+echo demo-id > "$clone/id"
+echo "{\"path\":\"$HOME/volume\",\"created_at\":5}" > "$clone/meta.json"
+check 'cleanup: a clone that nobody removes is not listed' run --cleanup-scan
+check 'cleanup: it has no record' rows '.complete and .incidents==[]'
+echo '{}' > "$clone/remove-when-free.json"
+before=$(tree)
+check 'cleanup: a scan with a waiting clone succeeds' run --cleanup-scan
+check 'cleanup: the waiting clone is recorded, not yet shown' rows '.complete and .visibleCount==0 and (.incidents|length)==1 and
+  (.incidents[0] | .seconds==0 and (.notified|not) and .observation.pending and .observation.name=="demo" and .observation.repo=="example")'
+check 'cleanup: the report is current' rows "(.now|. >= $now and . <= $(date +%s))"
+jq '.now -= 300 | .incidents[0] |= (.seconds=1700 | .snoozedUntil=99999999999) | .incidents[0].id="kept"' "$cleanup" > "$tmp/aged"
+cp "$tmp/aged" "$cleanup"
+check 'cleanup: a later scan succeeds' run --cleanup-scan
+check 'cleanup: a later scan adds the time and keeps the snooze' rows '.visibleCount==1 and (.incidents|length)==1 and
+  (.incidents[0] | .id=="kept" and .seconds>=2000 and .snoozedUntil==99999999999 and (.notified|not))'
+echo '{' > "$clone/meta.json"
+check 'cleanup: a scan with unreadable Clove data succeeds' run --cleanup-scan
+check 'cleanup: unreadable Clove data keeps the record' rows '(.complete|not) and .visibleCount==1 and .incidents[0].id=="kept"'
+echo "{\"path\":\"$HOME/volume\",\"created_at\":5}" > "$clone/meta.json"
+check 'cleanup: a scan writes nothing in Clove state' test "$(tree | sed 's/ [0-9]* \.\/repos\/example\/clones\/demo\/meta.json$//')" = \
+  "$(sed 's/ [0-9]* \.\/repos\/example\/clones\/demo\/meta.json$//' <<<"$before")"
+rm -r "$clone"
+check 'cleanup: a scan after the removal succeeds' run --cleanup-scan
+check 'cleanup: a removed clone leaves the report' rows '.complete and .visibleCount==0 and .incidents==[]'
+ln -s "$tmp/aged" "$tmp/link"; mv -f "$tmp/link" "$cleanup"
+before=$(shasum "$tmp/aged")
+check 'cleanup: a linked report is refused' declined run --cleanup-scan
+check 'cleanup: the target of the link is unchanged' test "$(shasum "$tmp/aged")" = "$before"
 echo "Bundle checks: $passed passed, $failed failed"
 [[ $failed == 0 ]]

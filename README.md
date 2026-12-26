@@ -1,13 +1,14 @@
 # Lookout
 
-Lookout watches T3 work and disk usage on this Mac. Two independent Blood programs run under separate login jobs. The command combines their reports. The worker job can also [send guidance in T3](worker-monitor/README.md#send-guidance-in-t3) when enabled. Neither job deletes files, interrupts work or answers prompts.
+Lookout watches T3 work, disk usage and worktrees waiting for Clove to remove them on this Mac. Two independent login jobs collect the reports. The worker job can also [send guidance in T3](worker-monitor/README.md#send-guidance-in-t3) when enabled. Neither job deletes files, interrupts work or answers prompts.
 
 ```sh
-lookout             # Current worker signals, free space and inventory
+lookout             # Worker signals, disk inventory and waiting worktrees
 lookout disk        # Disk report with guidance for each item
-lookout alerts      # Current worker signals and the last 50 disk alert events
+lookout alerts      # Worker signals, recent disk alerts and waiting worktrees
 lookout fallbacks   # Why the last 100 failed model checks used local rules
-lookout --json      # Both snapshots with freshness flags
+lookout cleanup     # Waiting worktrees, applications and open references
+lookout --json      # All three snapshots with freshness flags
 lookout scan        # Take the next disk sample now, using the usual inventory rules
 ```
 
@@ -38,6 +39,25 @@ Lookout picks up due tasks on the next 15-second scan. A change in the task's wa
 The last answer time reflects the most recent Drex decision the menu has seen since it started. It stays visible when no workers are active. Local checks run on every scan, even when Drex supplies the decision.
 
 With the Xcode command line tools installed, run `./menu-bar/service.sh start` once to build the icon and start it at login. **Quit Lookout Menu** hides it until the next login or start. Use `./menu-bar/service.sh stop` to disable it, then start again to install a new build. The worker and disk jobs run independently. Run `./menu-bar/verify.sh` to check the menu without changing the installed jobs.
+
+## Worktree cleanup
+
+Choose **Worktree Cleanup…** from the menu or run `lookout cleanup`. The disk job checks every five minutes while the Mac is awake. It looks for a removal Clove has already requested or repeated failures to eject a clone. A merged pull request alone never starts a timer.
+
+| Observed wait | What happens |
+| --- | --- |
+| Under 30 minutes | Lookout gives Clove time to retry quietly. |
+| 30 minutes | The worktree appears in the report and menu count. |
+| 6 hours | A stable background process that appears to have kept only its working directory can trigger an alert. |
+| 24 hours | Other unresolved cases can trigger an alert, including ones where Lookout cannot identify the holder. |
+
+Evidence of ongoing work pauses alerts and resets the quiet period. Gaps over eleven minutes do not count toward the wait. Lookout groups newly due cases in one notification and alerts once per incident. You can snooze an upcoming alert for a day or undo the snooze. Clicking a notification opens the current list. Resolved worktrees leave the list quietly.
+
+The report shows what Lookout could see. An open editor may still contain unsaved work. A service can hold a folder as its working directory even when no container uses it. Start shared services from your home directory, then run project commands in the worktree. For example, use `(cd "$HOME" && orb start)`. For temporary project services, arrange for the task that started them to release them when it finishes.
+
+Lookout reads local Clove state and new entries in the PR watcher's log. It checks open files, T3 activity and running containers through local Docker sockets, including OrbStack. A file open for writing counts as possible ongoing work even if the process is idle. Other users' processes, remote engines and activity inside a VM may be invisible. Lookout never stops a process, unmounts a volume or runs a cleanup command. Clove owns removal and retries.
+
+The current incidents and log position live in `~/.local/state/lookout/cleanup.json`. The first check starts at the end of the log. Without a pending request, Lookout needs eject failures on separate checks and drops the case after two hours without another failure. A failed check leaves the previous evidence available. If the file is damaged, preserve it under a different name to let the next check start over.
 
 ## Disk
 
@@ -84,6 +104,7 @@ From this folder with Blood 0.0.23, the Xcode command line tools and macOS tools
 (cd disk-monitor && blood test && blood check && blood lint && blood build -o lookout-disk && ./verify.sh)
 ./check-service.sh
 ./disk-app/verify.sh
+./menu-bar/verify.sh
 (cd worker-monitor && blood test && blood check && blood lint && blood build -o monitor && ./verify.sh && ./verify-guidance.sh && ./verify-steering.sh && ./verify-service.sh)
 ```
 
@@ -96,16 +117,16 @@ For a new installation, install the app first. The disk service refuses to start
 
 `./disk-app/install.sh` builds and signs `~/Applications/Lookout.app` on this Mac, then opens it to ask for notification permission. Run it again to upgrade. It refuses to replace an app that it did not install or that has changed. Quit Lookout.app before an upgrade, because an open copy keeps running the old version. To build without installing, run `./disk-app/build.sh OUTPUT.app` with a new path.
 
-To upgrade an existing installation from before Lookout.app, update the app and the command. The disk job can stay loaded.
+To add worktree monitoring to an existing installation, update the app and the command. The disk job can stay loaded.
 
 ```sh
 ./disk-app/install.sh
 ./disk-app/upgrade-command.sh
 ```
 
-`upgrade-command.sh` replaces only `~/.local/bin/lookout` from commit `ea05dae` or `27011f2`. It refuses any other version and exits if a scan is running. The disk binary stays as it is.
+`upgrade-command.sh` replaces only `~/.local/bin/lookout` from commits `ea05dae`, `27011f2` or `fc651e0`. It refuses any other version and exits if a scan is running. The disk binary stays as it is.
 
-If the menu is already installed, restart it to build the version with **Disk Alerts…**.
+If the menu is already installed, restart it to build the version with **Worktree Cleanup…**.
 
 ```sh
 ./menu-bar/service.sh stop

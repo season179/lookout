@@ -1,0 +1,104 @@
+import Foundation
+
+/// Separate from disk history so a failed probe never loses a disk event.
+/// The scanner and the report window are separate processes. Serialize only
+/// the final update, leaving the window usable while probes run.
+enum CleanupStore {
+    static var home: URL {
+        URL(fileURLWithPath: ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory(), isDirectory: true)
+    }
+    private static var directory: URL { home.appendingPathComponent(".local/state/lookout") }
+    private static var file: URL { directory.appendingPathComponent("cleanup.json") }
+    private static let limit = 4_000_000
+
+    enum Failure: LocalizedError {
+        case busy, invalid, missing
+        var errorDescription: String? {
+            switch self {
+            case .busy: "Lookout is updating the report. Try again in a moment."
+            case .invalid: "Lookout cannot read or save the worktree report."
+            case .missing: "This worktree is no longer waiting for cleanup."
+            }
+        }
+    }
+
+    private static func checkDirectory() throws {
+        var info = stat()
+        guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              info.st_uid == getuid() else { throw Failure.invalid }
+    }
+
+    static func load() -> CleanupReport? { try? read() }
+
+    static func read() throws -> CleanupReport? {
+        try checkDirectory()
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 && errno == ENOENT { return nil }
+        guard fd >= 0 else { throw Failure.invalid }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
+              info.st_size <= limit, let data = try handle.read(upToCount: limit + 1),
+              data.count <= limit else { throw Failure.invalid }
+        let report = try JSONDecoder().decode(CleanupReport.self, from: data)
+        let valid = 0..<253_402_300_800
+        guard valid.contains(report.now), report.visibleCount == report.visible.count,
+              report.incidents.allSatisfy({ row in
+                  [row.seconds, row.firstSeen, row.quietSeconds, row.likelySeconds, row.lastFailure,
+                   row.failures, row.snoozedUntil].allSatisfy(valid.contains)
+              }) else { throw Failure.invalid }
+        return report
+    }
+
+    static func save(_ report: CleanupReport) throws {
+        try checkDirectory()
+        let data = try JSONEncoder().encode(report)
+        guard data.count <= limit else { throw Failure.invalid }
+        try data.write(to: file, options: .atomic)
+    }
+
+    static func locked<T>(_ body: () throws -> T) throws -> T {
+        try checkDirectory()
+        let fd = open(directory.appendingPathComponent("cleanup.lock").path,
+                      O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure.invalid }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == getuid(), info.st_nlink == 1 else { throw Failure.invalid }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+        return try body()
+    }
+
+    static func snooze(_ id: String, until: Int) throws {
+        try locked {
+            guard var report = try read(), let index = report.incidents.firstIndex(where: { $0.id == id })
+            else { throw Failure.missing }
+            report.incidents[index].snoozedUntil = until
+            try save(report)
+        }
+    }
+}
+
+/// Mark only accepted requests as delivered. A later scan can retry after a
+/// refusal. Use the same identifier if delivery succeeded just before a crash.
+func deliverCleanup(post: (String, String) async throws -> Void) async throws {
+    guard let report = try CleanupStore.read() else { return }
+    let due = report.due
+    guard let first = due.first else { return }
+    let identifier = "cleanup-" + first.id
+    let apps = Set(due.flatMap { $0.observation.holders.map(\.app) }).sorted()
+    let count = due.count == 1 ? "1 worktree is" : "\(due.count) worktrees are"
+    let holders = apps.isEmpty ? "Open the report to check the latest evidence." :
+        "Open in " + apps.prefix(3).joined(separator: ", ") + (apps.count > 3 ? " and others." : ".")
+    try await post(identifier, "\(count) waiting for cleanup. \(holders)")
+    let delivered = Set(due.map(\.id))
+    try CleanupStore.locked {
+        guard var current = try CleanupStore.read() else { return }
+        for index in current.incidents.indices where delivered.contains(current.incidents[index].id) {
+            current.incidents[index].notified = true
+            current.incidents[index].noticeID = identifier
+        }
+        try CleanupStore.save(current)
+    }
+}
