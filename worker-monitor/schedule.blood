@@ -118,33 +118,34 @@ priv const STREAK_CONFIDENCE: f64 = 0.5
 /// The longest cached judgment, plus a few late sweeps. A longer gap starts again.
 priv const STREAK_GAP: u64 = MAX_DELAY + 45
 
-/// The item number of the latest work step, or zero. Later output or completion keeps the number.
-priv fn work_item(s: Sample) -> u64 {
-    let parts = s.event.split(":")
-    if parts.len() < 3 { return 0 }
-    let talk: Vec<str> = ["user_message", "approval_request", "user_input_request"]
-    if talk.contains(parts[0]) { return 0 }
-    // A status message about an open command is not a new step.
-    if parts[0] == "assistant_message" && s.pending > 0 { return 0 }
-    std.num.parse_u64(parts[1]) ?? 0
-}
+/// Longer without a scan means sleep or a stopped monitor, as in delivery.
+priv const SCAN_GAP: u64 = 90
 
 /// Whether an earlier streak still describes this run, its instructions and its judge.
-/// Times out of order mean a damaged file or a changed clock.
+/// Impossible counters or times mean a damaged file or a changed clock.
 priv fn same_streak(p: Report, now: u64, o: Options, s: Sample) -> bool {
+    let k = p.streak
     p.run == s.run && p.revision == s.revision && p.parent == s.parent && p.provider == o.provider && p.model == o.model &&
-        p.streak.first <= p.streak.last && p.streak.last <= p.streak.judged && p.streak.judged <= now && now - p.streak.judged <= STREAK_GAP
+        p.observed <= now && now - p.observed <= SCAN_GAP &&
+        k.steps > 0 && k.steps <= STREAK_STEPS && k.item > 0 && k.item <= s.step &&
+        k.first > 0 && k.first <= k.last && k.last <= k.judged && k.judged <= now && now - k.judged <= STREAK_GAP
+}
+
+/// Whether the latest activity is still the same, apart from new output of one open command.
+priv fn same_activity(p: Report, s: Sample) -> bool {
+    if p.event == s.event { return true }
+    let .Ok(at) = try p.event.find(":active@") else { return false }
+    s.event.starts_with(p.event[0..at+8])
 }
 
 /// Adds one fresh overbuild judgment. The caller drops the streak after any other result.
 priv fn extend(old: Streak, now: u64, s: Sample) -> Streak {
     let next = old
     next.judged = now
-    let item = work_item(s)
-    if item > old.item {
+    if s.step > old.item {
         if old.steps == 0 { next.first = now }
         next.steps = std.num.min(old.steps, STREAK_STEPS - 1) + 1
-        next.item = item
+        next.item = s.step
         next.last = now
     }
     next
@@ -189,11 +190,10 @@ priv fn hold_unchanged(p: Report, now: u64) -> bool {
 priv fn reuse(old: Report, now: u64, signal: str, o: Options, s: Sample) -> bool {
     if old.revision != s.revision || old.parent != s.parent { return false }
     // New work invalidates advice immediately. Healthy work still gets its full interval.
-    // A repeated pattern outlasts one step, so it keeps the interval too and adds no calls.
+    // A repeated alert ends too, but the answer behind it keeps its interval, so it adds no calls.
     if old.signal.is_empty() && (!(old.code.is_empty() || old.code == "repeated_overbuild") || old.source == "rule") && old.event != s.event {
         // Streaming output from the same open command should not cause a call on every scan.
-        let .Ok(at) = try old.event.find(":active@") else { return false }
-        if old.source == "rule" || !s.event.starts_with(old.event[0..at+8]) { return false }
+        if old.source == "rule" || !same_activity(old, s) { return false }
     }
     old.source != "deferred" && old.provider == o.provider && old.model == o.model && old.signal == signal &&
         old.checked <= now && now < old.due && old.due - old.checked == old.judgment.seconds && accepted(old.judgment)
@@ -250,6 +250,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
         let cached: Option<Report> = .None
         let original_due = now
         let streak = Streak {}
+        let moved = false
         for p in prev {
             if p.run == s.run {
                 if p.source == "deferred" && p.provider == o.provider && p.model == o.model && p.signal == signal {
@@ -258,6 +259,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
                 prior = p.judgment.progress.clone()
                 silence = p.quiet
                 if same_streak(p, now, o, s) { streak = p.streak }
+                moved = !same_activity(p, s) || s.step != p.streak.item
                 unchanged = same_evidence(p, now, signal, o, s, probe)
                 if reuse(p, now, signal, o, s) {
                     cached = .Some(p.clone())
@@ -293,6 +295,9 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
             r.event = s.event.clone()
             r.delivery = ""
             r.permissions_sent = permissions_sent
+            r.streak = streak
+            // New work or a pause makes the alert stale. The next assessment can raise it again.
+            if r.code == "repeated_overbuild" && (moved || streak.steps < STREAK_STEPS) { r.code = "" }
             r.advice = advice_for(r.code)
             results.push(move r)
             continue

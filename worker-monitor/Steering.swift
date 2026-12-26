@@ -820,7 +820,7 @@ struct Steering {
         if row.code == "check_command" || row.code == "quiet", row.cpu == "active" { throw Hold.busy }
         if row.parent.isEmpty, !rule.solo { throw Hold.needsUser }
         // Time asleep is no evidence about a worker.
-        if !rule.leadFirst || rule.checks.contains(.silence), time - resumed < Limit.settle { throw Hold.resumed }
+        if !rule.leadFirst || rule.code == "repeated_overbuild" || rule.checks.contains(.silence), time - resumed < Limit.settle { throw Hold.resumed }
         let first: (Stage, String) = row.parent.isEmpty ? (.solo, row.id) : rule.leadFirst ? (.lead, row.parent) : (.worker, row.id)
         guard let incident else { return first }
         // New steps are part of a repeated pattern, so they do not restart the wait for the lead.
