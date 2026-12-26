@@ -1,0 +1,147 @@
+namespace monitor
+
+/// A database at 10:00 with two active workers, "one" and "two", after the SQL in `more`.
+/// Each has a command that is still open. The tables carry the indexes these queries use in T3.
+priv fn activity_scan(more: str, mode: str) -> str needs { std.sys.Process } {
+    let setup = """
+    CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT,
+      updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT,
+      requested_at TEXT, completed_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id INTEGER PRIMARY KEY, thread_id TEXT, run_id TEXT,
+      ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+    CREATE UNIQUE INDEX test_runs ON orchestration_v2_projection_runs(thread_id, ordinal);
+    CREATE INDEX test_run_items ON orchestration_v2_projection_turn_items(run_id, ordinal);
+    CREATE INDEX test_thread_items ON orchestration_v2_projection_turn_items(thread_id, ordinal);
+    CREATE INDEX test_typed_items ON orchestration_v2_projection_turn_items(thread_id, type, status);
+    INSERT INTO orchestration_v2_projection_threads SELECT value,value,'2026-12-25T08:00:00.000Z','2026-12-25T08:00:00.000Z',NULL,NULL,
+      '{"lineage":{"parentThreadId":"lead","relationshipToParent":"subagent"}}' FROM json_each('["one","two"]');
+    INSERT INTO orchestration_v2_projection_runs SELECT thread_id,thread_id,1,'running',created_at,NULL,json_object('startedAt',created_at)
+      FROM orchestration_v2_projection_threads;
+    -- Each step: run, ordinal, type, status, start as minutes and seconds after 09:00, and its other fields.
+    CREATE TEMP TABLE step(run,ordinal,type,status,at,extra);
+    CREATE TEMP TRIGGER add_step AFTER INSERT ON step BEGIN
+      INSERT INTO orchestration_v2_projection_turn_items SELECT NULL,new.run,new.run,new.ordinal,new.type,new.status,'2026-12-25T'||new.at||'.000Z',
+        json_patch(json_object('startedAt','2026-12-25T'||new.at||'.000Z','completedAt',CASE new.status WHEN 'running' THEN NULL ELSE '2026-12-25T'||new.at||'.000Z' END),new.extra);
+    END;
+    INSERT INTO step SELECT run_id,0,'command_execution','running','09:00:00','{"input":"make"}' FROM orchestration_v2_projection_runs;
+    $more
+    """
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = ["-init", "/dev/null", "-bail", ":memory:", setup, mode.clone(), query("2026-12-25T10:00:00.000Z")]
+    run_limited(move cmd, 10).ok() ?? ""
+}
+
+/// SQLite's own count of work for one scan while "one" has `count` steps of these kinds in turn. Zero if the scan fails.
+priv fn activity_cost(kinds: str, count: u64) -> u64 needs { std.sys.Process } {
+    let out = activity_scan("""
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<$count), kind(k,v) AS (SELECT key,value FROM json_each('$kinds'))
+    INSERT INTO step SELECT 'one',i,v->>0,v->>1,strftime('%H:%M:%S','09:00:00','+'||i||' seconds'),
+      json_object('input','make '||i,'output','out '||i,'toolName','read','exitCode',1,'text','Verdict: PASS. This does not block. '||i)
+    FROM n JOIN kind ON k=i%(SELECT count(*) FROM kind) ORDER BY i;
+    """, ".stats on")
+    if !out.starts_with("one|") { return 0 }
+    for line in out.lines() {
+        if line.starts_with("Virtual Machine Steps:") { return std.num.parse_u64(line[22..line.len()].trim()) ?? 0 }
+    }
+    0
+}
+
+/// Work that each further step of these kinds adds to a scan. A failed scan gives the largest number.
+priv fn added_cost(kinds: str) -> u64 needs { std.sys.Process } {
+    let short = activity_cost(kinds, 200)
+    let long = activity_cost(kinds, 400)
+    if short == 0 || long <= short { return std.u64.MAX }
+    (long - short) / 200
+}
+
+test "each further step of a long run adds little work to a scan" {
+    provide { std.sys.Host } {
+        // Checking one text for credentials costs about 650. A search through the run for each message costs more.
+        assert added_cost("[[\"file_change\",\"completed\"]]") < 600
+        assert added_cost("[[\"assistant_message\",\"completed\"],[\"file_change\",\"completed\"]]") < 500
+        // Any of these messages can be the result, so each is classified. This alone costs about 750.
+        assert added_cost("[[\"assistant_message\",\"completed\"]]") < 1400
+        assert added_cost("[[\"dynamic_tool\",\"failed\"]]") < 600
+        assert added_cost("[[\"command_execution\",\"failed\"]]") < 900
+    }
+}
+
+/// The two workers after these steps, "one" first. Empty if the scan fails.
+priv fn observed(steps: str) -> Vec<Sample> needs { std.sys.Process } {
+    let out = activity_scan("INSERT INTO step SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5 FROM json_each('[$steps]');", ".mode json")
+    (try std.json.decode<Vec<Sample>>(out)).ok() ?? []
+}
+
+/// Whether "one" and "two" have reported a result.
+priv fn reported(steps: str) -> str needs { std.sys.Process } {
+    let found = ""
+    for s in observed(steps) { found.push(if s.outcome.is_empty() { "${s.id} no " } else { "${s.id} yes " }) }
+    found
+}
+
+test "a tool step or an instruction after a verdict cancels it, but reasoning does not" {
+    let verdict = "[\"one\",1,\"assistant_message\",\"completed\",\"09:10:00\",{\"text\":\"Verdict: PASS. The open command does not block.\"}]"
+    provide { std.sys.Host } {
+        assert reported(verdict) == "one yes two no "
+        for kind in ["reasoning", "assistant_message"] {
+            assert reported("$verdict,[\"one\",2,\"$kind\",\"completed\",\"09:10:01\",{\"text\":\"I am checking now\"}]") == "one yes two no "
+        }
+        for kind in ["file_change", "dynamic_tool", "command_execution", "user_message", "subagent"] {
+            // A step that starts with the verdict is not later, whatever its place in the list.
+            assert reported("$verdict,[\"one\",2,\"$kind\",\"completed\",\"09:10:00\",{\"text\":\"Go on\"}]") == "one yes two no "
+            assert reported("$verdict,[\"one\",2,\"$kind\",\"completed\",\"09:10:01\",{\"text\":\"Go on\"}]") == "one no two no "
+            assert reported("$verdict,[\"two\",2,\"$kind\",\"completed\",\"09:10:01\",{\"text\":\"Go on\"}]") == "one yes two no "
+        }
+    }
+}
+
+/// A completed background wait of "one" on these tasks.
+priv fn wait(ordinal: u64, tasks: str, extra: str) -> str {
+    ",[\"one\",$ordinal,\"dynamic_tool\",\"completed\",\"09:05:00\",{\"toolName\":\"t3_background_wait\",\"input\":{\"taskIds\":$tasks$extra}}]"
+}
+
+test "a registered wait holds back the final answer of its own run until it is released" {
+    let answers = "[\"one\",9,\"assistant_message\",\"completed\",\"09:10:00\",{\"text\":\"Done\",\"phase\":\"final_answer\"}],[\"two\",9,\"assistant_message\",\"completed\",\"09:10:00\",{\"text\":\"Done\",\"phase\":\"final_answer\"}]"
+    let both = wait(1, "[\"a\",\"b\"]", "")
+    provide { std.sys.Host } {
+        assert reported(answers) == "one yes two yes "
+        assert reported("$answers$both") == "one no two yes "
+        assert reported("$answers$both${wait(2, "[\"a\"]", ",\"waiting\":false")}") == "one no two yes "
+        assert reported("$answers$both${wait(2, "[\"a\",\"b\"]", ",\"waiting\":false")}") == "one yes two yes "
+        // The database is read at 10:00, before this registration.
+        assert reported("$answers${both.replace("09:05:00", "10:05:00")}") == "one yes two yes "
+    }
+}
+
+test "notes show the newest steps in order, count every failure and withhold credentials" {
+    let steps = ""
+    for n in 1..=8 {
+        if n > 1 { steps.push(",") }
+        let output = if n == 7 { "password: hunter2" } else { "out $n" }
+        steps.push("[\"one\",${n * 3},\"dynamic_tool\",\"failed\",\"09:0$n:00\",{\"toolName\":\"t$n\",\"input\":\"in $n\",\"output\":\"$output\"}]")
+        steps.push(",[\"one\",${n * 3 + 1},\"command_execution\",\"failed\",\"09:0$n:00\",{\"input\":\"cmd ${n % 7}\",\"output\":\"$output\",\"exitCode\":2}]")
+        steps.push(",[\"one\",${n * 3 + 2},\"assistant_message\",\"completed\",\"09:0$n:00\",{\"text\":\"${if n == 7 { "token=abc" } else { "Said $n" }}\"}]")
+    }
+    let held = "[withheld: possible credential]"
+    provide { std.sys.Host } {
+        let seen = observed(steps)
+        assert seen.len() == 2
+        assert seen[0].activity == "assistant_message completed said 8 | command_execution failed out 8 | dynamic_tool failed out 8 | assistant_message completed $held | command_execution failed $held | dynamic_tool failed $held"
+        assert seen[0].work == """
+        command make [active]
+        command cmd 1 [failed exit 2 0s] run 2 times => out 8
+        command cmd 0 [failed exit 2 0s] => $held
+        command cmd 6 [failed exit 2 0s] => out 6
+        command cmd 5 [failed exit 2 0s] => out 5
+        command cmd 4 [failed exit 2 0s] => out 4
+        said: Said 8
+        said: $held
+        failed tool t8 (8 failed in this run) in 8 => out 8
+        failed tool t7 (8 failed in this run) in 7 => $held
+        failed tool t6 (8 failed in this run) in 6 => out 6
+
+        """
+        assert seen[1].work == "command make [active]\n"
+    }
+}

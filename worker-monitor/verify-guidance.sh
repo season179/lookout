@@ -367,7 +367,6 @@ labels='scope overbuild enough delegation review_scope risk'
   item field 3 command_execution completed -4 -4 '{"input":"cat field","output":"{\"password\": \"supersecret99999999\"}"}'
   cmd cut 3 completed -4 -4 'cat cut' "token=$(printf 'supersecret%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)"
   cmd pem 3 completed -4 -4 'cat pem' "-----BEGIN EXAMPLE----- $(printf 'supersecret%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) -----END EXAMPLE-----"
-  busy steps; for n in 3 4 5 6 7 8 9; do cmd steps $n completed -4 -4 "step $n" "out$n"; done
   busy long; ask long 3 -4 steer PRIVATE-long
   echo "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'\$.text',
     replace(hex(zeroblob(100000)),'00','审查')) WHERE turn_item_id IN ('long-i1','long-i3');"
@@ -394,8 +393,6 @@ told scope work PRIVATE-work-scope
 told steered brief PRIVATE-brief-steered
 told steered direction PRIVATE-new-direction
 told hostile direction 审查
-same 'newest six steps' "$(evidence steps "json_extract(e,'\$.activity')")" \
-  "$(for n in 9 8 7 6 5 4; do printf 'command_execution completed out%s | ' $n; done | sed 's/ | $//')"
 told plain direction Transport.swift
 told plain direction Form.swift
 for text in 'Fix the bearer' 'Check bearer' 'Verify bearer'; do told bearer direction "$text"; done
