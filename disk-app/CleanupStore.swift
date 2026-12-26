@@ -12,11 +12,11 @@ enum CleanupStore {
     private static let limit = 4_000_000
 
     enum Failure: LocalizedError {
-        case busy, invalid, missing
+        case busy, invalid, damaged, missing
         var errorDescription: String? {
             switch self {
             case .busy: "Lookout is updating the report. Try again in a moment."
-            case .invalid: "Lookout cannot read or save the worktree report."
+            case .invalid, .damaged: "Lookout cannot read or save the worktree report."
             case .missing: "This worktree is no longer waiting for cleanup."
             }
         }
@@ -30,6 +30,19 @@ enum CleanupStore {
 
     static func load() -> CleanupReport? { try? read() }
 
+    /// Only the scanner can start a new baseline. Never move an inaccessible
+    /// file, a link, or a report we could not read in full.
+    static func baseline() throws -> CleanupReport? {
+        try locked {
+            do { return try read() }
+            catch Failure.damaged {
+                let backup = directory.appendingPathComponent("cleanup.damaged-" + UUID().uuidString)
+                guard renamex_np(file.path, backup.path, UInt32(RENAME_EXCL)) == 0 else { throw Failure.invalid }
+                return nil
+            }
+        }
+    }
+
     static func read() throws -> CleanupReport? {
         try checkDirectory()
         let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -38,15 +51,16 @@ enum CleanupStore {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
-              info.st_size <= limit, let data = try handle.read(upToCount: limit + 1),
-              data.count <= limit else { throw Failure.invalid }
-        let report = try JSONDecoder().decode(CleanupReport.self, from: data)
+              info.st_size <= limit, info.st_nlink == 1 else { throw Failure.invalid }
+        let data = try handle.read(upToCount: limit + 1) ?? Data()
+        guard data.count == info.st_size else { throw Failure.invalid }
         let valid = 0..<253_402_300_800
-        guard valid.contains(report.now), report.visibleCount == report.visible.count,
+        guard let report = try? JSONDecoder().decode(CleanupReport.self, from: data),
+              valid.contains(report.now), report.visibleCount == report.visible.count,
               report.incidents.allSatisfy({ row in
                   [row.seconds, row.firstSeen, row.quietSeconds, row.likelySeconds, row.lastFailure,
                    row.failures, row.snoozedUntil].allSatisfy(valid.contains)
-              }) else { throw Failure.invalid }
+              }) else { throw Failure.damaged }
         return report
     }
 

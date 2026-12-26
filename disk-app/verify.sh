@@ -153,6 +153,10 @@ echo "{\"path\":\"$HOME/volume\",\"created_at\":5}" > "$clone/meta.json"
 rm -r "$clone"
 check 'cleanup: a scan after the removal succeeds' run --cleanup-scan
 check 'cleanup: a removed clone leaves the report' rows '.complete and .visibleCount==0 and .incidents==[]'
+printf '{' > "$cleanup"
+check 'cleanup: a damaged report does not stop future scans' run --cleanup-scan
+check 'cleanup: damaged data is preserved beside the new report' test "$(cat "${cleanup%/*}"/cleanup.damaged-*)" = '{'
+check 'cleanup: recovery starts with a fresh baseline' rows '.complete and .incidents==[]'
 ln -s "$tmp/aged" "$tmp/link"; mv -f "$tmp/link" "$cleanup"
 before=$(shasum "$tmp/aged")
 check 'cleanup: a linked report is refused' declined run --cleanup-scan

@@ -4,7 +4,7 @@ import UserNotifications
 /// Invoked only by the disk job. A probe reads the previous cursor without
 /// holding the UI lock. Reload snoozes before deciding what to deliver.
 func runCleanupScan() async throws {
-    let before = try CleanupStore.read()
+    let before = try CleanupStore.baseline()
     let now = Int(Date().timeIntervalSince1970)
     let sample = probeCleanup(home: CleanupStore.home, now: now, previousLog: before?.log,
                               recheck: Set(before?.incidents.map { $0.observation.id } ?? []))

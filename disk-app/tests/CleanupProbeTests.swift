@@ -383,7 +383,7 @@ struct CleanupProbeTests {
         /// Starts the app, by default without a parent, checks it, and ends only the process that wrote its own ID.
         func holding(_ program: String, _ extra: [String], parent: Bool = false, _ body: (CleanupObservation, Int) -> Void) {
             let note = home.path + "/pid-\(UUID().uuidString)"
-            _ = Process.launchedProcess(launchPath: "/bin/sh", arguments: ["-c", parent ? #"cd "$1" && shift && "$@" >/dev/null 2>&1; :"#
+            _ = Process.launchedProcess(launchPath: "/bin/sh", arguments: ["-c", parent ? #"(cd "$1" && shift && exec "$@" >/dev/null 2>&1) 2>/dev/null; :"#
                 : #"cd "$1" && shift && ("$@" >/dev/null 2>&1 &)"#, "sh", mount, program, "--hold", note] + extra)
             for _ in 0..<100 where !manager.fileExists(atPath: note) { usleep(50_000) }
             usleep(100_000)
@@ -406,7 +406,7 @@ struct CleanupProbeTests {
             check("volume: a background app that was given the folder is uncertain", seen.activity == .uncertain && !seen.detail.contains("--project"), seen)
         }
         holding(service, [], parent: true) { seen, pid in
-            check("volume: the helper of a running program is uncertain", seen.activity == .uncertain && seen.holders.contains { $0.pid == pid }, seen)
+            check("volume: the helper of a running program is uncertain", seen.activity == .uncertain && seen.holders.map(\.pid) == [pid], seen)
         }
         holding(editor, ["--write"]) { seen, _ in
             check("volume: a file open for writing is active work", seen.activity == .active
