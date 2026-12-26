@@ -43,6 +43,7 @@ priv struct Report {
     delivery: str = ""
     permissions_sent: u64 = 0
     streak: Streak = Streak {}
+    background: u64 = 0
 }
 
 priv fn state_path(home: str) -> str {
@@ -252,7 +253,8 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
         let streak = Streak {}
         let moved = false
         for p in prev {
-            if p.run == s.run {
+            // Only local rules judge a background wait, so an earlier answer about the run does not apply.
+            if p.run == s.run && s.background == 0 {
                 if p.source == "deferred" && p.provider == o.provider && p.model == o.model && p.signal == signal {
                     original_due = std.num.min(now, p.due)
                 }
@@ -313,7 +315,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
         let source = o.provider.clone()
         let reason = ""
         let j = local_decision(e)
-        if code == "waiting_input" || code == "handoff" || code == "reconcile" || code == "permissions" || s.started == 0 ||
+        if code == "waiting_input" || code == "handoff" || code == "reconcile" || code == "permissions" || s.started == 0 || s.background > 0 ||
             (o.provider == "drex" && (!code.is_empty() || s.activity.is_empty() || unchanged)) {
             source = "rule"
         } else if std.sys.Clock.now() - started >= 7000000000 {
@@ -345,7 +347,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
             source: source, fallback_reason: reason, judgment: j, observed: now, checked: now, due: due, signal: signal,
             revision: s.revision.clone(), event: s.event.clone(), assessed_event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
             command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone(), permissions_sent: permissions_sent,
-            streak: streak
+            streak: streak, background: s.background
         })
     }
     results

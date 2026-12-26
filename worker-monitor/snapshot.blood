@@ -80,6 +80,16 @@ priv fn query(at: str) -> str {
     let remark = guarded("substr(v.msg,1,600)", "substr(x,1,100)")
     let worker_wait = registered("r.run_id")
     let message_wait = registered("m.run_id")
+    // T3 overwrites this list, so a replay cannot know what it held. Zero means listed or unknown.
+    let unlisted = if live {
+        """
+        coalesce((SELECT max(0,unixepoch(c.ts)-unixepoch(p.updated_at)) FROM orchestration_v2_projection_runs x
+          CROSS JOIN orchestration_v2_projection_provider_threads p ON p.provider_thread_id=json_extract(x.payload_json,'$.providerThreadId')
+          WHERE x.run_id=q.run_id AND p.thread_id=x.thread_id AND p.last_run_ordinal=x.ordinal AND p.updated_at>=q.completed_at
+            AND CASE WHEN json_valid(p.payload_json) THEN json_type(p.payload_json,'$.pendingBackgroundTasks')='array'
+              AND json_array_length(p.payload_json,'$.pendingBackgroundTasks')=0 ELSE 0 END),0)
+        """
+    } else { "0" }
     """
     WITH
     names(n) AS (VALUES ('password'),('passwd'),('secret'),('token'),('apikey'),('api_key'),('api-key'),('access_key'),('access-key'),
@@ -91,22 +101,22 @@ priv fn query(at: str) -> str {
     candidates AS MATERIALIZED (
       $candidates
     ),
-    -- Runs of the last day that ended while the lead's assignment may be open. This only narrows the next
-    -- step, which reads whole threads. Unreadable JSON keeps the run, so that step still judges it.
+    -- Runs that ended while the lead's assignment may be open. This only narrows the next step, which
+    -- reads whole threads. Unreadable JSON keeps a run that could be lapsed, so that step still judges it.
     assigned AS MATERIALIZED (
      SELECT r.run_id,r.thread_id,r.ordinal,r.completed_at,r.status FROM clock c CROSS JOIN orchestration_v2_projection_runs r
      CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
-     WHERE r.status IN ('completed','failed') AND r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago
+     WHERE r.status IN ('completed','failed') AND r.completed_at<=c.ts
        AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
          AND EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
            WHERE i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
              AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
-             AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.childThreadId')=r.thread_id ELSE 1 END) ELSE 1 END
+             AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.childThreadId')=r.thread_id ELSE r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago END)
+         ELSE r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago END
     ),
-    -- Runs that ended while the assignment stayed open. A worker may end its turn on purpose while T3
-    -- waits on its background work, so a registered wait rules it out.
-    lapsed AS MATERIALIZED (
-     SELECT r.run_id,r.completed_at,r.status='failed' AS broke FROM clock c CROSS JOIN assigned r
+    -- Runs that ended while the assignment stayed open.
+    unfinished AS MATERIALIZED (
+     SELECT r.run_id,r.completed_at,r.status='failed' AS broke,$worker_wait AS waiting FROM clock c CROSS JOIN assigned r
      CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
      CROSS JOIN orchestration_v2_projection_turn_items i ON i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
      JOIN orchestration_v2_projection_threads l ON l.thread_id=i.thread_id AND (l.archived_at IS NULL OR l.archived_at>c.ts) AND (l.deleted_at IS NULL OR l.deleted_at>c.ts)
@@ -118,7 +128,16 @@ priv fn query(at: str) -> str {
        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items o WHERE o.thread_id=r.thread_id AND o.type IN ('command_execution','dynamic_tool','subagent')
          AND coalesce(json_extract(o.payload_json,'$.startedAt'),o.updated_at)<=c.ts
          AND (o.status IN ('pending','running','waiting') OR json_extract(o.payload_json,'$.completedAt')>c.ts))
-       AND NOT $worker_wait
+    ),
+    -- A worker may end its turn on purpose while T3 waits on its background work. Such a run is parked, not
+    -- lapsed. It shows at once and for as long as the assignment stays open.
+    lapsed AS MATERIALIZED (
+     SELECT q.run_id,q.completed_at,q.broke FROM unfinished q CROSS JOIN clock c
+     WHERE NOT q.waiting AND q.completed_at>c.day_ago AND q.completed_at<=c.minute_ago
+    ),
+    parked AS MATERIALIZED (
+     SELECT DISTINCT q.run_id,max(0,unixepoch(c.ts)-unixepoch(q.completed_at)) AS age,$unlisted AS unlisted
+     FROM unfinished q CROSS JOIN clock c WHERE q.waiting AND NOT q.broke
     ),
     runs AS MATERIALIZED (
      SELECT r.run_id, r.thread_id, r.ordinal, c.ts, c.ten_ago, c.minute_ago, r.requested_at,
@@ -136,7 +155,7 @@ priv fn query(at: str) -> str {
             coalesce(json_extract(r.payload_json,'$.queueHeld'),0)
               OR EXISTS(SELECT 1 FROM orchestration_v2_projection_runs p WHERE p.thread_id=r.thread_id AND p.ordinal<r.ordinal
                         AND p.requested_at<=c.ts AND (p.completed_at IS NULL OR p.completed_at>c.minute_ago)) AS queued
-     FROM (SELECT run_id FROM candidates UNION SELECT run_id FROM lapsed) q JOIN orchestration_v2_projection_runs r ON r.run_id=q.run_id
+     FROM (SELECT run_id FROM candidates UNION SELECT run_id FROM lapsed UNION SELECT run_id FROM parked) q JOIN orchestration_v2_projection_runs r ON r.run_id=q.run_id
      JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id CROSS JOIN clock c
      WHERE r.requested_at <= c.ts AND (t.archived_at IS NULL OR t.archived_at>c.ts)
            AND (t.deleted_at IS NULL OR t.deleted_at>c.ts)
@@ -350,6 +369,7 @@ priv fn query(at: str) -> str {
            r.started OR coalesce(s.worked,0) AS started,
            NOT r.started AND NOT coalesce(s.worked,0) AND r.provider IN (SELECT provider FROM limits) IS 1 AS quota,
            coalesce((SELECT max(0,unixepoch(r.ts)-unixepoch(p.completed_at)) FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL)),0) AS unclosed,
+           k.run_id IS NOT NULL AS background,coalesce(k.age,0) AS background_age,coalesce(k.unlisted,0) AS unlisted,
            1-r.ended AS running
     FROM (
       SELECT r.*,
@@ -394,9 +414,9 @@ priv fn query(at: str) -> str {
             AND i.type='assistant_message' ORDER BY i.ordinal DESC LIMIT 1),'') AS notes
       FROM runs r
     ) r LEFT JOIN summary s ON r.run_id=s.run_id LEFT JOIN last_cmd l ON l.run_id=r.run_id
-      LEFT JOIN waits w ON w.run_id=r.run_id LEFT JOIN results o ON o.run_id=r.run_id
+      LEFT JOIN waits w ON w.run_id=r.run_id LEFT JOIN results o ON o.run_id=r.run_id LEFT JOIN parked k ON k.run_id=r.run_id
     WHERE (NOT r.ended AND (r.started OR s.worked OR NOT r.queued)) OR (r.parent<>'' AND s.pending>0)
-       OR EXISTS(SELECT 1 FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL))
+       OR k.run_id IS NOT NULL OR EXISTS(SELECT 1 FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL))
     ORDER BY id,run;
     """
 }
@@ -411,6 +431,8 @@ priv fn scan_with(more: str) -> str needs { std.sys.Process } {
       requested_at TEXT, completed_at TEXT, payload_json TEXT);
     CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT,
       ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT PRIMARY KEY, thread_id TEXT,
+      last_run_ordinal INTEGER, updated_at TEXT, payload_json TEXT);
     CREATE UNIQUE INDEX test_runs ON orchestration_v2_projection_runs(thread_id, ordinal);
     CREATE INDEX test_run_items ON orchestration_v2_projection_turn_items(run_id, ordinal);
     CREATE INDEX test_typed_items ON orchestration_v2_projection_turn_items(thread_id, type, status);

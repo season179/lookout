@@ -225,7 +225,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
 
         // Every code and Drex estimate has its own words. An unknown one never reads as progress.
         func state(_ row: [String: Any]) -> String { look([row]).tasks.first?.state(now: now) ?? "" }
-        let codes = ["waiting_input", "investigate", "handoff", "repeat", "duplicate", "check_command", "quiet", "LEAK"]
+        let codes = ["waiting_input", "investigate", "handoff", "repeat", "duplicate", "check_command", "background_missing", "background_slow", "quiet", "LEAK"]
         let told = [""] + codes.map { state(task("T", "rule", code: $0)) } + ["advancing", "waiting", "looping", "blocked", "unknown"].map { state(task("T", progress: $0)) }
         check("each condition has its own words: \(told)", Set(told).count == told.count)
         check("a new estimate counts as not enough evidence", state(task("T", progress: "LEAK")) == told.last)
@@ -233,6 +233,21 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
             check("\(source) shows no Drex estimate", look([task("T", source, progress: "advancing")]).tasks.first?.progress == nil
                 && !state(task("T", source, progress: "advancing")).contains("progress"))
         }
+        // A healthy background wait is not flagged. A slow or missing one is.
+        func background(_ name: String, _ value: Int, code: String = "") -> [String: Any] {
+            task(name, "rule", code: code).merging(["background": value]) { $1 }
+        }
+        let waits = look([background("Healthy", 1), background("None", 0), background("Slow", 1, code: "background_slow"),
+                          background("Missing", 0, code: "background_missing"), task("Absent", "rule")])
+        checkMenu("background waits", tasks(waits), [
+            "Missing | Worker | Check background result · active 10 sec ago",
+            "Slow | Worker | Background wait over an hour · active 10 sec ago",
+            "Absent | Worker | Not checked by Drex · active 10 sec ago",
+            "Healthy | Worker | Waiting for background work · active 10 sec ago",
+            "None | Worker | Not checked by Drex · active 10 sec ago",
+        ])
+        checkMenu("background attention", waits.tasks.filter(\.needsAttention).map(\.title), ["Missing", "Slow"])
+        check("background waits claim no Drex view", waits.health == .waiting && waits.tasks.allSatisfy { $0.progress == nil })
         let detail = look([task("T", progress: "unknown", pending: 1)]).tasks.first?
             .explanation(TimeText(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))) ?? ""
         for part in ["T\n", "Not enough evidence", "07:59:55", "1 open command", "may no longer be running"] { check("explanation has \(part)", detail.contains(part)) }

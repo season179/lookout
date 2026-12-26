@@ -1,12 +1,12 @@
 #!/bin/bash
 # Synthetic tests of guidance signals through the monitor command.
-# Usage: ./verify-guidance.sh [--only rules|judged|cache|repeated] [/absolute/path/to/monitor]
+# Usage: ./verify-guidance.sh [--only rules|background|judged|cache|repeated] [/absolute/path/to/monitor]
 # Needs only macOS bash 3.2 and sqlite3 (3.38+). Reads no real sessions and calls no real model.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 only=all
 if [ "${1:-}" = --only ]; then only=${2:-}; shift 2 || exit 2; fi
-case $only in all|rules|judged|cache|repeated) ;; *) echo 'use --only rules, judged, cache or repeated' >&2; exit 2 ;; esac
+case $only in all|rules|background|judged|cache|repeated) ;; *) echo 'use --only rules, background, judged, cache or repeated' >&2; exit 2 ;; esac
 bin=${1:-$here/monitor}
 [ -x "$bin" ] || { echo "not executable: $bin" >&2; exit 2; }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/worker-guidance.XXXXXX") || exit 2
@@ -36,6 +36,8 @@ CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordin
   requested_at TEXT, completed_at TEXT, payload_json TEXT);
 CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT, thread_id TEXT, run_id TEXT,
   ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT,
+  last_run_ordinal INTEGER, payload_json TEXT, updated_at TEXT);
 SQL
 }
 # thread ID PARENT CREATED [PROJECT]: PARENT '' makes a lead.
@@ -48,7 +50,7 @@ thread() {
 # run ID ORDINAL REQUESTED STARTED ENDED STATUS [PROVIDER]
 run() {
   echo "INSERT INTO orchestration_v2_projection_runs VALUES($(q "$1-r$2"),$(q "$1"),$2,'$6',$(t "$3"),$(t "$5"),
-    json_object('providerInstanceId','${7:-codex}','requestedAt',$(t "$3"),'startedAt',$(t "$4"),'completedAt',$(t "$5")));"
+    json_object('providerInstanceId','${7:-codex}','providerThreadId','pt-$1','requestedAt',$(t "$3"),'startedAt',$(t "$4"),'completedAt',$(t "$5")));"
 }
 # item ID ORDINAL TYPE STATUS START END EXTRA_JSON [UPDATED] [RUN_ORDINAL]
 item() {
@@ -310,6 +312,93 @@ db=$tmp/damaged.sqlite label='damaged fixture'
   echo "UPDATE orchestration_v2_projection_turn_items SET updated_at='2026-12-01T06:01:00.000Z',payload_json='not-json' WHERE turn_item_id='old-i1';"
 } | load
 at 07:25:00; want sound ''; want waits not_started
+}
+
+# roster ID TIME PAYLOAD [ORDINAL] [PROVIDER_THREAD] [THREAD]: what T3 lists now as background work.
+# T3 overwrites this row, so it says nothing about the past.
+roster() {
+  echo "INSERT INTO orchestration_v2_projection_provider_threads VALUES('${5:-pt-$1}','${6:-$1}',${4:-1},$(q "$3"),$(t "$2"));"
+}
+# waiter ID START END OPEN_OR_CLOSED [WAIT_STATUS] [CLOSED_AT]: a worker that ended its run while its lead is idle.
+# Its launch command is already completed, as T3 records a command that moved to the background.
+waiter() {
+  thread "$1-lead" '' "$2"; run "$1-lead" 1 "$2" "$2" "$2" completed
+  item "$1-lead" 1 subagent "$4" "$2" "${6:-}" "{\"childThreadId\":\"$1\",\"origin\":\"app_owned\",\"title\":\"$1\",\"prompt\":\"PRIVATE-task\"}"
+  thread "$1" "$1-lead" "$2"; run "$1" 1 "$2" "$2" "$3" completed
+  cmd "$1" 1 completed "$2" "$2" 'PRIVATE-suite' 'Command running in background with ID: b1'
+  [ "${5:-}" = none ] || item "$1" 2 dynamic_tool "${5:-completed}" "$3" "$3" \
+    '{"toolName":"mcp__t3-code__t3_background_wait","input":{"taskIds":["b1"],"waiting":true},"output":{"structuredContent":{"matched":["b1"],"unmatched":[]}}}'
+  msg "$1" 3 "$3" 'The suite is still running, with no failures so far. I will report the counts when it ends.'
+}
+# parked ID CODE: one report, from the first run, that shows a background wait and came from a local rule.
+parked() {
+  want "$1" "$2"; same "$1 background" "$(field "$1" background)" 1
+  same "$1 source" "$(field "$1" source)" rule; same "$1 run" "$(field "$1" run)" "$1-r1"
+}
+
+# On 2026-12-26 a worker waited 30 minutes for its test run, and no scan showed it.
+background() {
+db=$tmp/background.sqlite label='background fixture'; make_model; rm -f "$tmp/calls" "$saved"
+none='{"pendingBackgroundTasks":[]}' task='{"pendingBackgroundTasks":[{"taskId":"b1","kind":"command","awaited":true}]}'
+{
+  schema; echo 'BEGIN;'
+  waiter healthy 06:00:00 06:20:00 completed completed 07:30:00
+  # The list is empty now that the work is over. A replay must not read it as history.
+  roster healthy 07:30:00 "$none"
+  waiter closed 06:00:00 06:20:00 completed completed 06:30:00
+  waiter unregistered 06:00:00 06:20:00 running none
+  waiter refused 06:00:00 06:20:00 running failed
+  waiter released 06:00:00 06:20:00 running
+  item released 4 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1"],"waiting":false}}'
+  waiter partly 06:00:00 06:20:00 running
+  item partly 4 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1","b2"]}}'
+  item partly 5 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1"],"waiting":false}}'
+  waiter woken 06:00:00 06:20:00 running
+  run woken 2 06:40:00 06:40:00 '' running; msg woken 9 06:49:50 working 2
+  echo 'COMMIT;'
+} | load
+at 06:19:59; same 'healthy background' "$(field healthy background)" 0
+at 06:21:01; parked healthy ''
+at 06:50:00; parked healthy ''; parked partly ''
+for id in closed unregistered refused released; do want $id absent; done
+same 'woken run' "$(field woken run)" woken-r2; same 'woken background' "$(field woken background)" 0
+clean
+scan 'no model for a wait' --at 2026-12-25T06:50:00.000Z --provider "$tmp/model" --model fake
+parked healthy ''; called 'woken '
+# The limit counts from the end of the worker's turn.
+at 07:19:59; parked healthy ''
+at 07:20:00; parked healthy background_slow; advised healthy
+for id in closed unregistered refused released; do want $id absent; done
+same 'woken background' "$(field woken background)" 0
+at 07:29:59; parked healthy background_slow
+at 07:30:01; want healthy absent
+
+# A live scan finds the wait by another route, and repeated scans still call no model.
+unknown='norow other nofield nulled damaged oldrun otherpt otherthread stale emptied'
+db=$tmp/background-live.sqlite label='live background fixture'
+{
+  schema
+  waiter recent -2400 -1800 running; roster recent -1800 "$task"
+  waiter overdue -4300 -3700 running; roster overdue -3700 "$task"
+  # Only an explicit empty list for this exact run, unchanged for two minutes, shows that the work is gone.
+  waiter gone -900 -180 running; roster gone -180 "$none"
+  waiter fresh -900 -90 running; roster fresh -90 "$none"
+  for id in $unknown; do waiter $id -900 -180 running; done
+  # A list from before the turn ended is out of date. One that has just emptied may still wake the worker.
+  roster stale -240 "$none"; roster emptied -60 "$none"
+  roster other -180 '{"pendingBackgroundTasks":[{"taskId":"b9","kind":"monitor"}]}'
+  roster nofield -180 '{}'; roster nulled -180 '{"pendingBackgroundTasks":null}'; roster damaged -180 'not-json'
+  roster oldrun -180 "$none" 0; roster otherpt -180 "$none" 1 pt-else; roster otherthread -180 "$none" 1 pt-otherthread else
+} | load
+for n in first second; do
+  scan "$n live wait" --provider "$tmp/model" --model fake --record
+  parked recent ''; parked overdue background_slow; parked gone background_missing; advised gone
+  for id in fresh $unknown; do parked $id ''; done
+  called ''; clean
+done
+# The same database read as a replay must ignore the list.
+scan 'replay ignores the list' --at "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+parked gone ''; parked overdue background_slow
 }
 
 # A fake model. It answers from answers/TASK, logs each call and keeps the evidence it was given.
@@ -625,6 +714,7 @@ want match ''; same 'match source' "$(field match source)" fallback
 }
 
 case $only in all|rules) rules ;; esac
+case $only in all|background) background ;; esac
 case $only in all|judged) judged ;; esac
 case $only in all|cache) cache ;; esac
 case $only in all|repeated) repeated ;; esac
