@@ -80,6 +80,8 @@ priv fn query(at: str) -> str {
     let remark = guarded("substr(v.msg,1,600)", "substr(x,1,100)")
     let worker_wait = registered("r.run_id")
     let message_wait = registered("m.run_id")
+    // Outside this time, only a registered wait makes an ended run worth reading.
+    let lapsable = "(r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago)"
     // T3 overwrites this list, so a replay cannot know what it held. Zero means listed or unknown.
     let unlisted = if live {
         """
@@ -107,12 +109,13 @@ priv fn query(at: str) -> str {
      SELECT r.run_id,r.thread_id,r.ordinal,r.completed_at,r.status FROM clock c CROSS JOIN orchestration_v2_projection_runs r
      CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
      WHERE r.status IN ('completed','failed') AND r.completed_at<=c.ts
-       AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
-         AND EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
-           WHERE i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
-             AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
-             AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.childThreadId')=r.thread_id ELSE r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago END)
-         ELSE r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago END
+       AND CASE WHEN NOT json_valid(t.payload_json) THEN $lapsable
+         WHEN json_extract(t.payload_json,'$.lineage.relationshipToParent') IS NOT 'subagent'
+           OR NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
+             WHERE i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
+               AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
+               AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.childThreadId')=r.thread_id ELSE $lapsable END) THEN 0
+         WHEN $lapsable THEN 1 ELSE r.status='completed' AND $worker_wait END
     ),
     -- Runs that ended while the assignment stayed open.
     unfinished AS MATERIALIZED (
