@@ -59,6 +59,7 @@ struct CleanupProbeTests {
     static func main() throws {
         let arguments = CommandLine.arguments
         if arguments.count > 1, arguments[1] == "--hold" { hold(Array(arguments.dropFirst(2))) }
+        if arguments.count == 3, arguments[1] == "--threads" { print(workingThreads(arguments[2])?.sorted().joined(separator: ",") ?? "nil"); return }
         try inventory()
         try log()
         try logSplits()
@@ -302,16 +303,15 @@ struct CleanupProbeTests {
             INSERT INTO orchestration_v2_projection_runtime_requests VALUES ('ask', 'pending'), ('done', 'resolved');
             """)
         let expected: Set = ["/w/run", "/w/ask", "/root", "/w/new"]
-        func contents() throws -> [String: Data] {
-            try Dictionary(uniqueKeysWithValues: manager.contentsOfDirectory(atPath: folder).map { ($0, try Data(contentsOf: URL(fileURLWithPath: folder + "/" + $0))) })
-        }
+        // Read from another process, as Lookout does. SQLite shares its log index and locks inside one process.
+        func sums() -> Data? { runTool("/bin/sh", ["-c", #"cd "$1" && shasum -a 256 *"#, "sh", folder], seconds: 5)?.output }
         for state in ["open", "closed", "closed without a log"] {
             if state == "closed" { sqlite3_close(database) }
             if state == "closed without a log" { for end in ["-wal", "-shm"] { try? manager.removeItem(atPath: file + end) } }
-            let before = try contents()
-            let seen = workingThreads(home.path)
-            check("T3: reads a database that is \(state)", seen.map(Set.init) == expected, seen as Any)
-            check("T3: reading changes no byte and no file, \(state)", try contents() == before)
+            let before = sums(), result = runTool(Bundle.main.executablePath!, ["--threads", home.path], seconds: 10)
+            let seen = String(decoding: result?.output ?? Data(), as: UTF8.self)
+            check("T3: reads a database that is \(state)", seen == expected.sorted().joined(separator: ",") + "\n", seen)
+            check("T3: reading changes no byte and no file, \(state)", before?.isEmpty == false && sums() == before)
         }
         try home.write(file, "not a database")
         check("T3: a damaged database is unknown", workingThreads(home.path) == nil)
@@ -380,10 +380,11 @@ struct CleanupProbeTests {
             return "\(contents)/MacOS/\(name)"
         }
         let service = try app("Service", background: true), editor = try app("Editor", background: false)
-        /// Starts the app without a parent, checks it, and ends only the process that wrote its own ID.
-        func holding(_ program: String, _ extra: [String], _ body: (CleanupObservation, Int) -> Void) {
+        /// Starts the app, by default without a parent, checks it, and ends only the process that wrote its own ID.
+        func holding(_ program: String, _ extra: [String], parent: Bool = false, _ body: (CleanupObservation, Int) -> Void) {
             let note = home.path + "/pid-\(UUID().uuidString)"
-            _ = Process.launchedProcess(launchPath: "/bin/sh", arguments: ["-c", #"cd "$1" && shift && ("$@" >/dev/null 2>&1 &)"#, "sh", mount, program, "--hold", note] + extra)
+            _ = Process.launchedProcess(launchPath: "/bin/sh", arguments: ["-c", parent ? #"cd "$1" && shift && "$@" >/dev/null 2>&1; :"#
+                : #"cd "$1" && shift && ("$@" >/dev/null 2>&1 &)"#, "sh", mount, program, "--hold", note] + extra)
             for _ in 0..<100 where !manager.fileExists(atPath: note) { usleep(50_000) }
             usleep(100_000)
             guard let pid = (try? String(contentsOfFile: note, encoding: .utf8)).flatMap(Int.init) else { check("volume: \(program) started", false); return }
@@ -403,6 +404,9 @@ struct CleanupProbeTests {
         }
         holding(service, ["--project=" + mount]) { seen, _ in
             check("volume: a background app that was given the folder is uncertain", seen.activity == .uncertain && !seen.detail.contains("--project"), seen)
+        }
+        holding(service, [], parent: true) { seen, pid in
+            check("volume: the helper of a running program is uncertain", seen.activity == .uncertain && seen.holders.contains { $0.pid == pid }, seen)
         }
         holding(editor, ["--write"]) { seen, _ in
             check("volume: a file open for writing is active work", seen.activity == .active

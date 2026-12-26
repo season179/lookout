@@ -54,7 +54,20 @@ enum CleanupStore {
         try checkDirectory()
         let data = try JSONEncoder().encode(report)
         guard data.count <= limit else { throw Failure.invalid }
-        try data.write(to: file, options: .atomic)
+        // Keep the replacement on the same volume and inside Lookout's
+        // private directory, including when a window saves a snooze.
+        let temporary = directory.appendingPathComponent(".cleanup-" + UUID().uuidString)
+        let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw Failure.invalid }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            try handle.write(contentsOf: data)
+            try handle.close()
+            guard rename(temporary.path, file.path) == 0 else { throw Failure.invalid }
+        } catch {
+            unlink(temporary.path)
+            throw error
+        }
     }
 
     static func locked<T>(_ body: () throws -> T) throws -> T {

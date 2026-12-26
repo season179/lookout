@@ -384,6 +384,14 @@ struct CleanupTests {
         try? CleanupStore.save(Timeline(now: 1, report: CleanupPolicy.advance(previous: nil, sample: sampled([]), now: 1)).report!)
         check("store: saving never writes through a link", try Data(contentsOf: target) == before)
 
+        func names() throws -> [String] { try manager.contentsOfDirectory(atPath: folder.path).sorted() }
+        let mode = try manager.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        check("store: a saved report is private and leaves no temporary file", try mode == 0o600 && names() == ["cleanup.json", "cleanup.lock"], try names())
+        try manager.removeItem(at: file)
+        try manager.createDirectory(at: file, withIntermediateDirectories: false)
+        check("store: a save that cannot finish fails and leaves no temporary file",
+              try throwsError { try CleanupStore.save(report) } && names() == ["cleanup.json", "cleanup.lock"], try names())
+
         print(failures == 0 ? "PASS" : "\(failures) FAILED")
         try? manager.removeItem(at: home)  // `exit` skips `defer`.
         exit(failures == 0 ? 0 : 1)
