@@ -1001,7 +1001,7 @@ struct SteeringTests {
 
     static func pauses() async {
         // After sleep, silence proves nothing until a run has had time to continue. A finished result still counts.
-        for (code, waits) in [("quiet", true), ("check_command", true), ("not_started", true), ("reconcile", true), ("scope", true), ("handoff", false), ("duplicate", false)] {
+        for (code, waits) in [("quiet", true), ("check_command", true), ("not_started", true), ("reconcile", true), ("scope", true), ("repeated_overbuild", true), ("handoff", false), ("duplicate", false)] {
             let w = world(for: code)
             await w.scan([])
             w.clock += 7200
@@ -1012,8 +1012,18 @@ struct SteeringTests {
             await w.pass(15) { [w.row(code)] }
             expect(w.sent.count == 1, "\(code) has settled")
         }
+        // Repeated extra work waits too, also when the worker already had a message.
+        var w = World()
+        await w.scan([w.row("overbuild")])
+        w.clock += 300
+        let busy = { [w.row("repeated_overbuild", "w1", ["event": "step \(w.clock)"])] }
+        await w.scan(busy())
+        await w.pass(165, busy)
+        expect(w.sent.map(\.thread) == ["w1"], "repeated extra work is still settling: \(w.sent.map(\.thread))")
+        await w.pass(15, busy)
+        expect(w.sent.map(\.thread) == ["w1", "lead"], "repeated extra work has settled: \(w.sent.map(\.thread))")
         // Sleep is not time that a worker ignored a message.
-        let w = World()
+        w = World()
         await w.scan([w.row("repeat")])
         w.clock += 7200
         await w.scan([w.row("repeat")])
