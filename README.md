@@ -78,9 +78,13 @@ Amounts use decimal GB. Growth is a positive change between two successful measu
 
 Each report shows free space before and after, then three kinds of evidence. Each has its own period, so the amounts may not add up to the drop.
 
-- **Docker container growth** compares the writable layers of running containers in local OrbStack between two samples and lists up to 10 that grew. Containers are matched by ID. One created since the earlier sample counts in full, from zero. One that existed but was not running then has no earlier size and is left out. Each sample asks the OrbStack socket directly, with a 12-second limit. If either sample fails, the report says the comparison is not available. Images, volumes, build cache and stopped containers are excluded. Sizes come from inside Docker and can differ from the space used on the Mac.
+- **Docker growth** compares two consecutive five-minute checks of local OrbStack. Lookout asks for images, build cache and volumes separately. It also checks each running container's writable files independently and lists up to 10 that grew. The report names failed checks and keeps the results that came back. A missing measurement leaves a gap until there are two readings to compare.
 - **New files by folder** appears only for a new alert after a sudden drop. It uses macOS file-event history to find files created between the two samples in your home and temporary folders. It lists up to 10 folders within a 5-second budget and reads file attributes, never contents.
-- **Growth since the previous inventory** covers the sources below. It can start up to a day before the drop.
+- **Growth since the previous inventory** covers the sources below. It can start up to a day before the drop. For example, a cache that grew overnight can appear here even if it stayed the same during the five-minute drop.
+
+Docker has its own measurement period because the checks take time. Lookout matches containers by ID. A new container counts from zero. An older container that was stopped or could not be measured at the previous check has no comparable size. The Docker totals can share layers and the Mac can allocate space differently. Don't add them together. The inventory also tracks build cache over its longer period.
+
+Each Docker request has three seconds. Lookout checks up to 100 containers per scan, rotates the starting point and reports skipped checks. A gap of more than 15 minutes starts a fresh comparison. The report groups Docker with the drop only when both ends of the measurement period are within 30 seconds of the corresponding free-space readings.
 
 The new-file search skips Desktop, Documents, Downloads, Movies, Music, Pictures, Trash and the Library folders that hold private app data, such as Mail, Messages, Containers and CloudStorage. This avoids privacy prompts but can miss the cause. It also leaves out deleted files, growth of older files, swap, snapshots and other volumes. The report says when it knows the list is incomplete. The exclusions and limits are fixed in `disk-app/Recent.swift`; change them there and run the installer again.
 
@@ -88,7 +92,7 @@ Alerts saved by older versions stay in the list. They show their original text a
 
 ### Inventory and storage
 
-The inventory covers 25 sources including developer caches, browser data, T3 scratch folders and worktrees, Orca bot runs, Hermes cache, local OrbStack build cache and Clove storage. Docker images, containers and volumes are outside the build cache total. The pnpm row counts package files without links or indexes. Lookout runs Clove’s disk report with writes and network access blocked. If macOS cannot apply those restrictions, Clove usage shows as unavailable. The inventory gives its commands a combined 100-second budget. A timeout shows as unavailable. Growth comparisons restart after any missing or unavailable reading.
+The inventory covers 25 sources including developer caches, browser data, T3 scratch folders and worktrees, Orca bot runs, Hermes cache, local OrbStack build cache and Clove storage. Lookout asks Docker for the build cache total directly. The pnpm row counts package files without links or indexes. Lookout runs Clove’s disk report with writes and network access blocked. If macOS cannot apply those restrictions, Clove usage shows as unavailable. The inventory gives its commands a combined 100-second budget. A timeout shows as unavailable. Growth comparisons restart after any missing or unavailable reading.
 
 Sizes are leads for manual review. APFS can share blocks and Docker can retain space inside its VM. Don't add the rows to estimate recoverable space. A cache can still serve an active job. A stopped container can hold the only copy of a failed test. Lookout leaves ownership, expiry and deletion to the tools and people responsible for the data.
 
@@ -117,14 +121,14 @@ For a new installation, install the app first. The disk service refuses to start
 
 `./disk-app/install.sh` builds and signs `~/Applications/Lookout.app` on this Mac, then opens it to ask for notification permission. Run it again to upgrade. It refuses to replace an app that it did not install or that has changed. Quit Lookout.app before an upgrade, because an open copy keeps running the old version. To build without installing, run `./disk-app/build.sh OUTPUT.app` with a new path.
 
-To add worktree monitoring to an existing installation, update the app and the command. The disk job can stay loaded.
+To update the disk reports in an existing installation, build the disk monitor and update the app and command. The disk job can stay loaded.
 
 ```sh
 ./disk-app/install.sh
-./disk-app/upgrade-command.sh
+./disk-app/upgrade-command.sh --with-disk
 ```
 
-`upgrade-command.sh` replaces only `~/.local/bin/lookout` from commits `ea05dae`, `27011f2` or `fc651e0`. It refuses any other version and exits if a scan is running. The disk binary stays as it is.
+`upgrade-command.sh` recognizes the command from commits `ea05dae`, `27011f2`, `fc651e0` and `2a64cce`. With `--with-disk` it also updates the original installed disk binary for the faster inventory check. It refuses to replace unknown versions and exits if a scan is running. Omit the flag to update just the command.
 
 If the menu is already installed, restart it to build the version with **Worktree Cleanup…**.
 

@@ -1,10 +1,11 @@
 #!/bin/bash
 # Exercise real locking, state replacement and readout with isolated home and probes.
-# Usage: check-service.sh [basics|regressions|cleanup]. Without an argument, all parts run.
+# Usage: check-service.sh [basics|regressions|cleanup|docker]. Without an argument, all parts run.
+# The regressions include the Docker part.
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all}
-case $part in all|basics|regressions|cleanup) ;; *) echo 'use basics, regressions or cleanup' >&2; exit 2 ;; esac
+case $part in all|basics|regressions|cleanup|docker) ;; *) echo 'use basics, regressions, cleanup or docker' >&2; exit 2 ;; esac
 root=$PWD
 realhome=$HOME
 testroot=$(cd "$(mktemp -d)" && pwd -P)
@@ -162,7 +163,7 @@ lookout() { box "$HOME/src/lookout" "$@"; }
 service() { box "$HOME/src/service.sh" "$@"; }
 
 # Worktree cleanup.
-if [[ $part != regressions ]]; then
+if [[ $part == all || $part == cleanup ]]; then
 row() { # row NAME SECONDS PENDING FAILURES SNOOZED
   jq -nc --arg name "$1" --argjson seconds "$2" --argjson pending "$3" --argjson failures "$4" --argjson snoozed "$5" '
     {id:$name,$seconds,$failures,snoozedUntil:$snoozed,observation:{id:$name,repo:"repo",$name,path:"/w/\($name)",detail:"why",
@@ -274,6 +275,7 @@ if [[ $part == cleanup ]]; then
   exit
 fi
 
+if [[ $part != docker ]]; then
 # Installation.
 case_home fresh
 check 'start: a fresh install succeeds' service start
@@ -353,6 +355,55 @@ mv "$bin/lookout" "$HOME/elsewhere"
 ln -s "$HOME/elsewhere" "$bin/lookout"
 check 'upgrade: a symlink is refused' refused "$HOME/src/disk-app/upgrade-command.sh"
 check 'upgrade: a symlink and its target stay' test -L "$bin/lookout" -a "$(shasum < "$HOME/elsewhere")" = "$(shasum < "$HOME/before")"
+
+# The disk binary is replaced only on request, and only when its digest is known. 2a64cce is the installed command.
+disk_home() { # disk_home NAME INSTALLED_ENGINE
+  upgrade_home "$1"
+  git -C "$root" show 2a64cce:lookout > "$bin/lookout"
+  cp "$bin/lookout" "$HOME/before"
+  echo "$2" > "$bin/lookout-disk"
+  known_disk=$(echo engine | shasum -a 256)
+  sed -i '' "s/^old_disk=.*/old_disk=${known_disk%% *}/" "$HOME/src/disk-app/upgrade-command.sh"
+}
+new_disk() { cmp "$HOME/src/disk-monitor/lookout-disk" "$bin/lookout-disk"; }
+kept() { # Both installed programs are as before, with nothing left over.
+  cmp "$bin/lookout" "$HOME/before" && [[ $(cat "$bin/lookout-disk") == "$1" ]] && absent "$HOME/launchd.log" &&
+    [[ $(find "$bin" -mindepth 1 | wc -l) -eq 2 ]]
+}
+disk_home upgrade-installed engine
+check 'upgrade: the installed command is replaced' upgrade
+cp "$root/lookout" "$HOME/before"
+check 'upgrade: without the option the disk binary stays' unchanged
+check 'upgrade: a current command does not stop a disk upgrade' upgrade --with-disk
+check 'upgrade: the known disk binary is replaced' new_disk
+disk_home upgrade-disk engine
+check 'upgrade: both programs are replaced together' upgrade --with-disk
+check 'upgrade: the new disk binary is installed' new_disk
+check 'upgrade: the new command is installed' cmp "$root/lookout" "$bin/lookout"
+for name in lookout lookout-disk; do check "upgrade: $name is 0700 after a disk upgrade" mode 700 "$bin/$name"; done
+check 'upgrade: a disk upgrade leaves no other file and no job change' \
+  test "$(find "$bin" -mindepth 1 | wc -l | tr -d ' ')" = 2 -a ! -e "$HOME/launchd.log" -a -e "$HOME/loaded"
+inodes=$(stat -f %i "$bin/lookout" "$bin/lookout-disk")
+chmod 600 "$bin/lookout-disk"
+check 'upgrade: a second disk upgrade succeeds' upgrade --with-disk
+check 'upgrade: a second disk upgrade replaces nothing' test "$(stat -f %i "$bin/lookout" "$bin/lookout-disk")" = "$inodes"
+check 'upgrade: an unchanged disk binary becomes executable' mode 700 "$bin/lookout-disk"
+for problem in unknown not-built hard-link symlink modified-command extra-argument busy; do
+  disk_home "upgrade-disk-$problem" engine
+  extra=(--with-disk) engine=engine
+  case $problem in
+    unknown) engine=other; echo other > "$bin/lookout-disk" ;;
+    not-built) chmod 600 "$HOME/src/disk-monitor/lookout-disk" ;;
+    hard-link) ln "$bin/lookout-disk" "$HOME/second-link" ;;
+    symlink) mv "$bin/lookout-disk" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$bin/lookout-disk" ;;
+    modified-command) echo '# local edit' >> "$bin/lookout"; cp "$bin/lookout" "$HOME/before" ;;
+    extra-argument) extra+=(extra) ;;
+    busy) exec 8>>"$state/lock"; /usr/bin/lockf -s -t 0 8 ;;
+  esac
+  check "upgrade: a disk upgrade with $problem is refused" refused "$HOME/src/disk-app/upgrade-command.sh" "${extra[@]}"
+  check "upgrade: a disk upgrade with $problem changes neither program" kept "$engine"
+  if [[ $problem == busy ]]; then exec 8>&-; fi
+done
 
 # Matching executables with unsafe modes must become 0700, or the installer must refuse.
 for old in 600 777; do
@@ -484,61 +535,133 @@ lookout --json > "$HOME/readout" 2>/dev/null || true
 check 'snapshot: a large history stays readable' \
   jq -e '(.disk.events|length)==50 and .disk.events[0].now==1 and .disk.events[-1].alerts==["after large"]' "$HOME/readout"
 
-# Docker growth. A fake API answers on a real socket in the test home. Socket paths must stay short.
+fi
+
+# Docker sizes. A fake API answers on a real socket in the test home. Socket paths must stay short.
 case_home d
-mkdir -p "$HOME/.orbstack/run"
+mkdir -p "$HOME/.orbstack/run" "$HOME/engine"
 cat > "$HOME/api.py" <<'PY'
-import os, socketserver, time
+# Answers each request from one file in engine/. Each line of `trouble` changes one answer: KEY hangs|fails|gone.
+import os, re, socketserver, time
 from http.server import BaseHTTPRequestHandler
+from urllib.parse import parse_qs, urlsplit
+def key(target):
+    url = urlsplit(target)
+    path, query = re.sub(r"^/v1\.\d+(?=/)", "", url.path), parse_qs(url.query)
+    if path == "/containers/json": return "wide" if "size" in query else "list"
+    if path == "/system/df":
+        return query["type"][0] if query.get("type") in (["image"], ["build-cache"], ["volume"]) else "wide"
+    found = re.fullmatch(r"/containers/([0-9a-f]{64})/json", path)
+    return found[1] if found and query.get("size") in (["1"], ["true"]) else "wide"
 class Api(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def address_string(self): return "test"
     def log_message(self, *a): pass
     def do_GET(self):
-        with open("api.log", "a") as f: f.write(self.requestline + "\n")
-        if os.path.exists("api-hangs"): time.sleep(5)
-        body = open("api", "rb").read()
-        self.send_response(500 if os.path.exists("api-fails") else 200)
-        self.send_header("Transfer-Encoding", "chunked")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        try: self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body))
+        name = key(self.path)
+        with open("api.log", "a") as f: f.write(name + "\n")
+        trouble = dict(line.split() for line in open("trouble"))
+        if trouble.get(name) == "hangs": time.sleep(20)
+        status, body = 200, b'{"message":"secret"}'
+        if trouble.get(name) == "fails": status = 500
+        elif trouble.get(name) == "gone" or not os.path.exists("engine/" + name): status = 404
+        else: body = open("engine/" + name, "rb").read()
+        try:
+            self.send_response(status)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body))
         except OSError: pass
-class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer): daemon_threads = True
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    request_queue_size = 64
 Server(".orbstack/run/docker.sock", Api).serve_forever()
 PY
+trouble() { # trouble [KEY HOW]... replaces all earlier trouble
+  if (( $# )); then printf '%s %s\n' "$@" > "$HOME/trouble"; else : > "$HOME/trouble"; fi
+}
+trouble
 (cd "$HOME" && exec /usr/bin/python3 -I api.py) >/dev/null 2>&1 &
 server=$!
 for (( n = 0; n < 50; n++ )); do [[ ! -S "$HOME/.orbstack/run/docker.sock" ]] || break; sleep 0.1; done
 check 'docker: the fake API started' test -S "$HOME/.orbstack/run/docker.sock"
+answers="$HOME/engine"
+id() { printf '%064d' 0 | tr 0 "$1"; }
 containers() { # containers ID:NAME:CREATED:BYTES... where ID is one hex digit
+  local spec
   jq -nc '[$ARGS.positional[] | split(":") | {Id:(.[0]*64),Names:["/"+.[1]],Created:(.[2]|tonumber),
-    SizeRw:(.[3]|tonumber),SizeRootFs:9,Command:"secret",Labels:{token:"secret"}}]' --args "$@" > "$HOME/api"
+    Command:"secret",Labels:{token:"secret"}}]' --args "$@" > "$answers/list"
+  for spec in "$@"; do
+    printf '{"Id":"%s","SizeRw":%s,"SizeRootFs":9,"Config":{"Env":["secret"]}}' "$(id "${spec%%:*}")" "${spec##*:}" \
+      > "$answers/$(id "${spec%%:*}")"
+  done
 }
+totals() { # totals IMAGES BUILD_CACHE VOLUMES
+  printf '{"ImageUsage":{"TotalSize":%s,"Items":[{"Labels":"secret"}]}}' "$1" > "$answers/image"
+  printf '{"BuildCacheUsage":{"TotalSize":%s,"Reclaimable":3},"BuildCache":[{"Size":4}]}' "$2" > "$answers/build-cache"
+  printf '{"VolumeUsage":{"TotalSize":%s}}' "$3" > "$answers/volume"
+}
+edited() { jq -c "$2" "$answers/$1" > "$HOME/edited"; cp "$HOME/edited" "$answers/$1"; }
+doubled() { cat "$answers/$1" "$answers/$1" > "$HOME/edited"; cp "$HOME/edited" "$answers/$1"; }
+huge() { printf '%s' "$1"; head -c 5000000 /dev/zero | tr '\0' ' '; printf '%s' "$2"; }
 alert() { sample 400000000000 ok '["alert"]'; lookout scan; }
+base() { jq -e ".docker | $1" "$file"; }
+grew() { event ".docker | $1"; }
+# The failure list of the last event, or of the saved baseline, names WORD.
+gap() { event ".docker.failures | any(.[]; test(\"$1\"; \"i\"))"; }
+base_gap() { base ".failures | any(.[]; test(\"$1\"; \"i\"))"; }
+plain() { # Each failure is one short printable line.
+  jq -e '[.docker.failures, .events[-1].docker.failures][] | type=="array" and
+    all(.[]; type=="string" and length>0 and length<400 and (test("[\\x00-\\x1f\\x7f]")|not) and (test("secret")|not))' "$file"
+}
+rest() { # The exact growth of the categories other than FIELD.
+  jq -nr --arg f "$1" '{images:1000,buildCache:200,volumes:0} | del(.[$f]) | to_entries | map(".\(.key)==\(.value)") | join(" and ")'
+}
+unchanged=$(rest none)
+# Each case starts from the same good baseline and then grows by the same amounts.
+grown() { containers a:old:5:150 b:steady:5:7; totals 6000 800 70; }
+known() {
+  trouble; containers a:old:5:100 b:steady:5:7; totals 5000 600 70
+  check 'docker: a baseline is saved' alert
+  grown
+}
+
 start=$(date +%s)
 containers a:old:5:100 b:shrinks:5:900 c:same:5:7
+totals 5000 600 0
 check 'docker: a first sample is saved' alert
-check 'docker: a first sample has no comparison' event 'has("docker") and .docker==null'
+check 'docker: the first event keeps the alert' event '.alerts==["alert"]'
+check 'docker: a first sample claims no growth' grew '.images==null and .buildCache==null and .volumes==null and .groups==[]'
+check 'docker: a first sample cannot compare containers' grew '.containersAvailable==false'
+check 'docker: a first sample says why' grew '.failures|length>0'
+check 'docker: the first event has a valid period' grew '(.start|type)=="number" and (.end|type)=="number" and .start<=.end'
 # jq reads its own variables here.
 # shellcheck disable=SC2016
 check 'docker: the baseline holds only checked fields' jq -e --argjson s "$start" '.docker |
-  (keys==["containers","end","start"]) and .start>=$s and .end>=.start and
-  .containers[0]=={id:("a"*64),name:"old",created:5,bytes:100}' "$file"
+  (keys==["buildCache","containers","end","failures","images","start","volumes"]) and .start>=$s and .end>=.start and
+  .images==5000 and .buildCache==600 and .volumes==0 and .failures==[] and
+  (.containers|sort_by(.id)[0])=={id:("a"*64),name:"old",created:5,bytes:100}' "$file"
 check 'docker: the raw answer is not saved' refused grep -rq secret "$state"
-check 'docker: one local request is made' test "$(cat "$HOME/api.log")" = 'GET /containers/json?size=1 HTTP/1.1'
-base=$(jq .docker.start "$file")
+printf '%s\n' build-cache image list volume "$(id a)" "$(id b)" "$(id c)" | sort > "$HOME/wanted"
+sort "$HOME/api.log" > "$HOME/asked"
+check 'docker: each measurement is asked once, on its own' cmp "$HOME/wanted" "$HOME/asked"
+began=$(jq .docker.start "$file" 2>/dev/null || echo 0)
+
 containers a:old:5:150 b:shrinks:5:100 c:same:5:7 "d:new:$(date +%s):1400000000" e:restarted:5:5000
+totals 6000 500 0
 check 'docker: a second sample is saved' alert
-check 'docker: growth covers the same and new containers only' event \
-  ".docker.groups==[{name:\"new\",bytes:1400000000},{name:\"old\",bytes:50}]"
+check 'docker: growth covers the same and new containers only' grew \
+  '.groups==[{name:"new",bytes:1400000000},{name:"old",bytes:50}] and .containersAvailable==true'
+check 'docker: a container without an earlier size is named' gap restarted
+check 'docker: each category compares exactly, and a smaller one did not grow' grew '.images==1000 and .buildCache==0 and .volumes==0'
 # jq reads its own variables here.
 # shellcheck disable=SC2016
 check 'docker: the window runs from the old reading to the new one' \
-  jq -e --argjson s "$base" '.events[-1].docker.start==$s and .events[-1].docker.end==.docker.end' "$file"
+  jq -e --argjson s "$began" '.events[-1].docker.start==$s and .events[-1].docker.end==.docker.end' "$file"
 sample 400000000000 ok '[]'
 containers a:old:5:99999999999
-sent=$(wc -l < "$HOME/notifications")
+sent=$(wc -l < "$HOME/notifications" || echo none)
 check 'docker: growth without a disk alert is saved' lookout scan
 check 'docker: growth alone makes no event' jq -e '(.events|length)==2 and .docker.containers[0].bytes==99999999999' "$file"
 check 'docker: growth alone sends no notification' test "$(wc -l < "$HOME/notifications")" = "$sent"
@@ -546,62 +669,221 @@ many=()
 for n in 0 1 2 3 4 5 6 7 8 9 a b; do many+=("$n:n$n:$(date +%s):$((16#$n + 1))"); done
 containers # An empty list is a successful reading.
 check 'docker: an empty list is saved' alert
-check 'docker: an empty list compares' event '.docker.groups==[]'
+check 'docker: an empty list compares' grew '.groups==[] and .containersAvailable==true and .failures==[]'
+check 'docker: an empty list is not a failure' base '.containers==[] and .failures==[]'
 containers "${many[@]}"
 check 'docker: many containers are saved' alert
-check 'docker: only the ten largest are kept' event '(.docker.groups|map(.bytes))==[range(12;2;-1)]'
+check 'docker: only the ten largest are kept' grew '(.groups|map(.bytes))==[range(12;2;-1)]'
 containers a:zero:5:0
-jq -c 'map(del(.SizeRw))' "$HOME/api" > "$HOME/zero"; cp "$HOME/zero" "$HOME/api"
-check 'docker: an omitted zero size is saved' alert
-check 'docker: an omitted zero size is zero' jq -e '.docker.containers[0].bytes==0' "$file"
+check 'docker: a zero size is saved' alert
+check 'docker: a zero size is zero' base '.containers[0].bytes==0 and .failures==[]'
 
-# Each failed reading removes the baseline, so the next sample cannot compare either.
-bad_docker() { # bad_docker LABEL
+# An event from an older version stays exactly as it was saved, and an older baseline still compares its containers.
+known
+jq -c '.docker|={start,end,containers} | .events=[{now:5,alerts:["old"],docker:{start:1,end:2,groups:[{name:"x",bytes:3}]}},
+  {now:6,alerts:["older"],docker:null},{now:7,alerts:["oldest"]}]' "$file" > "$HOME/older"
+cp "$HOME/older" "$file"
+check 'docker: a scan after an upgrade works' alert
+# jq reads its own variables here.
+# shellcheck disable=SC2016
+check 'docker: old events are unchanged' jq -e --slurpfile old "$HOME/older" '(.events|length)==4 and .events[:3]==$old[0].events' "$file"
+check 'docker: an old baseline compares containers only' grew '.groups==[{name:"old",bytes:50}] and .containersAvailable==true and
+  .images==null and .buildCache==null and .volumes==null'
+for word in image build.?cache volume; do check "docker: an old baseline names $word" gap "$word"; done
+
+# One slow container with the real time limits.
+known
+containers a:old:5:150 b:slowpoke:5:7 c:third:5:1
+trouble "$(id b)" hangs
+SECONDS=0
+check 'docker: a slow container does not stop the scan' alert
+check 'docker: the real limits keep the scan short' test "$SECONDS" -lt 15
+check 'docker: a slow container hides no other evidence' grew "$unchanged"' and .containersAvailable==true and .groups==[{name:"old",bytes:50}]'
+check 'docker: the slow container is named' gap slowpoke
+check 'docker: a slow container has no saved size' base '(.containers|map(.name)|sort)==["old","third"]'
+check 'docker: the baseline names the slow container' base_gap slowpoke
+check 'docker: no measured container is reported as failed' refused base_gap '\\bold\\b'
+trouble
+containers a:old:5:150 b:slowpoke:5:9000 c:third:5:1
+check 'docker: a scan after a slow container works' alert
+check 'docker: a container that failed before is not growth from zero' grew '.groups==[] and .containersAvailable==true'
+check 'docker: a gap in the earlier sample is named' gap slowpoke
+check 'docker: the next baseline is whole' base '.failures==[] and (.containers|length)==3'
+# Two unanswered containers must not use up the time of the others.
+known
+containers 1:hungone:5:1 2:hungtwo:5:1 a:old:5:101 b:steady:5:7
+trouble "$(id 1)" hangs "$(id 2)" hangs
+check 'docker: two hung containers do not stop the scan' alert
+check 'docker: containers after hung ones are measured' grew '.groups==[{name:"old",bytes:1}] and .containersAvailable==true'
+for word in hungone hungtwo; do check "docker: $word is named" gap "$word"; done
+# A container made while an incomplete reading ran could be one that it missed. After a complete reading it is new.
+for how in complete incomplete; do
+  trouble; containers a:old:5:100 b:steady:5:7; totals 5000 600 70
+  if [[ $how == incomplete ]]; then trouble "$(id b)" fails; fi
+  check "docker: a $how baseline is saved" alert
+  trouble; containers a:old:5:100 "d:during:$(jq .docker.start "$file"):40"
+  check "docker: a scan after a $how baseline works" alert
+  if [[ $how == complete ]]; then check 'docker: a container made during a complete reading counts in full' grew '.groups==[{name:"during",bytes:40}]'
+  else
+    check 'docker: a container made during an incomplete reading is not growth' grew '.groups==[]'
+    check 'docker: a container made during an incomplete reading is named' gap during
+  fi
+done
+# A scan has a limit on containers and on the text that one event keeps. What it leaves out is counted.
+known
+jq -nc '[range(120) | {Id:("\(1000+.)"*16),Names:["/many\(.)"],Created:5}]' > "$answers/list"
+for (( n = 1000; n < 1120; n++ )); do echo '{"SizeRw":3}' > "$answers/$(printf "$n%.0s" {1..16})"; done
+check 'docker: more containers than the limit do not stop the scan' alert
+check 'docker: the scan stops at 100 containers' base '.containers|length==100'
+check 'docker: containers past the limit are counted' base_gap '20 not checked'
+check 'docker: one event names only some of them' grew '(.failures|length)<30 and (.failures|any(.[]; test("more not compared")))'
+check 'docker: many containers leave the categories alone' grew "$unchanged"
+# From here, the time limits are shortened, only in this copy.
+sed -i '' -E 's/--max-time [0-9.]+/--max-time 1/g' "$HOME/src/lookout"
+
+# Each category fails alone. The others, and the alert, must stay.
+lost() { # lost LABEL FIELD WORD
   check "docker: a scan survives $1" alert
-  check "docker: $1 gives null" jq -e '.docker==null and .events[-1].docker==null and .events[-1].alerts==["alert"]' "$file"
+  check "docker: $1 leaves only $2 unknown" grew ".$2==null and .containersAvailable==true and .groups==[{name:\"old\",bytes:50}] and $(rest "$2")"
+  check "docker: $1 names $2" gap "$3"
+  check "docker: $1 saves no $2" base ".$2==null and (.failures|length==1)"
+  check "docker: $1 names $2 in the baseline" base_gap "$3"
+  check "docker: $1 gives plain text" plain
 }
-good() { containers a:old:5:"$1"; alert; }
-check 'docker: a good reading is saved before failures' good 1
-for edit in '.[0].Id="abc"' '.[0].Id+="\n"' '.[0].Names=[]' '.[0].Names=["/a/b"]' '.[0].Names=["/a\u001b"]' \
-  '.[0].SizeRw=-1' '.[0].SizeRw=1.5' '.[0].SizeRw="1"' '.[0].SizeRw=null' '.[0].SizeRw=1e17' 'del(.[0].SizeRw,.[0].SizeRootFs)' \
-  '.[0].Created="now"' '.+.' '.[0]' '{message:"no"}'; do
-  containers a:old:5:2
-  jq -c "$edit" "$HOME/api" > "$HOME/edited"; cp "$HOME/edited" "$HOME/api"
-  bad_docker "$edit"
+for row in 'images image ImageUsage image' 'buildCache build-cache BuildCacheUsage build.?cache' 'volumes volume VolumeUsage volume'; do
+  read -r field name wrapper word <<<"$row"
+  for how in hangs fails; do
+    known; trouble "$name" "$how"; lost "$name $how" "$field" "$word"
+  done
+  trouble
+  check "docker: a scan after a failed $name works" alert
+  check "docker: a failed earlier $name does not compare" grew ".$field==null and .containersAvailable==true"
+  check "docker: a failed earlier $name is named" gap "$word"
+  check "docker: the scan after that works" alert
+  check "docker: a repaired $name compares again" grew ".$field==0 and .failures==[]"
+  for edit in "del(.$wrapper)" ".$wrapper=null" ".$wrapper={Reclaimable:3}" ".$wrapper.TotalSize=-1" ".$wrapper.TotalSize=1.5" ".$wrapper.TotalSize=\"1\"" \
+    ".$wrapper.TotalSize=1e17" '[.]'; do
+    known; edited "$name" "$edit"; lost "$name $edit" "$field" "$word"
+  done
+  # Docker leaves out a total of zero.
+  known; edited "$name" ".$wrapper={}"
+  check "docker: a scan with an omitted $name total works" alert
+  check "docker: an omitted $name total is zero, not a failure" base ".$field==0 and .failures==[]"
+  known; doubled "$name"; lost "$name twice" "$field" "$word"
+  known; printf '{' > "$answers/$name"; lost "$name cut short" "$field" "$word"
 done
-containers a:old:5:2; cat "$HOME/api" "$HOME/api" > "$HOME/edited"; cp "$HOME/edited" "$HOME/api"
-bad_docker 'two documents'
-echo '[{' > "$HOME/api"; bad_docker 'a cut answer'
-(printf '['; head -c 5000000 /dev/zero | tr '\0' ' '; printf ']') > "$HOME/api"; bad_docker 'an answer over the size limit'
-containers a:old:5:2
-touch "$HOME/api-fails"; bad_docker 'an HTTP error'; rm "$HOME/api-fails"
-# The time limit is shortened only in this copy.
-sed -i '' 's/--max-time 12/--max-time 1/' "$HOME/src/lookout"
-touch "$HOME/api-hangs"; bad_docker 'a timeout'; rm "$HOME/api-hangs"
-check 'docker: a reading after a failure is saved' good 500
-check 'docker: a reading after a failure has no comparison' event '.docker==null'
-check 'docker: the next reading is saved' good 600
-check 'docker: the next reading compares again' event '.docker.groups==[{name:"old",bytes:100}]'
-containers b:future:99999999999:100
-check 'docker: a future creation time leaves the comparison unavailable' alert
-check 'docker: clock skew cannot look like no growth' event '.docker==null'
-for damage in '.docker.end=99999999999' '.docker.start=.docker.end+1' '.docker.containers[0].bytes=0.5' \
-  '.docker="text"' '.docker.containers=[1]' '.docker=null' 'del(.docker)' '.now=99999999999'; do
-  check 'docker: a baseline is saved' good 1
-  jq "$damage" "$file" > "$HOME/damaged"; cp "$HOME/damaged" "$file"
-  check "docker: a scan survives a prior $damage" good 2
-  check "docker: a prior $damage is not compared" event '.docker==null'
+
+# One bad container size. The other container and all categories must stay.
+bad_size() { # bad_size LABEL
+  check "docker: a scan survives a size with $1" alert
+  check "docker: a size with $1 hides nothing else" grew "$unchanged"' and .containersAvailable==true and .groups==[{name:"old",bytes:50}]'
+  check "docker: a size with $1 is named" gap steady
+  check "docker: a size with $1 is not saved" base '.containers|map(.name)==["old"]'
+  check "docker: a size with $1 gives plain text" plain
+}
+for edit in .SizeRw=-1 .SizeRw=1.5 '.SizeRw="1"' .SizeRw=1e17 'del(.SizeRw)' .SizeRw=null '[.]' '{message:"no"}'; do
+  known; edited "$(id b)" "$edit"; bad_size "$edit"
 done
+known; trouble "$(id b)" fails; bad_size 'an HTTP error'
+known; huge '{"SizeRw":1,"x":"' '"}' > "$answers/$(id b)"; bad_size 'too much text'
+known; trouble "$(id b)" gone
+check 'docker: a scan survives a container that stopped' alert
+check 'docker: a container that stopped hides nothing else' grew "$unchanged"' and .containersAvailable==true and .groups==[{name:"old",bytes:50}]'
+
+# Without a valid list no container can be compared, but the categories still can.
+bad_list() { # bad_list LABEL
+  check "docker: a scan survives a list with $1" alert
+  check "docker: a list with $1 claims no container" grew "$unchanged"' and .groups==[]'
+  check "docker: a list with $1 names the containers" gap container
+  check "docker: a list with $1 saves no container" base '(.containers//[])==[]'
+  check "docker: a list with $1 gives plain text" plain
+}
+for edit in '.[0].Id="abc"' '.[0].Id+="\n"' '.[0].Id="../../info"' '.[0].Names=[]' '.[0].Names=["/a/b"]' '.[0].Names=["/a\u001b"]' \
+  '.[0].Created="now"' 'del(.[0].Created)' '.+.' '.[0]' '{message:"no"}'; do
+  known; containers a:old:5:150; edited list "$edit"; bad_list "$edit"
+done
+for how in hangs fails; do
+  known; trouble list "$how"; bad_list "$how"
+  check "docker: a list that $how is not an empty list" base '.containers==null'
+  check "docker: a list that $how cannot compare" grew '.containersAvailable==false'
+  trouble
+  check "docker: a scan after a list that $how works" alert
+  check "docker: containers do not compare with a list that $how" grew '.containersAvailable==false and .groups==[] and .images==0'
+done
+known; doubled list; bad_list 'two documents'
+known; echo '[{' > "$answers/list"; bad_list 'a cut answer'
+known; huge '[' ']' > "$answers/list"; bad_list 'too much text'
+known; containers a:old:5:150 b:future:99999999999:100
+check 'docker: a scan survives a future creation time' alert
+check 'docker: clock skew cannot look like growth' grew '.groups|map(.name)|index("future")==null'
+check 'docker: clock skew is named' gap 'container|future'
+
+# A damaged baseline. Only the damaged part is lost, unless the period itself is unusable.
+damaged() { # damaged EDIT
+  known
+  jq "$1" "$file" > "$HOME/damaged"; cp "$HOME/damaged" "$file"
+  check "docker: a scan survives a prior $1" alert
+}
+for edit in '.docker.end=99999999999' '.docker.start=.docker.end+1' '.docker.end="x"' 'del(.docker.start)' '.docker="text"' '.docker=[]' \
+  '.docker=null' 'del(.docker)' '.now=99999999999' '.docker.start-=900000|.docker.end-=900000|.now-=900000'; do
+  damaged "$edit"
+  check "docker: a prior $edit is not compared" grew '.images==null and .buildCache==null and .volumes==null and .groups==[] and .containersAvailable==false'
+  check "docker: a prior $edit gives a reason" grew '.failures|length>0'
+  check "docker: a prior $edit leaves a good baseline" base '.images==6000 and .failures==[] and (.containers|length)==2'
+done
+# A sample is stale when more than 900 seconds passed since the last one ended.
+damaged ".docker.end=$(( $(date +%s) - 880 )) | .docker.start=.docker.end"
+check 'docker: a baseline of almost 15 minutes still compares' grew "$unchanged and .containersAvailable==true"
+damaged ".docker.end=$(( $(date +%s) - 902 )) | .docker.start=.docker.end"
+check 'docker: a baseline of more than 15 minutes does not compare' grew \
+  '.images==null and .buildCache==null and .volumes==null and .groups==[] and .containersAvailable==false and (.failures|length)>0'
+for field in images buildCache volumes; do
+  for value in -1 1.5 '"1"' '[1]' null; do
+    damaged ".docker.$field=$value"
+    check "docker: a prior $field of $value is lost alone" grew ".$field==null and .containersAvailable==true and (.groups|length)==1 and $(rest "$field")"
+  done
+done
+for edit in '.docker.containers[0].bytes=0.5' '.docker.containers=[1]' '.docker.containers="x"' '.docker.containers=null'; do
+  damaged "$edit"
+  check "docker: a prior $edit keeps the categories" grew "$unchanged"
+  check "docker: a prior $edit names the containers" gap 'container|old|steady'
+done
+damaged '.docker.failures="x"'
+check 'docker: damaged earlier failure text cannot reach the event' plain
+
+# Without a usable service, every category says so and the disk alert stays.
+nothing() { # nothing LABEL
+  local word
+  check "docker: a scan survives $1" alert
+  check "docker: $1 keeps the alert" event '.alerts==["alert"]'
+  check "docker: $1 claims no growth" grew '.images==null and .buildCache==null and .volumes==null and .groups==[] and .containersAvailable==false'
+  check "docker: $1 saves no size" base '.images==null and .buildCache==null and .volumes==null and (.containers//[])==[]'
+  for word in image build.?cache volume container; do check "docker: $1 names $word" gap "$word"; done
+  check "docker: $1 gives plain text" plain
+}
+check 'docker: no request measures everything at once' refused grep -q wide "$HOME/api.log"
+known
 for link in .orbstack .orbstack/run .orbstack/run/docker.sock; do
   mv "$HOME/$link" "$HOME/moved"; ln -s "$HOME/moved" "$HOME/$link"
-  bad_docker "a symlink at $link"
-  rm "$HOME/$link"; mv "$HOME/moved" "$HOME/$link"
+  : > "$HOME/api.log"
+  nothing "a symlink at $link"
+  check "docker: the target of a symlink at $link is never asked" test ! -s "$HOME/api.log"
+  mv "$HOME/$link" "$HOME/link-${link##*/}"; mv "$HOME/moved" "$HOME/$link"
 done
+trouble image hangs build-cache hangs volume hangs list hangs
+SECONDS=0
+nothing 'a service that never answers'
+check 'docker: a silent service cannot hold the scan' test "$SECONDS" -lt 15
 kill "$server"; wait "$server" 2>/dev/null || true; server=
-bad_docker 'a stopped service'
-rm -r "$HOME/.orbstack"
-bad_docker 'a missing service'
+nothing 'a stopped service'
+mv "$HOME/.orbstack" "$HOME/gone"
+nothing 'a missing service'
 check 'docker: no temporary files remain' test -z "$(find "$state" -name '.sample*')"
+if [[ $part == docker ]]; then
+  echo "Docker checks: $passed passed, $failed failed"
+  [[ $failed == 0 ]]
+  exit
+fi
 
 # A fallback shows its reason even when the run has no signal. The history does not need a disk report.
 case_home fallbacks

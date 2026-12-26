@@ -137,44 +137,19 @@ priv fn df_available(text: str) -> Option<u64> {
     kib(cells[3])
 }
 
-/// Docker writes sizes such as `0B`, `512kB` and `21.62GB`, in powers of 1000.
-priv fn docker_size(s: str) -> Option<u64> {
-    let units: Vec<str> = ["PB", "TB", "GB", "MB", "kB", "B"]
-    let scales: Vec<u64> = [1000000000000000, 1000000000000, 1000000000, 1000000, 1000, 1]
-    for i in 0..units.len() {
-        if !s.ends_with(units[i]) { continue }
-        let number = s[0..s.len() - units[i].len()].clone()
-        let parts = number.split(".")
-        // At most four whole digits and three decimals, so the products below fit in a u64.
-        if parts.len() > 2 || parts[0].len() > 4 { return .None }
-        let .Some(whole) = digits(parts[0]) else { return .None }
-        let total = whole * scales[i]
-        if parts.len() == 2 {
-            if parts[1].len() > 3 { return .None }
-            let .Some(part) = digits(parts[1]) else { return .None }
-            let ten: u64 = 1
-            for _ in 0..parts[1].len() { ten *= 10 }
-            total += part * scales[i] / ten
-        }
-        return .Some(total)
-    }
-    .None
-}
-
-/// Finds the one build cache row in `docker system df --format '{{json .}}'`.
+/// Reads the engine's own total. Docker leaves out each zero field, so an empty cache has no total.
+/// A reclaimable size without a total is inconsistent, and null is not the same as absent.
 priv fn docker_build_cache(text: str) -> Option<u64> {
-    let found: Option<u64> = .None
-    for line in text.lines() {
-        if line.trim().is_empty() { continue }
-        let row = std.json.Cursor.new(line)
-        let .Ok(kind) = try { row.field("Type")?.as_str()? } else { return .None }
-        if kind != "Build Cache" { continue }
-        if found.is_some() { return .None }
-        let .Ok(size) = try { row.field("Size")?.as_str()? } else { return .None }
-        found = docker_size(size)
-        if found.is_none() { return .None }
+    try {
+        let end = std.json.Cursor.new(text)
+        end.skip_value()?
+        if !end.at_end() { return .None }
+        let usage = std.json.Cursor.new(text).field("BuildCacheUsage")?
+        if usage.get_field("TotalSize")? is .Some(total) { return .Some(total.as_u64()?) }
+        if usage.get_field("Reclaimable")?.is_some() { .None } else { .Some(0) }
+    } catch {
+        std.json.Bad { .. } => .None
     }
-    found
 }
 
 priv fn clove_total(text: str) -> Option<u64> {
@@ -336,10 +311,11 @@ priv fn docker_item(home: str, mut left_ms: u64) -> Item needs { std.sys.Process
         .Missing => { return missing_item(name, reason) }
         _ => { return item_of(name, reason, .None) }
     }
-    // The explicit socket and the empty config keep any remote Docker context out of reach.
-    let args: Vec<str> = ["--host", "unix://$home/$socket", "system", "df", "--format", "{{json .}}"]
-    let env: Vec<str> = ["PATH=/usr/bin:/bin", "DOCKER_CONFIG=/var/empty"]
-    let .Some(out) = bounded("/usr/local/bin/docker", move args, move env, 15000, mut left_ms) else { return item_of(name, reason, .None) }
+    // Asking for one type spares Docker the slow walk of its images, containers and volumes.
+    // No curl config, proxy or other protocol can send this request off the local socket.
+    let args: Vec<str> = ["-q", "--unix-socket", "$home/$socket", "--noproxy", "*", "--proto", "=http", "-fsS",
+        "--max-time", "12", "--max-filesize", "4194304", "http://localhost/system/df?type=build-cache"]
+    let .Some(out) = bounded("/usr/bin/curl", move args, ["PATH=/usr/bin:/bin"], 13000, mut left_ms) else { return item_of(name, reason, .None) }
     let .Some(text) = text_of(out.stdout) else { return item_of(name, reason, .None) }
     item_of(name, reason, if out.status == .Code(0) { docker_build_cache(text) } else { .None })
 }
@@ -409,24 +385,22 @@ test "probes: a partial walk counts only when files vanished" {
     assert !only_vanished("du: /a/b: No such file or directory\ndu: /a/c: Operation not permitted\n")
 }
 
-test "probes: docker sizes are exact decimal bytes" {
-    let texts: Vec<str> = ["0B", "999B", "1kB", "1.5kB", "10.08GB", "21.62GB", "1.234TB", "9999PB"]
-    let sizes: Vec<u64> = [0, 999, 1000, 1500, 10080000000, 21620000000, 1234000000000, 9999000000000000000]
-    for i in 0..texts.len() { assert docker_size(texts[i]) == .Some(sizes[i]) }
-    for bad in ["", "B", "GB", "1", "-1GB", "1.GB", ".5GB", "1.2.3GB", "1 GB", "1GiB", "1e3MB", "12345PB", "1.2345GB"] {
-        assert docker_size(bad).is_none()
+test "probes: docker reads the build cache total and refuses an unclear answer" {
+    let entries = "\"BuildCache\":[{\"ID\":\"a\",\"Size\":7,\"Shared\":true},{\"ID\":\"b\",\"Size\":9}]"
+    assert docker_build_cache("{$entries,\"BuildCacheUsage\":{\"ActiveCount\":1,\"TotalSize\":22604913750}}\n") == .Some(22604913750)
+    assert docker_build_cache("{\"BuildCacheUsage\":{\"TotalSize\":0}}") == .Some(0)
+    // Docker's answers for an empty cache, and for entries that all have no size.
+    assert docker_build_cache("{\"BuildCacheUsage\":{}}") == .Some(0)
+    assert docker_build_cache("{\"BuildCacheUsage\":{\"ActiveCount\":1,\"TotalCount\":2}}") == .Some(0)
+    for bad in ["", "null", "[]", "{}", "{$entries}", "{\"BuildCacheUsage\":null}", "{\"BuildCacheUsage\":[]}",
+        "{\"BuildCacheUsage\":0}", "{\"BuildCacheUsage\":{\"Reclaimable\":5}}", "{\"BuildCacheUsage\":{\"Reclaimable\":null}}",
+        "{\"BuildCacheUsage\":{\"TotalSize\":null,\"Reclaimable\":5}}", "{\"BuildCacheUsage\":{}", "{\"BuildCacheUsage\":{}} x",
+        "{\"TotalSize\":5}", "{\"BuildCacheUsage\":{\"TotalSize\":5}", "{\"BuildCacheUsage\":{\"TotalSize\":5}} x"] {
+        assert docker_build_cache(bad).is_none()
     }
-}
-
-test "probes: docker takes the single build cache row" {
-    let images = "{\"Type\":\"Images\",\"Size\":\"10.08GB\",\"TotalCount\":\"8\"}\n"
-    let cache = "{\"Active\":\"0\",\"Size\":\"2.5GB\",\"Type\":\"Build Cache\"}\n"
-    assert docker_build_cache("$images$cache") == .Some(2500000000)
-    assert docker_build_cache(images).is_none()
-    assert docker_build_cache("$cache$cache").is_none()
-    assert docker_build_cache("${cache}oops").is_none()
-    assert docker_build_cache("{\"Type\":\"Build Cache\",\"Size\":7}").is_none()
-    assert docker_build_cache("").is_none()
+    for size in ["-1", "1.5", "null", "true", "\"5\"", "\"22.6GB\"", "18446744073709551616"] {
+        assert docker_build_cache("{\"BuildCacheUsage\":{\"TotalSize\":$size}}").is_none()
+    }
 }
 
 test "probes: clove adds repo totals and refuses bad or overflowing reports" {
