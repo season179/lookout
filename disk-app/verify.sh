@@ -137,6 +137,7 @@ check 'cleanup: it has no record' rows '.complete and .incidents==[]'
 echo '{}' > "$clone/remove-when-free.json"
 before=$(tree)
 check 'cleanup: a scan with a waiting clone succeeds' run --cleanup-scan
+check 'cleanup: a scan writes nothing in Clove state' test "$(tree)" = "$before"
 check 'cleanup: the waiting clone is recorded, not yet shown' rows '.complete and .visibleCount==0 and (.incidents|length)==1 and
   (.incidents[0] | .seconds==0 and (.notified|not) and .observation.pending and .observation.name=="demo" and .observation.repo=="example")'
 check 'cleanup: the report is current' rows "(.now|. >= $now and . <= $(date +%s))"
@@ -149,8 +150,6 @@ echo '{' > "$clone/meta.json"
 check 'cleanup: a scan with unreadable Clove data succeeds' run --cleanup-scan
 check 'cleanup: unreadable Clove data keeps the record' rows '(.complete|not) and .visibleCount==1 and .incidents[0].id=="kept"'
 echo "{\"path\":\"$HOME/volume\",\"created_at\":5}" > "$clone/meta.json"
-check 'cleanup: a scan writes nothing in Clove state' test "$(tree | sed 's/ [0-9]* \.\/repos\/example\/clones\/demo\/meta.json$//')" = \
-  "$(sed 's/ [0-9]* \.\/repos\/example\/clones\/demo\/meta.json$//' <<<"$before")"
 rm -r "$clone"
 check 'cleanup: a scan after the removal succeeds' run --cleanup-scan
 check 'cleanup: a removed clone leaves the report' rows '.complete and .visibleCount==0 and .incidents==[]'
