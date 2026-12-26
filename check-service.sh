@@ -161,6 +161,7 @@ sample() { # sample FREE LEVEL ALERTS
 }
 lookout() { box "$HOME/src/lookout" "$@"; }
 service() { box "$HOME/src/service.sh" "$@"; }
+event() { jq -e ".events[-1] | $1" "$file"; }
 
 # Worktree cleanup.
 if [[ $part == all || $part == cleanup ]]; then
@@ -475,7 +476,6 @@ spike() { # spike NOW FREE ALERTS
     {name:"cache",status:"ok",bytes:7,growth:3,comparable:true,reason:"why"},
     {name:"gone",status:"missing",bytes:0,growth:0,comparable:false,reason:""}]}' > "$HOME/sample"
 }
-event() { jq -e ".events[-1] | $1" "$file"; }
 groups='{"groups":[{"name":"~/Downloads","bytes":12000000000}],"partial":true}'
 echo "$groups" > "$HOME/recent"
 spike 1000 400000000000 '["first"]'
@@ -729,14 +729,15 @@ for how in complete incomplete; do
     check 'docker: a container made during an incomplete reading is named' gap during
   fi
 done
-# A scan has a limit on containers and on the text that one event keeps. What it leaves out is counted.
+# A scan has a limit on containers. It counts what it leaves out, and names each measured one that it cannot compare.
 known
 jq -nc '[range(120) | {Id:("\(1000+.)"*16),Names:["/many\(.)"],Created:5}]' > "$answers/list"
 for (( n = 1000; n < 1120; n++ )); do echo '{"SizeRw":3}' > "$answers/$(printf "$n%.0s" {1..16})"; done
 check 'docker: more containers than the limit do not stop the scan' alert
 check 'docker: the scan stops at 100 containers' base '.containers|length==100'
 check 'docker: containers past the limit are counted' base_gap '20 not checked'
-check 'docker: one event names only some of them' grew '(.failures|length)<30 and (.failures|any(.[]; test("more not compared")))'
+check 'docker: the event names all attempted containers without a baseline' grew \
+  '([.failures[]|select(startswith("Container many"))]|unique|length)==100 and (.failures|any(.[]; test("20 not checked")))'
 check 'docker: many containers leave the categories alone' grew "$unchanged"
 # From here, the time limits are shortened, only in this copy.
 sed -i '' -E 's/--max-time [0-9.]+/--max-time 1/g' "$HOME/src/lookout"
@@ -815,8 +816,9 @@ known; echo '[{' > "$answers/list"; bad_list 'a cut answer'
 known; huge '[' ']' > "$answers/list"; bad_list 'too much text'
 known; containers a:old:5:150 b:future:99999999999:100
 check 'docker: a scan survives a future creation time' alert
-check 'docker: clock skew cannot look like growth' grew '.groups|map(.name)|index("future")==null'
-check 'docker: clock skew is named' gap 'container|future'
+check 'docker: clock skew hides only the affected container' grew '.groups==[{name:"old",bytes:50}]'
+check 'docker: clock skew stays out of the baseline' base '(.containers|map(.name))==["old"]'
+check 'docker: clock skew is named' gap 'Container future'
 
 # A damaged baseline. Only the damaged part is lost, unless the period itself is unusable.
 damaged() { # damaged EDIT

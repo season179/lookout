@@ -62,8 +62,6 @@ sample() {
       else
         (if $new.containers == null then {rows:[], gaps:[], ok:false}
           elif $old.containers == null then {rows:[], gaps:["Running containers: no earlier reading"], ok:false}
-          elif any($new.containers[]; .created > $new.end) then
-            {rows:[], gaps:["Running containers: a creation time is in the future"], ok:false}
           else ($old.containers | map({key:.id,value:.bytes}) | from_entries) as $was |
             # A container missing from the old list counts only if it was created since then. When the old
             # sample missed containers, one created while it ran can be one of those, so it does not count.
@@ -148,6 +146,8 @@ docker_usage() {
   (( end >= start )) || return 1
   jq -cs --argjson start "$start" --argjson end "$end" '
     def one(f): map(f | numbers) | .[0];
+    # A bad timestamp must not invalidate other containers or become a baseline.
+    map(if .id and .created > $end then {failed:"Container \(.name): creation time is in the future"} else . end) |
     {$start, $end, containers:(if any(.[]; .listed) then map(select(.id)) | sort_by(.id) else null end),
       images:one(.images), buildCache:one(.buildCache), volumes:one(.volumes),
       failures:(map(.failed | strings) | sort)}' < <(printf '%s\n' "$lines")

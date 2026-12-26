@@ -15,7 +15,7 @@ elif (( $# != 0 )); then echo 'Usage: upgrade-command.sh [--with-disk]' >&2; exi
 cd "$(dirname "$0")/.."
 bin="$HOME/.local/bin"
 dest="$bin/lookout"
-disk=disk-monitor/lookout-disk
+disk="disk-monitor/lookout-disk"
 disk_dest="$bin/lookout-disk"
 dir="$HOME/.local/state/lookout"
 app="$HOME/Applications/Lookout.app"
