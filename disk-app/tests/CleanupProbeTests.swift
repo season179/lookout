@@ -64,6 +64,7 @@ struct CleanupProbeTests {
         try log()
         try logSplits()
         try activity()
+        try paths()
         try threads()
         parsers()
         if arguments.contains("--volume") { try volume() }
@@ -275,6 +276,91 @@ struct CleanupProbeTests {
         sources.users = { _ in ["/v/One": [helper]] }
         check("activity: a volume replaced during the check is unknown", home.probe(nil, sources).observations[0].activity == .unknown)
         check("activity: references are described without paths", tool.reference == "working directory, 2 open files" && watching.reference == "working directory, 1 open folder")
+    }
+
+    /// Many clones share the evidence of one scan. Each must get the text that a comparison of its own paths gives.
+    static func paths() throws {
+        let home = try Home()
+        defer { try? manager.removeItem(atPath: home.path) }
+        let quietText = "Found no T3 work or container mount here."
+        let idle = "The volume of this folder is not mounted. " + quietText
+        func t3(_ n: Int) -> String { "T3 has \(n == 1 ? "1 thread" : "\(n) threads") at work in this folder." }
+        func scan(_ threads: [String]?, _ sources: [String]?) -> CleanupSample {
+            var evidence = quiet
+            evidence.threads = { _ in threads }
+            evidence.containers = { _ in sources?.enumerated().map { CleanupMount(container: "c\($0)", source: $1) } }
+            return home.probe(nil, evidence)
+        }
+
+        let mounts = ["/v/One", "/v/one-two", "/v/Caf\u{E9}", "/v/one/deep"]
+        for (n, mount) in mounts.enumerated() { try home.clone("k\(n)", id: "k\(n)", mount: mount, pending: true) }
+        let around = "Running containers mount a parent of this folder and may use it: "
+        let inside = "Running containers mount this folder: "
+        func unchecked(_ what: String) -> String { "Lookout could not check \(what). The folder may be in use." }
+        let cases: [(String, [String]?, [String]?, [String])] = [
+            ("empty evidence", [], [], [idle, idle, idle, idle]),
+            ("missing threads", nil, [], Array(repeating: unchecked("T3 activity"), count: 4)),
+            ("missing containers", [], nil, Array(repeating: unchecked("Docker containers"), count: 4)),
+            ("both missing", nil, nil, Array(repeating: unchecked("T3 activity or Docker containers"), count: 4)),
+            ("a missing source does not hide work", ["/V/ONE//src/"], nil,
+             [t3(1), unchecked("Docker containers"), unchecked("Docker containers"), unchecked("Docker containers")]),
+            ("case and both Unicode forms", ["/V/CAFE\u{301}/src", "/v/caf\u{E9}"], [], [idle, idle, t3(2), idle]),
+            ("a parent thread is not work here", ["/v", "/", ""], [], [idle, idle, idle, idle]),
+            ("mount direction", [], ["/v/one"], [inside + "c0.", idle, idle, around + "c0."]),
+            ("a mount of the root is around every folder", [], ["/"], Array(repeating: around + "c0.", count: 4)),
+        ]
+        for (label, threads, sources, expected) in cases {
+            let seen = scan(threads, sources)
+            check("paths: \(label)", seen.complete && seen.observations.map(\.detail) == expected, seen.observations.map(\.detail))
+        }
+
+        // The second read of a clone can give another folder under the same ID.
+        var moving = quiet
+        moving.threads = { _ in try? home.clone("k0", id: "k0", mount: "/v/Moved", pending: true); return ["/v/moved/src"] }
+        let moved = home.probe(nil, moving).observations[0]
+        check("paths: the folder of the second read is compared", moved.path == "/v/Moved" && moved.detail == t3(1), moved)
+        for n in mounts.indices { try manager.removeItem(atPath: home.folder("k\(n)")) }
+
+        // Random paths, against a comparison that splits both paths each time.
+        let seed = UInt64(CommandLine.arguments.last ?? "") ?? UInt64.random(in: 1...UInt64.max)
+        var state = seed
+        func random(_ n: Int) -> Int {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return Int((state >> 33) % UInt64(n))
+        }
+        let words = ["a", "A", "ab", "\u{E9}", "E\u{301}", "\u{DF}", "\u{1E9E}", "ss", "\u{130}", "i", "\u{3A3}", "\u{3C3}", "\u{3C2}", "a b"]
+        func path() -> String { (0..<(1 + random(3))).map { _ in ["/", "/", "//"][random(3)] + words[random(words.count)] }.joined() + ["", "/"][random(2)] }
+        func within(_ folder: String, _ path: String) -> Bool {
+            let (outer, inner) = (folder.lowercased().split(separator: "/"), path.lowercased().split(separator: "/"))
+            return inner.count >= outer.count && zip(outer, inner).allSatisfy { $0 == $1 }
+        }
+        func listed(_ all: [String]) -> String {
+            let names = Set(all).sorted()
+            return names.prefix(5).joined(separator: ", ") + (names.count > 5 ? " and \(names.count - 5) more" : "") + "."
+        }
+        var active = 0, parents = 0
+        for round in 0..<30 {
+            let folders = (0..<8).map { _ in path() }, threads = (0..<random(12)).map { _ in path() }
+            let sources = (0..<random(12)).map { _ in random(8) == 0 ? "/\u{301}a" : path() }
+            for (n, folder) in folders.enumerated() { try home.clone("r\(n)", id: "r\(n)", mount: folder, pending: true) }
+            let seen = scan(threads, sources).observations
+            let expected = seen.map { item -> String in
+                let folder = realPath(item.path) ?? item.path
+                let working = threads.filter { within(folder, $0) }.count
+                func containers(_ match: (String) -> Bool) -> [String] { sources.indices.filter { match(sources[$0]) }.map { "c\($0)" } }
+                let below = containers { within(folder, $0) }, above = containers { within($0, folder) }
+                if working > 0 || !below.isEmpty {
+                    active += 1
+                    return [working > 0 ? t3(working) : nil, below.isEmpty ? nil : inside + listed(below)].compactMap { $0 }.joined(separator: " ")
+                }
+                if !above.isEmpty { parents += 1 }
+                return above.isEmpty ? idle : around + listed(above)
+            }
+            if seen.count != folders.count || seen.map(\.detail) != expected {
+                check("paths: random paths, seed \(seed), round \(round)", false, (folders, threads, sources, seen.map(\.detail), expected)); return
+            }
+        }
+        check("paths: random paths match in both directions (seed \(seed))", active > 0 && parents > 0, (active, parents))
     }
 
     static func threads() throws {
