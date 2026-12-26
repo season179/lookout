@@ -58,8 +58,8 @@ func probeCleanup(home: URL, previousLog: CleanupCursor?, recheck: Set<String>, 
 
     var evidence = CleanupEvidence()
     if !targets.isEmpty {
-        evidence.threads = sources.threads(root)
-        evidence.containers = sources.containers(root)
+        evidence.threads = sources.threads(root)?.map(pathParts)
+        evidence.containers = sources.containers(root)?.map { ($0.container, pathParts($0.source)) }
         evidence.mounts = sources.mounts()
         if let mounts = evidence.mounts {
             // Only a mount point selects one volume. The home volume itself is never a target.
@@ -94,8 +94,9 @@ struct CleanupEvidence {
     var mounts: [String: UInt32]?
     var users: [String: [CleanupUser]]?
     var unstable: Set<String> = []
-    var threads: [String]?
-    var containers: [CleanupMount]?
+    // Paths are split once per scan, because each is compared with every target.
+    var threads: [[String]]?
+    var containers: [(container: String, source: [String])]?
 
     /// Proof of work wins: a T3 run, a container mount or a file open for writing. Without it, one missing source means unknown. Only incidental references are likely idle.
     fileprivate func judge(_ clone: CleanupClone) -> ([CleanupUser], CleanupActivity, String) {
@@ -103,8 +104,9 @@ struct CleanupEvidence {
         let seen = mounts == nil || unstable.contains(clone.mount) ? nil : mounted ? users?[clone.mount] ?? (users == nil ? nil : []) : []
         let holders = (seen ?? []).sorted { $0.pid < $1.pid }
 
-        let working = (threads ?? []).filter { contains(clone.mount, $0) }.count
-        let inside = names((containers ?? []).filter { contains(clone.mount, $0.source) }.map(\.container))
+        let folder = pathParts(clone.mount)
+        let working = (threads ?? []).filter { $0.starts(with: folder) }.count
+        let inside = names((containers ?? []).filter { $0.source.starts(with: folder) }.map(\.container))
         let writers = names(holders.filter { $0.writing > 0 }.map(\.app))
         if working > 0 || !inside.isEmpty || !writers.isEmpty {
             return (holders, .active, [
@@ -119,7 +121,7 @@ struct CleanupEvidence {
             return (holders, .unknown, "Lookout could not check \(missing.joined(separator: " or ")). The folder may be in use.")
         }
 
-        let around = names((containers ?? []).filter { contains($0.source, clone.mount) }.map(\.container))
+        let around = names((containers ?? []).filter { folder.starts(with: $0.source) }.map(\.container))
         if !around.isEmpty {
             return (holders, .uncertain, "Running containers mount a parent of this folder and may use it: \(around).")
         }
@@ -142,11 +144,11 @@ private func names(_ all: [String]) -> String {
     return unique.prefix(5).joined(separator: ", ") + (unique.count > 5 ? " and \(unique.count - 5) more" : "")
 }
 
-/// True when `path` is `folder` or is below it. The default macOS file system ignores case.
-private func contains(_ folder: String, _ path: String) -> Bool {
-    func parts(_ s: String) -> [String] { s.lowercased().split(separator: "/").map(String.init) }
-    return parts(path).starts(with: parts(folder))
-}
+/// The folder names in a path. A path is a folder or is below it when its parts start with the parts of the folder.
+/// The default macOS file system ignores case.
+private func pathParts(_ path: String) -> [String] { path.lowercased().split(separator: "/").map(String.init) }
+
+private func contains(_ folder: String, _ path: String) -> Bool { pathParts(path).starts(with: pathParts(folder)) }
 
 // MARK: - Clones
 
