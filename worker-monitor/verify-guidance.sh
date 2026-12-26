@@ -482,6 +482,7 @@ want unresolved overbuild
 msg healthy 3 -1 more-work | load
 offline 'new work after chosen interval'
 same 'healthy rechecked' "$(field healthy source)" fallback
+same 'local key failure explained' "$(field healthy fallback_reason)" 'The Drex API key contains a line break.'
 want unresolved overbuild
 sqlite3 :memory: "SELECT json_group_array(json_set(value,'\$.checked',$stamp-315,'\$.due',$stamp))
   FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/seed" && cp "$tmp/seed" "$saved" || fail 'age limit seed'

@@ -90,6 +90,14 @@ Drex labels are `advancing`, `waiting`, `looping`, `blocked`, `delegation`, `rev
 
 An adapter has five seconds. After seven seconds of assessment work no more calls start in this sweep. Deferred jobs keep priority in the next sweep. Sleep and overload may delay assessments. The recorded source distinguishes rule, local, drex, external adapter path, fallback and deferred.
 
+## Why a model check fell back
+
+`lookout alerts` shows the current reason even when the task has no other warning. A failed call sets `source` to `fallback` and fills `fallback_reason` in the report. The next successful check clears it. Local rules, deferred checks and valid answers of `unknown` leave it empty. A failure alone never steers a thread.
+
+`lookout fallbacks` lists the last 100 failed attempts from recorded scans, newest first. The history in `~/.local/state/t3-worker-monitor/fallbacks.json` keeps the scan time, thread ID and title, run ID, provider, model and reason. Cached results add no entries. Lookout omits raw replies, error output and credentials.
+
+A custom adapter can explain an upstream failure by exiting zero with a single object such as `{"failure":"http_429"}`. Supported codes are `missing_key`, `network`, `timeout`, `bad_response` and `http_400` through `http_599`. Otherwise Lookout reports what it observed, such as a timeout, exit code or invalid answer. It never repeats an unknown code.
+
 ## Verify
 
 ```sh

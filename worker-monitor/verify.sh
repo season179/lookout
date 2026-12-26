@@ -253,6 +253,7 @@ echo "\${task:-other}" >>'$tmp/calls'
 printf '%s' "\$MONITOR_EVIDENCE" >"$tmp/evidence.\${task:-other}"
 printf '%s' "\$MONITOR_MODEL" >'$tmp/model'
 env >'$tmp/env'
+echo 'RAW-STDERR sk-secret' >&2
 [ "\$task" != hang ] || exec sleep 30
 cat "$tmp/$1.d/\${task:-other}" 2>/dev/null || echo '{"progress":"advancing","confidence":0.5,"seconds":60}'
 [ "\$task" != exits ]
@@ -263,6 +264,17 @@ answer() { printf '%s' "$3" >"$tmp/$1.d/$2"; }
 # called WANT: the tasks sent to a provider since the last check, sorted.
 called() { same 'provider calls' "$(sort "$tmp/calls" 2>/dev/null | tr '\n' ' ')" "$1"; rm -f "$tmp/calls"; }
 active() { worker "$1" -600 '' running "${2:-$1}"; msg "$1" 1 -5 working; }
+# reason ID TEXT: the saved reason is one short sentence that contains TEXT and nothing from the adapter or its evidence.
+reason() {
+  r=$(field "$1" fallback_reason)
+  case $r in *"$2"*.) pass ;; *) fail "$label: $1: want a reason with '$2', got '$r'" ;; esac
+  case $r in *RAW-*|*sk-secret*|*fake-key*|*"$tmp"*) fail "$label: $1: unsafe reason '$r'" ;; *) pass ;; esac
+  if [ ${#r} -le 120 ]; then pass; else fail "$label: $1: the reason has ${#r} characters"; fi
+}
+# past_is EXPRESSION WANT: a JSON query on the saved list of fallbacks.
+past_is() {
+  same "history $1" "$(sqlite3 :memory: "WITH h AS (SELECT key, value FROM json_each(CAST(readfile('$past') AS TEXT))) SELECT $1 FROM h" 2>&1)" "$2"
+}
 # later SECONDS: move the saved scan into the past instead of waiting.
 later() {
   sqlite3 :memory: "SELECT json_group_array(json_set(value,'\$.checked',json_extract(value,'\$.checked')-$1,
@@ -271,7 +283,7 @@ later() {
 }
 
 provider() {
-saved=$HOME/.local/state/t3-worker-monitor/latest.json
+saved=$HOME/.local/state/t3-worker-monitor/latest.json past=$HOME/.local/state/t3-worker-monitor/fallbacks.json
 make_provider one; make_provider two
 one=$tmp/one two=$tmp/two hostile="O'Brien \"\$(touch $tmp/pwned2)\" 审查"
 db=$tmp/judge.sqlite
@@ -307,6 +319,7 @@ want stuck check_command
 same 'stuck signal' "$(field stuck signal)" check_command
 want verdict handoff; same 'verdict source' "$(field verdict source)" rule
 want approval waiting_input; same 'approval source' "$(field approval source)" rule
+for id in fast stuck verdict; do same "$id reason" "$(field $id fallback_reason)" ''; done
 called "$everyone"
 same 'model name' "$(cat "$tmp/model")" model-a
 same 'hostile task' "$(sqlite3 :memory: "SELECT json_extract(CAST(readfile('$tmp/evidence.other') AS TEXT),'\$.task')")" "$hostile"
@@ -361,15 +374,21 @@ if "$bin" --db "$db" --provider "$one" --record --at 2026-12-25T07:25:00.000Z --
 if [ ! -e "$saved" ]; then pass; else fail '--record with --at saved state'; fi
 label='--record with --at'; called ''
 scan 'missing executable' "$db" --provider "$tmp/no-such-provider"
-fell_back fast
-want slow handoff
+fell_back fast; reason fast 'could not start'
+want slow handoff; same 'slow reason' "$(field slow fallback_reason)" ''
+scan 'local rules' "$db" --provider local --record
+same 'local reason' "$(field fast fallback_reason)" ''; same 'local progress' "$(field fast judgment.progress)" unknown
+if [ ! -e "$past" ]; then pass; else fail 'a scan without a recorded fallback saved a history'; fi
+rm -f "$saved"
 
 # One bad answer per worker; "good" shows that a bad neighbour does not matter.
 db=$tmp/bad.sqlite
-bad='notjson empty prose nofield low high fraction textual negative over nan label nulls array exits'
+bad='notjson empty prose nofield low high fraction textual negative over nan label nulls array exits limited code'
 answer one notjson '{"progress":"waiting",'
 answer one empty ''
-answer one prose 'Sure! {"progress":"waiting","confidence":0.9,"seconds":90}'
+answer one limited '{"failure":"http_429"}'
+answer one code '{"failure":"RAW-CODE sk-secret"}'
+answer one prose 'RAW-OUTPUT sk-secret {"progress":"waiting","confidence":0.9,"seconds":90}'
 answer one nofield '{"progress":"waiting","confidence":0.9}'
 answer one low '{"progress":"waiting","confidence":0.9,"seconds":14}'
 answer one high '{"progress":"waiting","confidence":0.9,"seconds":316}'
@@ -378,7 +397,7 @@ answer one textual '{"progress":"waiting","confidence":0.9,"seconds":"90"}'
 answer one negative '{"progress":"waiting","confidence":-0.1,"seconds":90}'
 answer one over '{"progress":"waiting","confidence":1.01,"seconds":90}'
 answer one nan '{"progress":"waiting","confidence":NaN,"seconds":90}'
-answer one label '{"progress":"restart","confidence":0.9,"seconds":90}'
+answer one label '{"progress":"RAW-LABEL","confidence":0.9,"seconds":90}'
 answer one nulls '{"progress":null,"confidence":null,"seconds":null}'
 answer one array '[{"progress":"waiting","confidence":0.9,"seconds":90}]'
 answer one exits '{"progress":"waiting","confidence":0.9,"seconds":90}'
@@ -388,7 +407,42 @@ start=$SECONDS
 scan 'bad answers' "$db" --provider "$one"
 if [ $((SECONDS - start)) -le 15 ]; then pass; else fail "a hung provider held the scan for $((SECONDS - start)) s"; fi
 for id in $bad hang; do fell_back $id; want $id ''; done
-judged good "$one" waiting 90 0.9
+judged good "$one" waiting 90 0.9; same 'good reason' "$(field good fallback_reason)" ''
+for id in notjson empty prose nofield fraction textual nulls array; do reason $id 'invalid JSON'; done
+reason low delay; reason high delay; reason negative confidence; reason over confidence; reason label 'progress label'
+reason exits 'exit code 1'; reason hang 'timed out'; reason limited 'HTTP 429'; reason code 'unknown failure code'; reason nan ''
+same 'different reasons' "$(for id in notjson low over label exits hang limited code; do field $id fallback_reason; echo; done | sed '/^$/d' | sort -u | wc -l | tr -d ' ')" 8
+if [ ! -e "$past" ]; then pass; else fail 'a scan without --record saved a history'; fi
+
+# The history holds one entry for each failed attempt, oldest first, and survives a recovery.
+db=$tmp/history.sqlite
+{ schema; active limited; active good; } | sqlite3 -bail "$db" || exit 2
+again() { scan "$1" "$db" --provider "$one" --model model-a --record; }
+rm -f "$tmp/calls"
+again 'first failure'; fell_back limited; called 'good limited '
+first=$(field limited fallback_reason)
+past_is 'count(*)' 1
+past_is "group_concat((SELECT group_concat(key) FROM (SELECT key FROM json_each(h.value) ORDER BY key)))" checked,fallback_reason,id,model,name,provider,run
+past_is "json_extract(value,'\$.id','\$.run','\$.name','\$.model','\$.provider','\$.fallback_reason','\$.checked')" \
+  "[\"limited\",\"limited-r1\",\"limited\",\"model-a\",\"$one\",\"$first\",$(field limited checked)]"
+again 'cached failure'; called ''; same 'cached reason' "$(field limited fallback_reason)" "$first"; past_is 'count(*)' 1
+sqlite3 :memory: "SELECT json_group_array(json_remove(value,'\$.fallback_reason')) FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/moved"
+cp "$tmp/moved" "$saved"
+again 'older fallback'; called ''; reason limited 'older scan'; past_is 'count(*)' 1
+answer one limited '{"failure":"http_503"}'
+later 400
+again 'second failure'; called 'good limited '; reason limited 'HTTP 503'
+past_is "group_concat(json_extract(value,'\$.fallback_reason') LIKE '%HTTP 503%')" 0,1
+answer one limited '{"progress":"waiting","confidence":0.9,"seconds":90}'
+later 400
+again recovery; judged limited "$one" waiting 90 0.9
+same 'recovered reason' "$(field limited fallback_reason)" ''; past_is 'count(*)' 2
+sqlite3 :memory: "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100) SELECT json_group_array(json_object('id','old'||i,
+  'run','r','name','n','model','m','provider','p','checked',i,'fallback_reason','x')) FROM n" >"$past"
+answer one limited '{"failure":"http_429"}'
+later 400
+again 'full history'
+past_is "count(*)||' '||json_extract(max(CASE key WHEN 0 THEN value END),'\$.id')||' '||json_extract(max(CASE key WHEN 99 THEN value END),'\$.id')" '100 old2 limited'
 }
 
 # The provider may choose any whole second from 15 to 315.

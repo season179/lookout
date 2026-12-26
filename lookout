@@ -150,12 +150,18 @@ summary() {
 case ${1:-status} in
   scan) sample ;;
   --json) summary ;;
+  fallbacks)
+    history="${workers%/*}/fallbacks.json"
+    if [[ ! -f "$history" ]]; then echo 'No recorded model fallbacks.'; exit 0; fi
+    jq -r 'reverse[] | "\(.checked|todateiso8601) · \(.name|@json) · \(.provider|@json) · \(.model|@json) · \(.fallback_reason|@json)"' "$history" ;;
   status|alerts|disk)
     summary | jq -r --arg mode "${1:-status}" '
       def gb: if .>0 and .<10000000 then "<0.01 GB"
         else ((. / 10000000 | floor) / 100 | tostring) + " GB" end;
-      def signals: (.workers // [])[] | select(.code != "") |
-        "  [\(.code)] \(.name | @json) · \(.advice)";
+      def signals: (.workers // [])[] |
+        (select(.code != "") | "  [\(.code)] \(.name | @json) · \(.advice)"),
+        (select(.source == "fallback") |
+          "  [fallback] \(.name|@json) · \(.model|@json) · \((.fallback_reason // "Reason unavailable from this scan.")|@json)");
       if $mode != "disk" then
         (if .workers == null then "Workers unavailable" else
          "Workers · \(.workers|length) runs\(if .workers_stale then " · STALE" else "" end)",signals end)
@@ -172,5 +178,5 @@ case ${1:-status} in
           ((.disk.events // []) | reverse[] | "  \(.now|todateiso8601) · \(.alerts | join(" "))")
         end
       end' ;;
-  *) echo "Usage: lookout [status|disk|alerts|--json|scan]" >&2; exit 2 ;;
+  *) echo "Usage: lookout [status|disk|alerts|fallbacks|--json|scan]" >&2; exit 2 ;;
 esac

@@ -43,9 +43,16 @@ priv fn valid_progress(label: str) -> bool {
     labels.contains(label) || guidance(label)
 }
 
-priv fn accepted(j: Judgment) -> bool {
-    valid_progress(j.progress) && j.confidence >= 0.0 && j.confidence <= 1.0 && j.seconds >= MIN_DELAY && j.seconds <= MAX_DELAY
+/// Names the first invalid field without repeating its value. Empty when the judgment is valid.
+priv fn flaw(j: Judgment) -> str {
+    if !valid_progress(j.progress) { return "an unknown progress label" }
+    if j.seconds < MIN_DELAY || j.seconds > MAX_DELAY { return "a delay outside $MIN_DELAY to $MAX_DELAY seconds" }
+    // NaN fails both comparisons.
+    if !(j.confidence >= 0.0 && j.confidence <= 1.0) { return "a confidence outside 0 to 1" }
+    ""
 }
+
+priv fn accepted(j: Judgment) -> bool { flaw(j).is_empty() }
 
 /// A local decision tree. Never claim a semantic judgment from activity alone.
 priv fn local_decision(e: Evidence) -> Judgment {
@@ -59,32 +66,65 @@ priv fn local_decision(e: Evidence) -> Judgment {
     Judgment { progress: "unknown", seconds: delay, confidence: 0.0 }
 }
 
-priv fn external(program: str, evidence: str, model: str) -> Option<Judgment> needs { std.sys.Process } {
+/// An adapter that cannot answer may print this instead of a judgment.
+@derive(std.Json)
+priv struct AdapterFailure {
+    failure: str
+}
+
+priv const ADAPTER: str = "The custom adapter"
+
+priv fn http_reason(who: str, status: u64) -> str {
+    let meaning = if status == 401 { "rejected the API key" }
+        else if status == 402 { "requires payment" }
+        else if status == 403 { "denied access" }
+        else if status == 404 { "could not find the model or address" }
+        else if status == 408 || status == 504 { "timed out" }
+        else if status == 429 { "reached a rate or usage limit" }
+        else if status >= 500 { "had a server error" }
+        else if status >= 400 { "rejected the request" }
+        else { "sent an unexpected reply" }
+    "$who $meaning (HTTP $status)."
+}
+
+/// Maps the fixed failure codes. An unknown code is never repeated.
+priv fn adapter_reason(code: str) -> str {
+    match code {
+        "missing_key" => return "$ADAPTER has no API key."
+        "network" => return "$ADAPTER could not reach its model."
+        "timeout" => return "$ADAPTER timed out waiting for its model."
+        "bad_response" => return "$ADAPTER got an invalid response from its model."
+        _ => {}
+    }
+    if code.len() == 8 && code.starts_with("http_") {
+        let status = std.num.parse_u64(code[5..8]) ?? 0
+        if status >= 400 && status <= 599 { return http_reason("$ADAPTER's model", status) }
+    }
+    "$ADAPTER reported an unknown failure code."
+}
+
+priv fn external_response(raw: str) -> Result<Judgment, str> {
+    if (try std.json.decode<Judgment>(raw)) is .Ok(j) {
+        let why = flaw(j)
+        return if why.is_empty() { .Ok(j) } else { .Err("$ADAPTER returned $why.") }
+    }
+    if (try std.json.decode<AdapterFailure>(raw)) is .Ok(f) { return .Err(adapter_reason(f.failure)) }
+    .Err("$ADAPTER returned invalid JSON or fields.")
+}
+
+priv fn external(program: str, evidence: str, model: str) -> Result<Judgment, str> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     cmd.env = .Some(["PATH=/usr/bin:/bin", "MONITOR_EVIDENCE=$evidence", "MONITOR_MODEL=$model"])
-    let .Some(raw) = run_limited(move cmd, 5) else { return .None }
-    (try std.json.decode<Judgment>(raw)).ok()
+    match run_limited(move cmd, 5) {
+        .Ok(raw) => external_response(raw)
+        .Err(f) => .Err(run_reason(ADAPTER, f))
+    }
 }
 
-priv fn drex(evidence: str, model: str) -> Option<Judgment> needs { std.sys.Env, std.sys.Process } {
-    let key = std.sys.Env.var("NACE_API_KEY") ?? (capture("/usr/bin/security", ["find-generic-password", "-s", "local.t3-worker-monitor.nace", "-a", std.sys.Env.var("USER") ?? "", "-w"], 2) ?? "").trim()
-    if key.is_empty() || key.contains("\n") || key.contains("\r") { return .None }
-    let cmd = std.sys.command("/usr/bin/curl")
-    cmd.env = .Some(["NACE_API_KEY=$key", "BODY=${drex_request(evidence, model)}"])
-    cmd.args = ["-q","--fail","--silent","--max-time","4","--proto","=https",
-        "--variable","%NACE_API_KEY","--expand-header","Authorization: Bearer {{NACE_API_KEY}}",
-        "--variable","%BODY","--expand-data-binary","{{BODY}}","-H","Content-Type: application/json",
-        "https://console.nace.ai/v1/systemone"]
-    let .Some(raw) = run_limited(move cmd, 5) else { return .None }
-    drex_response(raw)
-}
-
-priv fn decide(o: Options, e: Evidence) -> Option<Judgment> needs { std.sys.Process, std.sys.Env } {
-    if o.provider == "local" { return .Some(local_decision(e)) }
+priv fn decide(o: Options, e: Evidence) -> Result<Judgment, str> needs { std.sys.Process, std.sys.Env } {
+    if o.provider == "local" { return .Ok(local_decision(e)) }
     let data = std.json.encode(e)
-    let result = if o.provider == "drex" { drex(data, o.model) } else { external(o.provider, data, o.model) }
-    if result is .Some(j) && accepted(j) { return .Some(j) }
-    .None
+    if o.provider == "drex" { drex(data, o.model) } else { external(o.provider, data, o.model) }
 }
 
 test "provider contract rejects fabricated labels, implausible intervals and scores" {
@@ -107,5 +147,47 @@ test "a provider can jump to any whole second in the allowed window" {
     for seconds in 0..=316 {
         j.seconds = seconds
         assert accepted(j) == (seconds >= 15 && seconds <= 315)
+    }
+}
+
+priv fn adapter_test_reason(raw: str) -> str { external_response(raw).err() ?? "" }
+
+priv fn adapter_test_answer(label: str, seconds: str, confidence: str) -> str {
+    "{\"progress\":\"$label\",\"seconds\":$seconds,\"confidence\":$confidence,\"failure\":\"network\"}"
+}
+
+priv fn run_script(script: str, seconds: u64) -> Result<str, RunFailure> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone()]
+    run_limited(move cmd, seconds)
+}
+
+test "adapter failures give a fixed reason and never repeat adapter text" {
+    assert adapter_test_reason("{\"failure\":\"http_401\"}") == "The custom adapter's model rejected the API key (HTTP 401)."
+    assert adapter_test_reason("{\"failure\":\"http_429\"}") == "The custom adapter's model reached a rate or usage limit (HTTP 429)."
+    assert adapter_test_reason("{\"failure\":\"network\"}") == "The custom adapter could not reach its model."
+    for code in ["SECRET", "http_200", "http_600", "http_+42", "http_4290", ""] {
+        assert adapter_test_reason("{\"failure\":\"$code\"}") == "The custom adapter reported an unknown failure code."
+    }
+    for raw in ["", "SECRET", "[]", "{\"failure\":null}", "{\"progress\":\"waiting\",\"confidence\":0.9}"] {
+        assert adapter_test_reason(raw) == "The custom adapter returned invalid JSON or fields."
+    }
+    assert external_response(adapter_test_answer("waiting", "90", "0.9")).is_ok()
+    assert adapter_test_reason(adapter_test_answer("SECRET", "90", "0.9")).contains("progress label")
+    assert adapter_test_reason(adapter_test_answer("waiting", "14", "0.9")).contains("15 to 315")
+    assert adapter_test_reason(adapter_test_answer("waiting", "90", "1.01")).contains("confidence")
+    for status in 100..=599 { assert http_reason("The custom adapter's model", status).len() < 110 }
+}
+
+test "the runner names each way a program can fail" {
+    provide { std.sys.Host } {
+        assert run_script("printf ok", 5) == .Ok("ok")
+        assert run_script("echo SECRET; echo SECRET >&2; exit 7", 5) == .Err(.Exit { code: 7 })
+        assert run_script("kill -9 $$$$", 5) == .Err(.Signal { number: 9 })
+        assert run_script("exec sleep 5", 1) == .Err(.Timeout)
+        assert run_script("printf '\\377'", 5) == .Err(.Encoding)
+        assert run_script("exec head -c 9000000 /dev/zero", 5) == .Err(.Oversized)
+        assert run_limited(std.sys.command("/no/such/SECRET"), 5) == .Err(.Launch)
+        assert run_limited(std.sys.command("/etc/hosts"), 5) == .Err(.Launch)
     }
 }
