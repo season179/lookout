@@ -351,7 +351,7 @@ none='{"pendingBackgroundTasks":[]}' task='{"pendingBackgroundTasks":[{"taskId":
   waiter unmatched 06:00:00 06:20:00 running
   echo "UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.output.structuredContent.matched',json('[]')) WHERE turn_item_id='unmatched-i2';"
   waiter released 06:00:00 06:20:00 running
-  item released 4 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1"],"waiting":false}}'
+  item released 4 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1"],"waiting":false},"output":{"structuredContent":{"matched":[],"unmatched":["b1"]}}}'
   waiter partly 06:00:00 06:20:00 running
   item partly 4 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1","b2"]}}'
   item partly 5 dynamic_tool completed 06:20:00 06:20:00 '{"toolName":"t3_background_wait","input":{"taskIds":["b1"],"waiting":false}}'

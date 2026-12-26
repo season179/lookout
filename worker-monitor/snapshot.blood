@@ -35,7 +35,8 @@ priv fn registered(run: str) -> str {
       WHERE b.run_id=$run AND b.type='dynamic_tool' AND b.status='completed'
         AND json_extract(b.payload_json,'$.toolName') LIKE '%background_wait'
         AND json_extract(b.payload_json,'$.output.isError') IS NOT 1
-        AND (json_type(b.payload_json,'$.output.structuredContent.matched') IS NOT 'array'
+        AND (json_extract(b.payload_json,'$.input.waiting')=0
+          OR json_type(b.payload_json,'$.output.structuredContent.matched') IS NOT 'array'
           OR task.value IN (SELECT value FROM json_each(b.payload_json,'$.output.structuredContent.matched')))
         AND coalesce(json_extract(b.payload_json,'$.completedAt'),b.updated_at)<=(SELECT ts FROM clock)
     ) WHERE pos=1 AND waiting)
