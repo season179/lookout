@@ -47,7 +47,7 @@ priv fn query(at: str) -> str {
     let candidates = if live {
         """
         SELECT run_id FROM orchestration_v2_projection_runs WHERE status IN ('running','starting','preparing','queued','waiting')
-          UNION SELECT run_id FROM orchestration_v2_projection_turn_items
+          UNION ALL SELECT run_id FROM orchestration_v2_projection_turn_items
           WHERE status IN ('pending','running','waiting') AND type='command_execution'
         """
     } else {
@@ -91,15 +91,26 @@ priv fn query(at: str) -> str {
     candidates AS MATERIALIZED (
       $candidates
     ),
-    -- Runs of the last day that ended while the lead's assignment stayed open. A worker may end its
-    -- turn on purpose while T3 waits on its background work, so a registered wait rules it out.
+    -- Runs of the last day that ended while the lead's assignment may be open. This only narrows the next
+    -- step, which reads whole threads. Unreadable JSON keeps the run, so that step still judges it.
+    assigned AS MATERIALIZED (
+     SELECT r.run_id,r.thread_id,r.ordinal,r.completed_at,r.status FROM clock c CROSS JOIN orchestration_v2_projection_runs r
+     CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
+     WHERE r.status IN ('completed','failed') AND r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago
+       AND CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
+         AND EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i
+           WHERE i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
+             AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
+             AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json,'$.childThreadId')=r.thread_id ELSE 1 END) ELSE 1 END
+    ),
+    -- Runs that ended while the assignment stayed open. A worker may end its turn on purpose while T3
+    -- waits on its background work, so a registered wait rules it out.
     lapsed AS MATERIALIZED (
-     SELECT r.run_id,r.completed_at,r.status='failed' AS broke FROM clock c CROSS JOIN orchestration_v2_projection_runs r
+     SELECT r.run_id,r.completed_at,r.status='failed' AS broke FROM clock c CROSS JOIN assigned r
      CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id=r.thread_id
      CROSS JOIN orchestration_v2_projection_turn_items i ON i.thread_id=json_extract(t.payload_json,'$.lineage.parentThreadId') AND i.type='subagent'
      JOIN orchestration_v2_projection_threads l ON l.thread_id=i.thread_id AND (l.archived_at IS NULL OR l.archived_at>c.ts) AND (l.deleted_at IS NULL OR l.deleted_at>c.ts)
-     WHERE r.status IN ('completed','failed') AND r.completed_at>c.day_ago AND r.completed_at<=c.minute_ago
-       AND json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
+     WHERE json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
        AND (i.status IN ('pending','running','waiting') OR i.updated_at>c.ts)
        AND json_extract(i.payload_json,'$.childThreadId')=r.thread_id AND json_extract(i.payload_json,'$.startedAt')<r.completed_at
        AND (i.status IN ('pending','running','waiting') OR json_extract(i.payload_json,'$.completedAt')>c.ts)
@@ -131,18 +142,19 @@ priv fn query(at: str) -> str {
            AND (t.deleted_at IS NULL OR t.deleted_at>c.ts)
     ),
     -- Instructions to each observed thread and to its root. Lookout's own messages are not evidence.
+    -- The row number orders messages that share an ordinal and a start, whichever index is read.
     asks AS MATERIALIZED (
      SELECT thread_id,ordinal,started,who,text,
-        row_number() OVER(PARTITION BY thread_id ORDER BY ordinal,started) AS first,
-        row_number() OVER(PARTITION BY thread_id ORDER BY ordinal DESC,started DESC) AS last,
-        row_number() OVER(PARTITION BY thread_id,who ORDER BY ordinal,started) AS own_first,
-        row_number() OVER(PARTITION BY thread_id,who ORDER BY ordinal DESC,started DESC) AS own_last
+        row_number() OVER(PARTITION BY thread_id ORDER BY ordinal,started,item) AS first,
+        row_number() OVER(PARTITION BY thread_id ORDER BY ordinal DESC,started DESC,item DESC) AS last,
+        row_number() OVER(PARTITION BY thread_id,who ORDER BY ordinal,started,item) AS own_first,
+        row_number() OVER(PARTITION BY thread_id,who ORDER BY ordinal DESC,started DESC,item DESC) AS own_last
      FROM (
-       SELECT i.thread_id,i.ordinal,coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS started,
+       SELECT i.rowid AS item,i.thread_id,i.ordinal,coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at) AS started,
           coalesce(json_extract(i.payload_json,'$.createdBy'),'user') AS who,$ask AS text
-       FROM (SELECT thread_id FROM runs UNION SELECT root FROM runs WHERE root<>'') s
-       CROSS JOIN orchestration_v2_projection_turn_items i ON i.thread_id=s.thread_id
-       WHERE i.type='user_message' AND NOT $own
+       FROM orchestration_v2_projection_turn_items i
+       WHERE i.thread_id IN (SELECT thread_id FROM runs UNION SELECT root FROM runs WHERE root<>'')
+         AND i.type='user_message' AND NOT $own
      ) WHERE started<=(SELECT ts FROM clock) AND length(text)>0
     ),
     events AS MATERIALIZED (
@@ -371,4 +383,105 @@ priv fn query(at: str) -> str {
        OR EXISTS(SELECT 1 FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL))
     ORDER BY id,run;
     """
+}
+
+/// Rows and statistics of one live scan of a thread with an open command, after the SQL in `more`.
+/// The tables carry the kinds of index T3 has. The run "old" is recent, finished and top-level.
+priv fn scan_with(more: str) -> str needs { std.sys.Process } {
+    let setup = """
+    CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT PRIMARY KEY, title TEXT, created_at TEXT,
+      updated_at TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_runs(run_id TEXT PRIMARY KEY, thread_id TEXT, ordinal INTEGER, status TEXT,
+      requested_at TEXT, completed_at TEXT, payload_json TEXT);
+    CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY, thread_id TEXT, run_id TEXT,
+      ordinal INTEGER, type TEXT, status TEXT, updated_at TEXT, payload_json TEXT);
+    CREATE UNIQUE INDEX test_runs ON orchestration_v2_projection_runs(thread_id, ordinal);
+    CREATE INDEX test_run_items ON orchestration_v2_projection_turn_items(run_id, ordinal);
+    CREATE INDEX test_typed_items ON orchestration_v2_projection_turn_items(thread_id, type, status);
+    CREATE INDEX test_open_items ON orchestration_v2_projection_turn_items(thread_id, run_id) WHERE status IN ('pending', 'running', 'waiting');
+    CREATE INDEX test_errors ON orchestration_v2_projection_turn_items(thread_id) WHERE type = 'error' AND status = 'failed';
+    CREATE TEMP TABLE ago AS SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes') AS start,strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes') AS stop;
+    INSERT INTO orchestration_v2_projection_threads SELECT value,value,start,start,NULL,NULL,json_object('projectId',value) FROM ago,json_each('["live","old"]');
+    INSERT INTO orchestration_v2_projection_runs SELECT 'live-run','live',1,'running',start,NULL,json_object('startedAt',start) FROM ago;
+    INSERT INTO orchestration_v2_projection_runs SELECT 'old-run','old',1,'completed',start,stop,json_object('startedAt',start) FROM ago;
+    INSERT INTO orchestration_v2_projection_turn_items SELECT 'ask','live','live-run',1,'user_message','completed',start,json_object('startedAt',start,'text','Go') FROM ago;
+    INSERT INTO orchestration_v2_projection_turn_items SELECT 'open','live','live-run',2,'command_execution','running',start,json_object('startedAt',start,'input','make') FROM ago;
+    $more
+    """
+    let cmd = std.sys.command("/usr/bin/sqlite3")
+    cmd.args = ["-init", "/dev/null", "-bail", ":memory:", setup, ".stats on", query("")]
+    run_limited(move cmd, 10).ok() ?? ""
+}
+
+/// Virtual machine steps of a scan beside `history` finished commands that no part of it needs.
+priv fn scan_steps(history: u64) -> u64 needs { std.sys.Process } {
+    let out = scan_with("""
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<$history)
+    INSERT INTO orchestration_v2_projection_turn_items SELECT 'old-'||i,'old','old-run',i,'command_execution','completed',stop,
+      json_object('startedAt',start,'completedAt',stop,'input','make') FROM n,ago;
+    """)
+    if !out.starts_with("live|") { return 0 }
+    for line in out.lines() {
+        if line.starts_with("Virtual Machine Steps:") { return std.num.parse_u64(line[22..line.len()].trim()) ?? 0 }
+    }
+    0
+}
+
+test "finished history adds no work to a live scan" {
+    provide { std.sys.Host } {
+        let short = scan_steps(10)
+        let long = scan_steps(2010)
+        // A failed scan counts as zero steps.
+        assert short > 0
+        assert long > 0
+        // Reading the added commands once would take at least one step for each.
+        assert long < short + 2000
+    }
+}
+
+test "requests with the same ordinal and start keep the order in which they were saved" {
+    provide { std.sys.Host } {
+        // Neither the item names nor the texts sort in this order.
+        let out = scan_with("""
+        INSERT INTO orchestration_v2_projection_turn_items SELECT value->>0,'live','live-run',value->>1,'user_message','completed',start,
+          json_object('startedAt',start,'text',value->>2) FROM ago,json_each('[["z",0,"Second task"],["y",0,"First task"],["b",1,"Alter it"]]');
+        """)
+        assert out.contains("|Second task|user: Alter it\nuser: Go\nuser: First task|")
+    }
+}
+
+/// Whether a scan succeeds beside a worker whose first run ended, after the SQL in `more`.
+priv fn scan_survives(more: str) -> bool needs { std.sys.Process } {
+    scan_with("""
+    DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='open';
+    INSERT INTO orchestration_v2_projection_threads SELECT 'worker','worker',start,start,NULL,NULL,
+      json_object('lineage',json_object('parentThreadId','old','relationshipToParent','subagent')) FROM ago;
+    INSERT INTO orchestration_v2_projection_runs SELECT 'worker-run','worker',1,'completed',start,stop,json_object('startedAt',start) FROM ago;
+    INSERT INTO orchestration_v2_projection_turn_items SELECT 'task','old','old-run',1,'subagent','running',start,
+      json_object('childThreadId','worker','startedAt',strftime('%Y-%m-%dT%H:%M:%fZ',start,'-1 second')) FROM ago;
+    INSERT INTO orchestration_v2_projection_turn_items SELECT 'tool','worker','worker-run',1,'dynamic_tool','completed',start,
+      json_object('startedAt',start,'completedAt',start) FROM ago;
+    $more
+    """).starts_with("live|")
+}
+
+test "a damaged record stops a scan only if it can show whether an ended run left its assignment open" {
+    let thread = "UPDATE orchestration_v2_projection_threads SET payload_json='{bad' WHERE thread_id='worker';"
+    let task = "UPDATE orchestration_v2_projection_turn_items SET payload_json='{bad' WHERE turn_item_id='task';"
+    let tool = "UPDATE orchestration_v2_projection_turn_items SET payload_json='{bad' WHERE turn_item_id='tool';"
+    // Either of these settles the question before the thread or the assignment is read.
+    let newer = "INSERT INTO orchestration_v2_projection_runs SELECT 'next-run','worker',2,'completed',stop,strftime('%Y-%m-%dT%H:%M:%fZ','now','-20 seconds'),'{}' FROM ago;"
+    let busy = "INSERT INTO orchestration_v2_projection_turn_items SELECT 'busy','worker','worker-run',2,'dynamic_tool','running',start,json_object('startedAt',start) FROM ago;"
+    let unassigned = "DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id='task';"
+    provide { std.sys.Host } {
+        assert scan_survives("")
+        for record in [thread, task] {
+            assert !scan_survives(record)
+            assert scan_survives("$newer$record")
+            assert scan_survives("$busy$record")
+        }
+        assert !scan_survives(tool)
+        assert scan_survives("$newer$tool")
+        assert scan_survives("$unassigned$tool")
+    }
 }
