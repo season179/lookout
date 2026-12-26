@@ -1,12 +1,12 @@
 #!/bin/bash
 # Synthetic tests of guidance signals through the monitor command.
-# Usage: ./verify-guidance.sh [--only rules|judged|cache] [/absolute/path/to/monitor]
+# Usage: ./verify-guidance.sh [--only rules|judged|cache|repeated] [/absolute/path/to/monitor]
 # Needs only macOS bash 3.2 and sqlite3 (3.38+). Reads no real sessions and calls no real model.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 only=all
 if [ "${1:-}" = --only ]; then only=${2:-}; shift 2 || exit 2; fi
-case $only in all|rules|judged|cache) ;; *) echo 'use --only rules, judged or cache' >&2; exit 2 ;; esac
+case $only in all|rules|judged|cache|repeated) ;; *) echo 'use --only rules, judged, cache or repeated' >&2; exit 2 ;; esac
 bin=${1:-$here/monitor}
 [ -x "$bin" ] || { echo "not executable: $bin" >&2; exit 2; }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/worker-guidance.XXXXXX") || exit 2
@@ -468,10 +468,6 @@ rescan 'before expiry'
 stamp=$(($(date +%s)-30))
 sqlite3 :memory: "SELECT json_group_array(json_set(value,'\$.provider','drex','\$.source','drex','\$.model','fake',
   '\$.checked',$stamp,'\$.due',$stamp+15)) FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/seed" && cp "$tmp/seed" "$saved" || fail 'expiry seed'
-offline() {
-  label=$1
-  NACE_API_KEY=$'invalid\nkey' "$bin" --db "$db" --provider drex --model fake --record --json >"$out" 2>/dev/null || fail "$label: monitor failed"
-}
 offline 'unchanged past chosen interval'
 for id in healthy unresolved; do
   same "$id assessment" "$(field $id source)" drex
@@ -511,8 +507,103 @@ for n in 1 2 3; do
 done
 }
 
+# offline LABEL: a Drex scan that stops before any request, because the key is invalid.
+offline() {
+  label=$1
+  NACE_API_KEY=$'invalid\nkey' "$bin" --db "$db" --provider drex --model fake --record --json >"$out" 2>/dev/null || fail "$label: monitor failed"
+}
+
+# age SECONDS [ID]: move the saved scan, or one row of it, into the past. A counter that is zero stays unset.
+age() {
+  sqlite3 :memory: "SELECT json_group_array(json(CASE WHEN json_extract(value,'\$.id') LIKE '${2:-%}' THEN json_replace(value,
+    '\$.checked',json_extract(value,'\$.checked')-($1),'\$.due',json_extract(value,'\$.due')-($1),'\$.observed',json_extract(value,'\$.observed')-($1),
+    '\$.streak.first',max(0,json_extract(value,'\$.streak.first')-($1)),'\$.streak.last',max(0,json_extract(value,'\$.streak.last')-($1)),
+    '\$.streak.judged',max(0,json_extract(value,'\$.streak.judged')-($1))) ELSE value END))
+    FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/seed" && cp "$tmp/seed" "$saved" || fail "$label: cannot age the saved scan"
+}
+# reseed ID FIELD VALUE: change one text field of a saved row. ID % means every row.
+reseed() {
+  sqlite3 :memory: "SELECT json_group_array(json(CASE WHEN json_extract(value,'\$.id') LIKE '$1'
+    THEN json_set(value,'\$.$2','$3') ELSE value END)) FROM json_each(CAST(readfile('$saved') AS TEXT))" >"$tmp/seed" &&
+    cp "$tmp/seed" "$saved" || fail "$label: cannot reseed"
+}
+
+# Three weak overbuild answers in a row, as Drex gave on 2026-12-26: 0.239, 0.386 and 0.601 within 169 s.
+repeated() {
+db=$tmp/repeated.sqlite label='repeated fixture'; rm -f "$saved"
+make_model; rm -f "$tmp/calls"
+moving='match solo weak edge early mixed risky failed told hidden local short stale twice newrun model provider parent strong'
+{
+  schema; busy lead ''; busy solo ''
+  for id in $moving same stream; do [ $id = solo ] || busy $id; done
+  ask hidden 3 -4 steer 'Header X-API-Key: supersecret99999999'; msg hidden 4 -3 PRIVATE-work
+  cmd stream 3 running -4 '' 'make stream' one
+} | load
+# step N: every moving thread finishes a new piece of work. The open command only prints more.
+step() {
+  {
+    for id in $moving; do msg $id $((10 + $1)) -0 "PRIVATE-step-$1"; done
+    echo "UPDATE orchestration_v2_projection_turn_items SET updated_at=$(t -0),
+      payload_json=json_set(payload_json,'\$.output','line $1') WHERE turn_item_id='stream-i3';"
+  } | load
+}
+rescan() { scan "$1" --provider "$tmp/model" --model fake --record; }
+all() { for id in $moving same stream; do answer $id overbuild "$1" 75; done; answer early overbuild 0.6; answer short overbuild "$1" 15; }
+
+all 0.239; answer strong overbuild 0.85 75; answer twice advancing 0.6 75
+rescan 'first weak answer'
+for id in $moving same stream; do [ $id = strong ] || want $id ''; done
+want strong overbuild
+
+age 81; age -41 short; step 1
+all 0.386; answer strong advancing 0.9 75; answer mixed advancing 0.6 75; answer risky risk 0.6 75
+echo 'not json' >"$tmp/answers/failed"
+approve local 4 waiting -0 '' | load
+rescan 'second weak answer'
+for id in $moving same stream; do [ $id = local ] || want $id ''; done
+want local waiting_input; same 'failed source' "$(field failed source)" fallback
+
+age 88; age -48 short; age 60 twice; age 120 failed; age 3600 stale; step 2
+reseed model model other; reseed provider provider other; reseed parent parent other
+{
+  echo "UPDATE orchestration_v2_projection_turn_items SET status='completed' WHERE turn_item_id='local-i4';
+    UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=$(t -0) WHERE run_id='newrun-r1';"
+  run newrun 2 -0 -0 '' running; msg newrun 20 -0 PRIVATE-work 2
+  ask told 20 -0 steer PRIVATE-steer; msg told 21 -0 PRIVATE-work
+} | load
+all 0.601; answer weak overbuild 0.49 75; answer edge overbuild 0.5 75; answer strong advancing 0.9 75
+rescan 'third weak answer'
+for id in match solo edge; do want $id repeated_overbuild; advised $id; done
+for id in $moving same stream; do case $id in match|solo|edge) ;; *) want $id '' ;; esac; done
+for id in match same stream told short stale twice newrun; do same "$id was assessed" "$(field $id judgment.confidence)" 0.601; done
+same 'one long answer' "$(( $(date +%s) - $(field early checked) >= 169 ))" 1
+clean
+
+rm -f "$tmp/calls"
+rescan 'cached alert'
+called ''
+want match repeated_overbuild; want early ''; want same ''
+
+# An interruption starts the count again: two answers after it are not enough.
+age 80; step 3
+rescan 'fourth weak answer'
+want match repeated_overbuild
+for id in mixed risky failed local; do want $id ''; same "$id was assessed" "$(field $id judgment.confidence)" 0.601; done
+
+# Drex keeps an unchanged answer after its interval. New work whose assessment fails ends the alert.
+reseed % provider drex; reseed % source drex; age 80
+stamp=$(sqlite3 :memory: "SELECT json_extract(value,'\$.checked') FROM json_each(CAST(readfile('$saved') AS TEXT)) WHERE json_extract(value,'\$.id')='match'")
+offline 'Drex alert held'
+want match repeated_overbuild; same 'match source' "$(field match source)" drex; same 'match checked' "$(field match checked)" "$stamp"
+want same ''; want stream ''
+step 4
+offline 'Drex failed'
+want match ''; same 'match source' "$(field match source)" fallback
+}
+
 case $only in all|rules) rules ;; esac
 case $only in all|judged) judged ;; esac
 case $only in all|cache) cache ;; esac
+case $only in all|repeated) repeated ;; esac
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

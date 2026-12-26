@@ -131,7 +131,7 @@ final class World {
 
     /// A report row for a signal that is due. Its title, advice and unknown text must never reach a message.
     func row(_ code: String, _ thread: String = "w1", _ extra: [String: Any] = [:]) -> [String: Any] {
-        let judged = ["risk", "delegation", "review_scope", "enough", "scope", "overbuild", "investigate"].contains(code)
+        let judged = ["risk", "delegation", "review_scope", "enough", "scope", "overbuild", "repeated_overbuild", "investigate"].contains(code)
         var row: [String: Any] = [
             "id": thread, "parent": thread.hasPrefix("lead") ? "" : "lead", "run": "\(thread)-r1", "name": "CANARY title", "code": code,
             "advice": "CANARY advice.", "quiet": 400 + (Int(thread.suffix(1)) ?? 0) * 60, "pending": 1, "signal": judged ? "" : code,
@@ -232,7 +232,7 @@ extension World {
     private var turns: Int { (try? FileManager.default.contentsOfDirectory(atPath: repo.path + "/.git/refs/t3/orchestration-v2/checkpoints/test/ordinal").count) ?? 1 }
 }
 
-let leadFirst = ["waiting_input", "handoff", "reconcile", "quota", "not_started", "permissions", "duplicate", "risk", "delegation", "review_scope"]
+let leadFirst = ["waiting_input", "handoff", "reconcile", "quota", "not_started", "permissions", "duplicate", "risk", "delegation", "review_scope", "repeated_overbuild"]
 let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "check_command", "slow", "quiet"]
 
 @main
@@ -393,6 +393,26 @@ struct SteeringTests {
         await w.pass(900, rows)
         expect(w.sent.count == 2, "each worker counts as informed")
 
+        // Repeated extra work reaches the lead once. New steps, new answers and the single-answer code add nothing.
+        w = World()
+        await w.scan([w.row("repeated_overbuild")])
+        for step in 1...20 { await w.pass(60) { [w.row(step % 2 == 0 ? "repeated_overbuild" : "overbuild", "w1", ["event": "e\(step)x", "checked": w.clock])] } }
+        expect(w.sent.map(\.thread) == ["lead"], "repeated extra work: \(w.sent.map(\.thread))")
+        for word in ["justify", "drop", "optional", "required checks", "bugs", "safety"] {
+            expect(w.text().localizedCaseInsensitiveContains(word), "repeated extra work names \(word): \(w.text())")
+        }
+
+        // The worker heard about a single answer first. Its new steps continue the pattern, so they do not delay the lead.
+        w = World()
+        await w.scan([w.row("overbuild")])
+        let busy = { [w.row("repeated_overbuild", "w1", ["event": "step \(w.clock)"])] }
+        await w.pass(105, busy)
+        expect(w.sent.map(\.thread) == ["w1"], "repeated extra work waits for the cooldown")
+        await w.pass(15, busy)
+        expect(w.sent.map(\.thread) == ["w1", "lead"] && !w.text(1).contains("no new step"), "repeated extra work after a worker message: \(w.sent)")
+        await w.pass(900, busy)
+        expect(w.sent.count == 2, "repeated extra work ends there")
+
         // A lead that shares the problem with its worker reads about both at once.
         w = World()
         let pair = { [w.row("duplicate", "lead"), w.row("duplicate", "w1")] }
@@ -421,6 +441,7 @@ struct SteeringTests {
             ("lead spoke to the worker", "repeat", { $0.say("w1", "stop", by: "agent", via: "mcp") }),
             ("user spoke to the lead", "duplicate", { $0.say("lead", "stop") }),
             ("user redirected the lead", "overbuild", { $0.say("lead", "include mobile", at: -20) }),
+            ("user redirected the lead", "repeated_overbuild", { $0.say("lead", "include mobile", at: -20) }),
             ("user quoted Lookout", "overbuild", { $0.say("w1", "[Lookout] keep going") }),
             ("assignment cancelled before worker message", "overbuild", { $0.task("w1", is: "interrupted", "disposed") }),
             ("user spoke after the assessment", "scope", { $0.say("w1", "wider", at: -20) }),
@@ -1162,7 +1183,7 @@ struct SteeringTests {
         var pending: Set<String> = [], idle: Set<String> = [], stopped: Set<String> = [], event = 0
         var last: [String: Int] = [:], issues: [String: [(time: Int, stage: String, outcome: String)]] = [:]
         let family = { (code: String) in
-            ["enough", "scope", "overbuild"].contains(code) ? "scope" : ["investigate", "check_command", "slow", "quiet"].contains(code) ? "stall" : code
+            ["enough", "scope", "overbuild", "repeated_overbuild"].contains(code) ? "scope" : ["investigate", "check_command", "slow", "quiet"].contains(code) ? "stall" : code
         }
         for _ in 0..<250 {
             w.clock += Int.random(in: 0..<40, using: &random) == 0 ? 1000 : 15
