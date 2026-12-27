@@ -164,76 +164,6 @@ final class World {
     }
 }
 
-/// Threads that share a real Git worktree, with the tables that a scope check reads.
-extension World {
-    var repo: URL { folder.appending(path: "repo") }
-
-    func git(_ args: String...) {
-        let process = Process()
-        process.executableURL = URL(filePath: "/usr/bin/git")
-        process.currentDirectoryURL = repo
-        process.arguments = ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"] + args
-        try! process.run()
-        process.waitUntilExit()
-        precondition(process.terminationStatus == 0, "git \(args)")
-    }
-
-    func write(_ name: String, _ lines: Int = 1) {
-        try! Data(String(repeating: "new\n", count: lines).utf8).write(to: repo.appending(path: name))
-    }
-
-    /// The checkpoint also holds a file that Git does not track, as T3 records it. The user's turn began 800 s ago.
-    static func scoped(files: Int = 0, lines: Int = 0, rounds: Int = 0) -> World {
-        let w = World()
-        try! FileManager.default.createDirectory(at: w.repo, withIntermediateDirectories: true)
-        w.git("init", "-q")
-        try! Data("ignored*\n".utf8).write(to: w.repo.appending(path: ".gitignore"))
-        try! Data(String(repeating: "old\n", count: 10).utf8).write(to: w.repo.appending(path: "kept"))
-        w.write("untracked before", 600)
-        w.git("add", "-A"); w.git("commit", "-qm", "start")
-        w.sql("""
-            ALTER TABLE orchestration_v2_projection_runs ADD COLUMN requested_at TEXT;
-            ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN payload_json TEXT DEFAULT '{}';
-            CREATE TABLE orchestration_v2_projection_checkpoints(thread_id TEXT, ordinal_within_scope INTEGER, app_run_ordinal INTEGER,
-              status TEXT, captured_at TEXT, payload_json TEXT);
-            UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath','\(w.repo.path)','$.projectId','p','$.lineage.rootThreadId','lead');
-            UPDATE orchestration_v2_projection_runs SET requested_at='\(w.iso(-800))',payload_json=json_set(payload_json,'$.startedAt','\(w.iso(-800))');
-            UPDATE orchestration_v2_projection_subagents SET started_at='\(w.iso(-790))';
-            """)
-        w.turn(1, at: -800)
-        w.git("rm", "-q", "--cached", "untracked before"); w.git("commit", "-qm", "untrack")
-        for index in 0..<files { w.write("CANARY \(index)", index == 0 ? max(1, lines - files + 1) : 1) }
-        for round in 0..<rounds { w.review(-700 + round * 100); w.edit(-640 + round * 100) }
-        return w
-    }
-
-    /// A turn of the lead and the checkpoint before it. T3 gives the first one the same time as the turn.
-    func turn(_ ordinal: Int, by author: String = "user", at offset: Int = 0) {
-        git("update-ref", "refs/t3/orchestration-v2/checkpoints/test/ordinal/\(ordinal - 1)", "HEAD")
-        if ordinal > 1 {
-            run("lead", is: "completed")
-            sql("INSERT INTO orchestration_v2_projection_runs VALUES('lead-r\(ordinal)','lead',\(ordinal),'running','{\"startedAt\":\"\(iso(offset))\"}','\(iso(offset))')")
-        }
-        sql("""
-            INSERT INTO orchestration_v2_projection_checkpoints VALUES('lead',\(ordinal - 1),\(ordinal > 1 ? "\(ordinal - 1)" : "NULL"),'ready','\(iso(offset))',
-              '{"ref":"refs/t3/orchestration-v2/checkpoints/test/ordinal/\(ordinal - 1)"}');
-            INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at,payload_json) VALUES('lead','lead-r\(ordinal)','user_message','completed','\(iso(offset))',
-              '{"createdBy":"\(author)","inputIntent":"turn_start"}');
-            """)
-    }
-
-    func review(_ offset: Int, _ prompt: String = "Act as the review sub-agent for this task. Read the diff.", is status: String = "completed") {
-        sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','r\(offset)','\(status)','\(iso(offset))','\(iso(offset + 30))','\(iso(offset + 30))','acknowledged','{\"prompt\":\"\(prompt)\"}')")
-    }
-
-    func edit(_ offset: Int, by thread: String = "w1") {
-        sql("INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at,payload_json) VALUES('\(thread)','\(thread)-r1','file_change','completed','\(iso(offset))','{}')")
-    }
-
-    func scan() async { await scan([row("", "lead", ["run": "lead-r\(turns)"]), row("", "w1")]) }
-    private var turns: Int { (try? FileManager.default.contentsOfDirectory(atPath: repo.path + "/.git/refs/t3/orchestration-v2/checkpoints/test/ordinal").count) ?? 1 }
-}
-
 let leadFirst = ["waiting_input", "handoff", "reconcile", "background_missing", "background_slow", "quota", "not_started", "permissions", "duplicate", "risk", "delegation", "review_scope", "repeated_overbuild"]
 let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "check_command", "slow", "quiet"]
 
@@ -259,7 +189,7 @@ struct SteeringTests {
         await approvalSequences()
         await pauses()
         await files()
-        await scopes()
+        await largeTask()
         for seed in seeds { await simulate(seed) }
         finish()
     }
@@ -1158,94 +1088,34 @@ struct SteeringTests {
         expect(w.sent.isEmpty && w.advice().hasSuffix("[Delivery: held, T3 unreadable]"), w.advice())
     }
 
-    static func scopes() async {
-        let cases: [(note: String, files: Int, lines: Int, rounds: Int, tells: String?, change: (World) -> Void)] = [
-            ("at every limit", 15, 500, 4, nil, { _ in }),
-            ("files", 16, 16, 0, "16 files", { _ in }),
-            ("file count survives unavailable line counts", 16, 16, 0, "16 files", { w in
-                try! FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: w.repo.appending(path: "CANARY 0").path)
-            }),
-            ("lines in a new file", 1, 501, 0, "501 lines", { _ in }),
-            ("committed, added and deleted lines", 0, 0, 0, "501 lines", { $0.write("kept", 491); $0.git("commit", "-qam", "work") }),
-            ("at the limit with deleted lines", 0, 0, 0, nil, { $0.write("kept", 490) }),
-            ("an ignored file", 15, 15, 0, nil, { $0.write("ignored", 900) }),
-            ("unusual names", 14, 14, 0, "16 files", { $0.write("é\n\"x\""); $0.write("-tab\t") }),
-            ("review rounds", 0, 0, 5, "5 review", { _ in }),
-            ("worker already running when the task began", 0, 0, 5, "5 review", { w in
-                w.sql("UPDATE orchestration_v2_projection_subagents SET started_at='\(w.iso(-950))' WHERE child_thread_id='w1'")
-            }),
-            ("parallel reviews before one edit", 0, 0, 4, nil, { $0.review(-690); $0.review(-680) }),
-            ("a fifth review without a fix", 0, 0, 4, nil, { $0.review(-100) }),
-            ("a fix by the lead", 0, 0, 4, "5 review", { $0.review(-100); $0.edit(-50, by: "lead") }),
-            ("another kind of worker", 0, 0, 4, nil, { $0.review(-100, "Research this."); $0.edit(-50) }),
-            ("a failed review", 0, 0, 4, nil, { $0.review(-100, is: "failed"); $0.edit(-50) }),
-            ("a round before the user's turn", 0, 0, 4, nil, { $0.review(-950); $0.edit(-900) }),
-            ("a later turn from an agent", 16, 16, 0, "16 files", { $0.git("add", "-A"); $0.git("commit", "-qm", "x"); $0.turn(2, by: "agent", at: -30) }),
-            ("a later turn from the user", 16, 16, 5, nil, { $0.git("add", "-A"); $0.git("commit", "-qm", "x"); $0.turn(2, at: -30) }),
-            ("queued before the previous task's edits", 16, 16, 5, nil, { w in
-                w.git("add", "-A"); w.git("commit", "-qm", "previous"); w.turn(2, at: -30)
-                w.sql("""
-                    UPDATE orchestration_v2_projection_runs SET requested_at='\(w.iso(-730))' WHERE run_id='lead-r2';
-                    UPDATE orchestration_v2_projection_turn_items SET payload_json=json_set(payload_json,'$.inputIntent','queued_turn') WHERE run_id='lead-r2';
-                    UPDATE orchestration_v2_projection_checkpoints SET captured_at='\(w.iso(-29))' WHERE app_run_ordinal=1;
-                    """)
-            }),
-            ("no checkpoint", 16, 16, 0, nil, {
-                $0.sql("UPDATE orchestration_v2_projection_checkpoints SET status='missing'")
-            }),
-            ("a worker's own checkout, with 4 files that also landed", 12, 12, 0, "16 files", { w in
-                w.git("worktree", "add", "-q", "--detach", "../own")
-                w.git("update-ref", "refs/t3/orchestration-v2/checkpoints/own/ordinal/0", "HEAD")
-                w.sql("""
-                    INSERT INTO orchestration_v2_projection_checkpoints VALUES('w1',0,NULL,'ready','\(w.iso(-700))','{"ref":"refs/t3/orchestration-v2/checkpoints/later/ordinal/0"}');
-                    INSERT INTO orchestration_v2_projection_checkpoints VALUES('w2',0,NULL,'ready','\(w.iso(-790))','{"ref":"refs/t3/orchestration-v2/checkpoints/own/ordinal/0"}');
-                    UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.worktreePath','\(w.folder.path)/own') WHERE thread_id IN ('w1','w2');
-                    """)
-                for index in 8..<16 { w.write("../own/CANARY \(index)") }
-            }),
-            ("an idle lead", 16, 16, 0, nil, { $0.run("lead", is: "completed") }),
-        ]
-        for (note, files, lines, rounds, tells, change) in cases {
-            let w = World.scoped(files: files, lines: lines, rounds: rounds)
-            change(w)
-            await w.scan()
-            expect(w.sent.map(\.thread) == (tells == nil ? [] : ["lead"]), "scope, \(note): \(w.sent)")
-            guard let tells, let text = w.sent.first?.text else { continue }
-            expect(text.hasPrefix("[Lookout]\n") && text.contains(tells) && !text.contains("CANARY"), "\(note): \(text)")
-            expect(text.lowercased().contains("user") && text.lowercased().contains("approv"), "asks the user: \(text)")
+    /// The size of a task is not a signal. Five review and fix rounds send nothing, and other guidance still goes out.
+    static func largeTask() async {
+        let w = World()
+        w.sql("""
+            ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN payload_json TEXT DEFAULT '{}';
+            CREATE TABLE orchestration_v2_projection_checkpoints(thread_id TEXT, ordinal_within_scope INTEGER, app_run_ordinal INTEGER,
+              status TEXT, captured_at TEXT, payload_json TEXT);
+            INSERT INTO orchestration_v2_projection_turn_items(thread_id,run_id,type,status,updated_at,payload_json)
+              VALUES('lead','lead-r1','user_message','completed','\(w.iso(-1000))','{"createdBy":"user","inputIntent":"turn_start"}');
+            """)
+        for round in 0..<5 {
+            let start = -900 + round * 100
+            w.sql("""
+                INSERT INTO orchestration_v2_projection_subagents(thread_id,child_thread_id,status,started_at,completed_at,updated_at,payload_json)
+                  VALUES('lead','r\(round)','completed','\(w.iso(start))','\(w.iso(start + 30))','\(w.iso(start + 30))',
+                  '{"prompt":"Act as the review sub-agent for this task. Read the diff."}');
+                """)
+            w.item("w1", "file_change", "completed", at: start + 60)
         }
-        // An open request delays the message. Then it goes out once, even after more work, until the user starts a turn.
-        let w = World.scoped(files: 16)
-        w.request("b1", in: "lead")
-        await w.scan()
-        expect(w.sent.isEmpty, "scope waits for the open request")
-        w.close("b1")
-        for minute in 0..<12 {
-            w.clock += 60
-            if minute == 5 { w.write("more", 600) }
-            await w.scan()
-        }
-        expect(w.sent.map(\.thread) == ["lead"], "one scope message: \(w.sent)")
-        w.turn(2, by: "agent")
-        w.clock += 180
-        await w.scan()
-        expect(w.sent.count == 1, "an automatic continuation cannot repeat a reminder")
-        w.git("add", "-A"); w.git("commit", "-qm", "approved")
-        w.turn(3)
-        for index in 0..<16 { w.write("next \(index)") }
-        w.clock += 60
-        await w.scan()
-        expect(w.sent.map(\.run) == ["lead-r1", "lead-r3"], "a new turn can exceed the limits again: \(w.sent.map(\.run))")
-
-        let combined = World.scoped(files: 15, lines: 500, rounds: 4)
-        await combined.scan([combined.row("risk", "lead")])
-        combined.clock += 45
-        combined.write("sixteenth")
-        combined.review(-40); combined.edit(-5)
-        await combined.scan()
-        let notice = combined.text(1)
-        expect(combined.sent.map(\.thread) == ["lead", "lead"] && notice.contains("16 files") &&
-               notice.contains("501 lines") && notice.contains("5 review"), "combine limits despite a recent unrelated nudge")
+        await w.scan([w.row("", "lead"), w.row("", "w1")])
+        expect(w.sent.isEmpty, "a large task sends nothing: \(w.sent)")
+        // History from a version that sent size reminders stays readable.
+        var old = w.saved
+        old.incidents["lead-r1|limits"] = Incident(stage: .solo, target: "lead", outcome: "steered", sent: w.clock - 300, since: w.clock - 300,
+                                                   seen: w.clock, event: "e1", revision: "v1", attempts: 1, request: "lookout-old")
+        try! JSONEncoder().encode(old).write(to: w.state)
+        await w.scan([w.row("risk", "lead"), w.row("scope", "w1")])
+        expect(w.sent.map(\.thread) == ["lead", "w1"], "other guidance in a large task: \(w.sent)")
     }
 
     struct Random: RandomNumberGenerator {
