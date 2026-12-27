@@ -451,74 +451,6 @@ final class T3 {
     private func stamp(_ time: Int) -> String {
         Date(timeIntervalSince1970: TimeInterval(time)).formatted(Date.ISO8601FormatStyle(includingFractionalSeconds: true))
     }
-
-    /// Keep automatic continuations under the same request. A steer amends the request.
-    func taskStart(_ row: Row) throws -> (id: String, at: String)? {
-        try value("""
-            SELECT r.run_id,json_extract(r.payload_json,'$.startedAt') FROM orchestration_v2_projection_runs r
-            WHERE r.thread_id=? AND r.ordinal<=(SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id=? AND status='running')
-              AND r.status NOT IN ('rolled_back','cancelled') AND EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.run_id=r.run_id AND i.type='user_message'
-                  AND json_extract(i.payload_json,'$.createdBy')='user' AND json_extract(i.payload_json,'$.creationSource') IS NOT 'mcp'
-                  AND json_extract(i.payload_json,'$.inputIntent') IN ('turn_start','queued_turn'))
-            ORDER BY r.ordinal DESC LIMIT 1
-            """, row.id, row.run).flatMap { $0[1].isEmpty ? nil : ($0[0], $0[1]) }
-    }
-
-    /// Count the first recorded fix after each review. Several reviews can share that edit.
-    /// Read each checkout once, preferring the lead's checkpoint over a later worker baseline.
-    func scope(_ lead: String, task: (id: String, at: String), deadline: Date) throws -> String? {
-        guard let data = try value("""
-            WITH RECURSIVE team(id) AS (
-              SELECT ?1 UNION SELECT s.child_thread_id FROM team t JOIN orchestration_v2_projection_subagents s
-                ON s.thread_id=t.id WHERE (s.started_at>=?2 OR s.completed_at>=?2 OR s.status IN ('running','waiting','pending'))
-                AND s.child_thread_id IS NOT NULL
-            ), edits AS MATERIALIZED (
-              SELECT i.updated_at AS at FROM team t CROSS JOIN orchestration_v2_projection_turn_items i
-              WHERE i.thread_id=t.id AND i.type='file_change' AND i.status='completed' AND i.updated_at>=?2
-            ), reviews AS (
-              SELECT s.completed_at AS at FROM team t JOIN orchestration_v2_projection_subagents s ON s.thread_id=t.id
-              WHERE s.started_at>=?2 AND s.status='completed' AND json_extract(s.payload_json,'$.prompt') LIKE 'Act as the review sub-agent for this task.%'
-            ), checkpoints AS (
-              -- A queued request can predate the previous turn's final checkpoint.
-              SELECT c.thread_id,c.captured_at,CASE WHEN c.status='ready' THEN json_extract(c.payload_json,'$.ref') END AS ref,
-                     row_number() OVER (PARTITION BY c.thread_id ORDER BY c.ordinal_within_scope DESC) AS n
-              FROM team JOIN orchestration_v2_projection_checkpoints c ON c.thread_id=team.id
-              WHERE c.ordinal_within_scope=0 OR CASE WHEN team.id=?1
-                THEN c.app_run_ordinal<(SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id=?3)
-                ELSE c.captured_at<=?2 END
-            ), work AS (
-              SELECT json_extract(t.payload_json,'$.projectId') AS project, nullif(json_extract(t.payload_json,'$.worktreePath'),'') AS folder,c.ref
-              FROM checkpoints c JOIN orchestration_v2_projection_threads t USING(thread_id)
-              WHERE c.n=1 ORDER BY c.thread_id<>?1,c.captured_at,c.thread_id
-            )
-            SELECT (SELECT count(DISTINCT (SELECT min(e.at) FROM edits e WHERE e.at>r.at)) FROM reviews r),
-                   json_group_array(json_object('project',project,'folder',folder,'ref',ref)) FROM work
-            """, lead, task.at, task.id) else { return nil }
-        struct Checkout: Decodable { let project, folder, ref: String? }
-        let rounds = Int(data[0]) ?? 0
-        var seen = Set<String>(), files: [String: Int] = [:]
-        for checkout in try JSONDecoder().decode([Checkout].self, from: Data(data[1].utf8)) {
-            let project = checkout.project ?? ""
-            var path = checkout.folder
-            if path == nil {
-                path = try? value("SELECT workspace_root FROM projection_projects WHERE project_id=?", project)?[0]
-            }
-            guard let folder = path, seen.insert(folder).inserted, let ref = checkout.ref,
-                  let changes = scopeDiff(folder: folder, ref: ref, limit: deadline.timeIntervalSinceNow) else { continue }
-            // A worker's patch may also have landed in the lead's checkout.
-            for (name, lines) in changes {
-                let key = project + "/" + name
-                files[key] = max(files[key] ?? 0, lines)
-            }
-        }
-        let lines = files.values.reduce(0, +)
-        var exceeded: [String] = []
-        if files.count > 15 { exceeded.append("\(files.count) files (limit 15)") }
-        if lines > 500 { exceeded.append("\(lines) lines added and removed (limit 500)") }
-        if rounds > 4 { exceeded.append("\(rounds) review–fix rounds (limit 4)") }
-        return exceeded.isEmpty ? nil : exceeded.joined(separator: ", ")
-    }
 }
 
 // MARK: - Messages
@@ -527,7 +459,6 @@ private let caution = "This is an automated check. Do not stop, retry or approve
 
 func message(_ rule: Rule, to target: String, _ rows: [(row: Row, earlier: Incident?)], now: Int) -> String {
     var lines = ["[Lookout]", rule.what]
-    if rule.code == "limits" { return lines.joined(separator: "\n") + "\nNext: " + rule.next }
     for (row, earlier) in rows {
         var line = "- \(row.id == target ? "This run" : "Worker \(shortID(row.id))"): \(facts(row, now: now))."
         if let earlier, earlier.stage == .worker, row.id != target {
@@ -675,25 +606,6 @@ struct Steering {
                 } catch let reason as Hold { held[index] = reason }
             }
         }
-        // A task-wide reminder is independent of the run's current diagnosis. It never
-        // replaces a cached judgment or becomes a worker message.
-        if let t3 {
-            let deadline = Date(timeIntervalSinceNow: 5)
-            for (index, row) in rows.enumerated() {
-                guard let row, row.parent.isEmpty, let task = try? t3.taskStart(row) else { continue }
-                let key = task.id + "|limits"
-                if let prior = state.incidents[key] {
-                    state.incidents[key]?.seen = start
-                    guard prior.notSent, prior.attempts < Limit.attempts, start - prior.sent >= Limit.cooldown else { continue }
-                }
-                guard let counts = try? t3.scope(row.id, task: task, deadline: deadline) else { continue }
-                let rule = Rule(code: "limits", family: key, leadFirst: true, live: true,
-                    what: "Scope check across this task and its workers: \(counts).",
-                    next: "Verify the counts. Explain why the work grew, what remains and whether there is a simpler option. Ask the user for approval and wait for their answer before expanding scope. Do not interrupt workers.")
-                var scopeHeld: [Int: Hold] = [:]
-                await deliver(Group(rule: rule, target: row.id, rows: [(index, .solo)]), rows, t3, woken, &state, &scopeHeld)
-            }
-        }
         try save(state)
         for group in groups {
             await deliver(group, rows, t3, woken, &state, &held)
@@ -763,8 +675,7 @@ struct Steering {
         var ready: [(index: Int, stage: Stage, row: Row)] = []
         var run: String?
         do {
-            // A prior status reminder shouldn't postpone the one request for scope approval.
-            guard group.rule.code == "limits" || !state.incidents.contains(where: { !isApproval($0.key) && $0.value.target == group.target && time - $0.value.sent < Limit.cooldown }) else {
+            guard !state.incidents.contains(where: { !isApproval($0.key) && $0.value.target == group.target && time - $0.value.sent < Limit.cooldown }) else {
                 throw Hold.cooldown
             }
             guard !woken.contains(group.target) else { throw Hold.notReady }
@@ -831,9 +742,7 @@ struct Steering {
     private func approvalKey(_ request: String) -> String { "\(request)|approval" }
     private func isApproval(_ key: String) -> Bool { key.hasSuffix("|approval") }
 
-    private func key(_ row: Row, _ rule: Rule) -> String {
-        rule.code == "limits" ? rule.family : "\(row.run)|\(rule.family)"
-    }
+    private func key(_ row: Row, _ rule: Rule) -> String { "\(row.run)|\(rule.family)" }
 
     /// The run's latest step. The scanner stamps an open command with the time of its last output. That output is
     /// progress for a run that seemed silent, but not for one that should stop or change what it is doing.

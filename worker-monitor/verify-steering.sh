@@ -5,10 +5,10 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 # The same command as service.sh. It builds while the tests build.
-swiftc -O -parse-as-library -warnings-as-errors Transport.swift Steering.swift ScopeDiff.swift -o "$tmp/lookout-steer" &
+swiftc -O -parse-as-library -warnings-as-errors Transport.swift Steering.swift -o "$tmp/lookout-steer" &
 build=$!
 result=0
-swiftc -parse-as-library -warnings-as-errors -D STEERING_TESTS Steering.swift ScopeDiff.swift SteeringTests.swift -o "$tmp/tests" &&
+swiftc -parse-as-library -warnings-as-errors -D STEERING_TESTS Steering.swift SteeringTests.swift -o "$tmp/tests" &&
   TMPDIR=$tmp "$tmp/tests" "$@" || result=1
 wait "$build" || { echo 'FAIL: the helper does not build' >&2; exit 1; }
 code=0
