@@ -140,6 +140,8 @@ def fake_command():
     args = json.loads(sys.stdin.read())
     with shared_t3(os.environ["FAKE_T3"]) as t3:
         value, failed, fault = t3.call(os.environ["T3_ACP_MCP_AUTHORIZATION"], tool, args)
+    if fault == "provisioning":
+        value = dict(value, remoteChild=dict(value["remoteChild"], threadId=None))
     if fault and fault.startswith("hang"):
         Path(os.environ["FAKE_T3"] + ".hung").touch()
         time.sleep(20)
@@ -764,6 +766,39 @@ class RecoveryChecks(Case):
         data["jobs"][1]["target"].update(environmentId="wsl", projectId="sandbox")
         return json.dumps(data)
 
+    def test_delayed_remote_identity_is_bound_once(self):
+        agent = Agent(self, "token-1")
+        self.fault("delegate_task", None, "provisioning")
+        agent.say(self.remote_batch())
+        agent.say(short_notice(self.settle("Alpha", "mac-receipt")))
+        remote = self.settle("Beta", "wsl-receipt")
+        final = agent.say(short_notice(remote))
+        self.assertReport(final, Alpha="mac-receipt", Beta="wsl-receipt")
+        self.assertEqual(agent.say(notice(remote)), final)
+        self.assertEqual(self.launched(), ["Alpha", "Beta"])
+        self.assertFalse(self.sends())
+
+    def test_remote_identity_cannot_change_after_launch(self):
+        agent = Agent(self, "token-1")
+        agent.say(self.remote_batch())
+        agent.say(short_notice(self.settle("Alpha", "mac-receipt")))
+        remote = self.settle("Beta", "wrong worker", remoteChild={"environmentId": "wsl", "threadId": "other"})
+        self.assertIn("waiting", agent.say(short_notice(remote)))
+        self.assertIn("different work", self.sends()[0]["message"])
+        self.settle("Beta", "wsl-receipt", remoteChild={"environmentId": "wsl", "threadId": "remote-1"})
+        self.assertReport(agent.say("Recheck"), Alpha="mac-receipt", Beta="wsl-receipt")
+
+    def test_shortened_linked_notice_survives_lag(self):
+        agent = Agent(self, "token-1")
+        agent.say(self.remote_batch())
+        with self.t3() as t3:
+            remote = t3.launches("Beta")[0]["result"]
+        shortened = notice(dict(remote, status="completed")).replace('"Beta"', '"Be…"')
+        self.assertIn("not settled", agent.say(shortened))
+        self.settle("Beta", "wsl-receipt")
+        final = agent.say(short_notice(self.settle("Alpha", "mac-receipt")))
+        self.assertReport(final, Alpha="mac-receipt", Beta="wsl-receipt")
+
     def test_lost_linked_launch_is_recovered_from_this_threads_ledger(self):
         for delayed in (False, True):
             with self.subTest(delayed=delayed):
@@ -800,6 +835,7 @@ class RecoveryChecks(Case):
         pending = agent.say(short_notice(beta))
         self.assertIn("held report", pending)
         self.assertIn("not settled", pending)
+        self.assertIn("not settled", agent.say(from_agent(LEAD, "Recheck")))
         self.settle("Beta", "last report")
         self.assertReport(agent.say(from_agent(LEAD, "Recheck")), Alpha="held report", Beta="last report")
 

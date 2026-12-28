@@ -283,6 +283,24 @@ class Failures(Case):
         self.assertEqual(arm['timed_batches']['count'], 0)
         self.assertLessEqual({'coordinator_failed_or_stopped', 'worker_results_never_delivered', 'missing_notice'}, set(flags))
 
+    def test_grace_starts_when_batch_is_ready(self):
+        row, child = self.t3.job(self.lead, 'r1', T0, T0 + 997, provider=m.COORDINATOR)
+        self.t3.job(child, 'c', T0 + 2, T0 + 100)
+        self.t3.job(child, 'c', T0 + 2, T0 + 995)
+        self.t3.notice(self.lead, 'r2', T0 + 1001, row)
+        for cutoff in (996, 1000, 1002):
+            arm, flags = self.arm(end=T0 + cutoff)
+            self.assertEqual((arm['delivery']['missing'], arm['delivery']['stranded_results']), (0, 0))
+            self.assertNotIn('worker_results_never_delivered', flags)
+
+    def test_overdue_batch_still_counts_every_held_result(self):
+        _, child = self.t3.job(self.lead, 'r1', T0, provider=m.COORDINATOR)
+        self.t3.job(child, 'c', T0 + 2, T0 + 100)
+        self.t3.job(child, 'c', T0 + 2, T0 + 995)
+        arm, flags = self.arm(end=T0 + 995 + m.GRACE + 1)
+        self.assertEqual(arm['delivery']['stranded_results'], 2)
+        self.assertIn('worker_results_never_delivered', flags)
+
     def test_notice_before_last_worker_is_premature_and_untimed(self):
         row, child = self.t3.job(self.lead, 'r1', T0, T0 + 30, provider=m.COORDINATOR)
         self.t3.job(child, 'c', T0 + 2, T0 + 20)
@@ -354,6 +372,16 @@ class AsOf(Case):
 
 
 class Retry(Case):
+    def test_status_check_does_not_hide_a_later_alert(self):
+        _, child = self.t3.coordinated(self.lead, 'r1', T0, [40, 193], usage=used(100, 1, 0))
+        self.t3.job(self.lead, 'r2', T0 + 80, T0 + 81, provider=m.COORDINATOR, child=child, kind='thread-send')
+        self.t3.notice(self.lead, 'alert', T0 + 120, sender=child, opens=True, usage=used(50, 1, 0))
+        window = self.t3.window()
+        b, = window.multi('coordinator')
+        self.assertEqual(window.coordinator_followups, 1)
+        self.assertEqual((b['early_messages'], b['wakeups'], b['lead_turns'], b['lead_turns_opened']), (1, 2, 2, 2))
+        self.assertEqual(b['opened_input_tokens'], 150)
+
     def test_failure_notice_is_not_delivery(self):
         for state in ('failed', 'cancelled', 'interrupted'):
             with self.subTest(state=state):

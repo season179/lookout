@@ -260,15 +260,20 @@ class Window:
                 direct[j['thread'], j['run']].append(j)
         # A reused coordinator thread: each worker belongs to the latest assignment before it.
         for child, sent in rows.items():
+            assignments = []
             for i, row in enumerate(sent):
                 until = sent[i + 1]['a'] if i + 1 < len(sent) else math.inf
                 since = row['a'] if i else -math.inf
                 workers = [w for w in by_parent.get(child, []) if since <= w['a'] < until and not w['native']]
-                fresh = [w for w in workers if not w['followup']]
                 if row['followup'] and not workers:
                     self.coordinator_followups += 1
                 else:
-                    self.batches.append(self.measure('coordinator', [row], fresh, workers, until))
+                    assignments.append((row, workers))
+            # A status request does not end the current batch's alert window.
+            for i, (row, workers) in enumerate(assignments):
+                until = assignments[i + 1][0]['a'] if i + 1 < len(assignments) else math.inf
+                fresh = [w for w in workers if not w['followup']]
+                self.batches.append(self.measure('coordinator', [row], fresh, workers, until))
         for jobs in direct.values():
             group, first_done = [], math.inf
             for j in jobs + [None]:
@@ -313,10 +318,12 @@ class Window:
         # A failure notice carries no worker results, so it never counts as delivering them.
         finished = [w for w in jobs if w['state'] in ('completed', 'failed')]
         b['stranded'] = 0
+        ready = closed if closed is not None else last
         if failed:
             b['stranded'] = len(finished)
-        elif route == 'coordinator' and not (mine or b['read_in_turn'] or b['unknown']) and (sent[0]['done'] or last is not None):
-            b['stranded'] = sum(self.end - w['b'] > GRACE for w in finished)
+        elif (route == 'coordinator' and not (mine or b['read_in_turn'] or b['unknown'])
+              and ready is not None and self.end - ready > GRACE):
+            b['stranded'] = len(finished)
         b.update(dict.fromkeys(('elapsed_s', 'delivery_delay_s', 'coordination_overhead_s', 'first_result_wait_s')))
         delivered = all(any(n['seen'] for n in self.notices[j['id']]) for j in sent)
         b['untimed'] = next((name for name, hit in (

@@ -648,8 +648,13 @@ class Coordinator:
 
     @staticmethod
     def linked(result):
-        child = result.get("remoteChild") or {}
-        return [child["environmentId"], child["threadId"]] if {"environmentId", "threadId"} <= set(child) else None
+        # A linked task may be accepted before the remote thread exists.
+        child = result.get("remoteChild")
+        if isinstance(child, dict):
+            ids = [child.get("environmentId"), child.get("threadId")]
+            if all(isinstance(key, str) and key.strip() for key in ids):
+                return ids
+        return None
 
     def activity(self, job, chars=1):
         """Only trust the scoped T3 ledger, never ids or results copied from a prompt."""
@@ -731,8 +736,8 @@ class Coordinator:
             text and not text.startswith("[Lookout]") for text in texts)
         for job in running:
             if restarted or requested or unmatched or job in named or job.get("noticed") or monitor_names(job, messages):
-                completion = any(" is blocked on a question." not in line and self.names(job, line)
-                                 for line in notices)
+                completion = any(" is blocked on a question." not in line and
+                                 (self.names(job, line) or self.unique_suffix(job, running, line)) for line in notices)
                 self.check(state, job, completed_notice=completion)
                 if (job.get("linked") and job["status"] == "running" and not job.get("question")
                         and any(" is blocked on a question." in line for line in notices)):
@@ -744,6 +749,13 @@ class Coordinator:
         if retry and not self.store.enabled() and any(job["status"] in RETRYABLE for job in state["jobs"]):
             return "The Lookout coordinator is switched off, so nothing was retried.\n\n" + report
         return report
+
+    @staticmethod
+    def unique_suffix(job, running, line):
+        # A shortened linked title can still hint at which status to recheck.
+        suffix = job["taskId"][-4:]
+        return (job["target"].get("environmentId") and "(\u2026%s)" % suffix in line
+                and sum(other["taskId"].endswith(suffix) for other in running) == 1)
 
     @staticmethod
     def names(job, text):
@@ -767,6 +779,7 @@ class Coordinator:
         self.store.save(state)
 
     def check(self, state, job, completed_notice=False):
+        completed_notice = completed_notice or job.get("noticed", False)
         job["noticed"] = True  # Kept until T3 gives a usable answer, so an interruption cannot drop a result.
         self.store.save(state)
         try:
@@ -790,9 +803,12 @@ class Coordinator:
         """Record one T3 status. Anything unclear stays open and alerts the lead."""
         status, child = result.get("status"), result.get("childThreadId")
         remote = self.linked(result)
+        reported = result.get("remoteChild")
+        known = job.get("linked")
         if (result.get("taskId") != job["taskId"] or job.get("childThreadId") and child != job["childThreadId"]
-                or job.get("linked") and remote != job["linked"]
-                or remote and remote[0] != job["target"].get("environmentId")):
+                or known and all(known) and remote != known
+                or isinstance(reported, dict) and reported.get("environmentId") is not None
+                and reported["environmentId"] != job["target"].get("environmentId")):
             self.unsettled(state, job, "T3 returned a status that belongs to different work.")
             self.store.save(state)
             return
@@ -998,7 +1014,12 @@ class Session:
         self.servers = servers
         self.coordinator = None
         self.busy = threading.Lock()
+        self.turn_lock = threading.Lock()
         self.turns = set()
+
+    def active_turns(self):
+        with self.turn_lock:
+            return tuple(self.turns)
 
 
 class Server:
@@ -1023,12 +1044,12 @@ class Server:
                 continue
             if method == "session/cancel":
                 session = self.sessions.get(params.get("sessionId"))
-                for turn in list(session.turns) if session else []:
+                for turn in session.active_turns() if session else []:
                     turn.cancelled.set()
             elif "id" in request and method:
                 self.request(request["id"], method, params)
         for session in self.sessions.values():
-            for turn in list(session.turns):
+            for turn in session.active_turns():
                 turn.closing.set()
         for thread in self.threads:
             thread.join(LAUNCH_TIMEOUT)
@@ -1050,7 +1071,8 @@ class Server:
                 self.emit(id=key, error={"code": -32602, "message": "Unknown session"})
                 return
             turn = Turn()
-            session.turns.add(turn)
+            with session.turn_lock:
+                session.turns.add(turn)
             thread = threading.Thread(target=self.prompt, args=(key, params, session, turn))
             self.threads = [t for t in self.threads if t.is_alive()] + [thread]
             thread.start()
@@ -1077,7 +1099,8 @@ class Server:
             answer = ("Lookout coordinator is BLOCKED by an internal %s. Its saved state is kept. Send this thread any "
                       "message to continue, and check its workers in T3 before you delegate again." % type(error).__name__)
             self.store.log("error", self.known(session), status=type(error).__name__)
-        session.turns.discard(turn)
+        with session.turn_lock:
+            session.turns.discard(turn)
         self.emit(method="session/update", params={"sessionId": params["sessionId"], "update": {
             "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}}})
         self.emit(id=key, result={"stopReason": "cancelled" if turn.cancelled.is_set() else "end_turn"})
