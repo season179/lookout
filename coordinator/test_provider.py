@@ -414,6 +414,33 @@ class Batches(Case):
 
 
 class Alerts(Case):
+    def test_local_monitor_wake_checks_only_the_named_worker_and_never_answers(self):
+        agent = self.start()
+        with self.t3() as t3:
+            first = t3.launches("Alpha")[0]["result"]
+            first.update(status="waiting", hasPendingQuestion=True)
+            second = t3.launches("Beta")[0]["result"]
+            second.update(status="waiting", pendingApproval={"requestId": "approval", "kind": "command"})
+        def wake(header, result):
+            return ("[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]"
+                    "\n\n[Lookout]\n" + header + "\n- Worker " + result["childThreadId"][-8:] + ": request open for 1m.")
+
+        question = wake("A worker is waiting for an answer.", first)
+        approval = wake("A worker has stopped at an approval request.", second)
+        agent.say(question)
+        agent.say(question)
+        self.assertEqual(len(self.sends()), 1)
+        self.assertIn("waits for an answer", self.sends()[0]["message"])
+        agent.say(approval)
+        self.assertEqual(len(self.sends()), 2)
+        self.assertIn("approval", self.sends()[1]["message"])
+        with self.t3() as t3:
+            first = t3.launches("Alpha")[0]["result"]
+            self.assertTrue(first['hasPendingQuestion'])
+            first.update(status="running", hasPendingQuestion=False)
+        agent.say(question)  # stale monitor event
+        self.assertEqual(len(self.sends()), 2)
+
     def test_only_a_clear_hold_waits(self):
         for mode in ("alert", "raise", "bad", "hang"):
             with self.subTest(mode=mode):

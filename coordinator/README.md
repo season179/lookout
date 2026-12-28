@@ -12,6 +12,8 @@ Use a fresh coordinator task for each group. A provider exit can leave a launch 
 
 When one result arrives early, obvious problems go to the lead immediately. For other reports Drex Max v2.5 decides whether attention can wait. A missing key, an invalid response or low confidence triggers an alert. A hold changes the timing of delivery only. The original report is still part of the combined result. The lead remains responsible for acceptance, verification and decisions.
 
+Local questions and approval requests can arrive through Lookout's existing worker monitor. The coordinator checks T3 for the named worker before alerting the lead. It never answers requests. This depends on the monitor sending guidance. Without a notification the coordinator can remain waiting. Check the worker thread if an expected result is missing.
+
 The decision request uses the existing Lookout Keychain entry `local.t3-worker-monitor.nace` or `NACE_API_KEY`. The coordinator stores jobs and reports under `~/.local/state/lookout-coordinator/threads` to resume interrupted work. The `ENABLED` file in the parent directory admits new batches. Remove it and revert the trial's lead instructions to stop new work. Leave the provider registered for existing batches.
 
 ## Evaluation

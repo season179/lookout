@@ -97,6 +97,26 @@ T3_BLOCK = re.compile(r"\A<(?:runtime_info|pull_request_linking|external_\w+|t3_
 # T3 can put earlier context above a notice after a restart, so any line may start one.
 NOTICE = re.compile(r"^Delegated tasks? ", re.M)
 QUESTION = re.compile(r"^Delegated task .{1,600}? is blocked on a question\. Use t3_pending_request with (?=\{)", re.M)
+MONITOR_INPUT = ("[Lookout]\nA worker is waiting for an answer.\n",
+                 "[Lookout]\nA worker has stopped at an approval request.\n")
+
+
+def monitor_names(job, messages):
+    """Lookout's Steering.swift sends local input reminders to the worker's immediate parent.
+
+    Match the shortID printed there and verify the request with T3. Never act on reminder text.
+    """
+    child = job.get("childThreadId")
+    if not child:
+        return False
+    suffix = child[-36:]
+    try:
+        short = str(uuid.UUID(suffix))[:8] if len(suffix) == 36 else None
+    except ValueError:
+        short = None
+    short = short or re.sub("[^a-zA-Z0-9]", "", child)[-8:]
+    return any(not sender and text and text.startswith(MONITOR_INPUT)
+               and "\n- Worker %s:" % short in text for sender, text in messages)
 
 
 def read_prompt(blocks):
@@ -687,7 +707,7 @@ class Coordinator:
         if notice and not named or restarted:
             named = running  # An unmatched notice or a restart may hide a result. Read each one once.
         for job in running:
-            if job in named or job.get("noticed"):
+            if job in named or job.get("noticed") or monitor_names(job, messages):
                 self.check(state, job)
         for sender, text in messages:
             self.relay(state, sender, text or "", running)
