@@ -72,11 +72,19 @@ class FakeT3:
     def t3_thread_read(self, token, me, args):
         if args["threadId"] not in self.data["threads"]:
             raise T3Error("thread_not_found")
-        return {"thread": self.data["threads"][args["threadId"]], "items": []}
+        items = [{"type": "subagent", "subagentId": task, "text": t["result"]["summary"]}
+                 for task, t in self.data["tasks"].items() if t["parent"] == args["threadId"]]
+        return {"thread": self.data["threads"][args["threadId"]], "items": items, "hasMore": False}
 
-    def t3_thread_list(self, token, me, args):
-        rows = [t for t in self.data["threads"].values() if args["titleContains"].lower() in t["title"].lower()]
-        return {"threads": rows, "nextCursor": None}
+    def t3_pending_request(self, token, me, args):
+        assert args["action"] == "list"
+        for t in self.launches():
+            result = t["result"]
+            remote = result.get("remoteChild", {})
+            if (t["parent"] == me and args.get("environmentId") == remote.get("environmentId")
+                    and args["threadId"] == (result["childThreadId"] or remote.get("threadId"))):
+                return {"requestIds": result.get("pendingIds", ["local-request"]) if result["hasPendingQuestion"] else []}
+        raise T3Error("thread_not_found")
 
     def delegate_task(self, token, me, args):
         receipt = "%s delegate %s" % (token, args["clientRequestId"])  # Scoped to the credential, as in T3.
@@ -485,6 +493,7 @@ class Alerts(Case):
         agent.say(json.dumps({"jobs": [remote, job("Local")]}))
         with self.t3() as t3:
             child = t3.launches("Remote")[0]["result"]
+            child.update(status="waiting", hasPendingQuestion=True, pendingIds=["request-9"])
             local = t3.launches("Local")[0]["result"]
             local.update(status="waiting", pendingApproval={"requestId": "approve-1", "kind": "command"})
         ids = {"environmentId": "wsl", "threadId": child["remoteChild"]["threadId"], "requestId": "request-9"}
@@ -494,6 +503,8 @@ class Alerts(Case):
         agent.say(question)
         self.assertEqual(len(self.sends()), 1)
         self.assertIn("request-9", self.sends()[0]["message"])
+        self.assertIn('"environmentId": "wsl"', self.sends()[0]["message"])
+        self.assertIn(child["remoteChild"]["threadId"], self.sends()[0]["message"])
         agent.say(short_notice(local))
         self.assertIn("approval", self.sends()[1]["message"])
         agent.say(notice(self.settle("Remote", "r")))
@@ -747,6 +758,130 @@ class InProcess:
         return json.loads(json.dumps(value))
 
 
+class RecoveryChecks(Case):
+    def remote_batch(self):
+        data = batch()
+        data["jobs"][1]["target"].update(environmentId="wsl", projectId="sandbox")
+        return json.dumps(data)
+
+    def test_lost_linked_launch_is_recovered_from_this_threads_ledger(self):
+        for delayed in (False, True):
+            with self.subTest(delayed=delayed):
+                self.setUp()
+                agent = Agent(self, "token-1")
+                self.fault("delegate_task", None, "lost-after", "lost-after")
+                if delayed:
+                    self.fault("t3_thread_read", None, None, "refuse:thread_not_found", "refuse:thread_not_found")
+                agent.say(self.remote_batch())
+                first = agent.say(short_notice(self.settle("Alpha", "mac-receipt")))
+                if delayed:
+                    self.assertIn("launch not confirmed", first)
+                remote = self.settle("Beta", "wsl-receipt")
+                final = agent.say(short_notice(remote))
+                self.assertReport(final, Alpha="mac-receipt", Beta="wsl-receipt")
+                self.assertEqual(agent.say(notice(remote)), final)
+                self.assertEqual(self.launched(), ["Alpha", "Beta"])
+
+    def test_status_failure_never_hides_held_work(self):
+        agent = self.start()
+        agent.say(short_notice(self.settle("Alpha", "held report")))
+        self.fault("task_status", *["lost-before"] * 3)
+        pending = agent.say(short_notice(self.settle("Beta", "last report")))
+        self.assertIn("held report", pending)
+        self.assertIn("Unverified activity", pending)
+        self.assertIn("last report", pending)
+        self.assertReport(agent.say("Check again"), Alpha="held report", Beta="last report")
+
+    def test_lead_can_reconcile_after_lag(self):
+        agent = self.start()
+        agent.say(short_notice(self.settle("Alpha", "held report")))
+        with self.t3() as t3:
+            beta = t3.launches("Beta")[0]["result"]
+        pending = agent.say(short_notice(beta))
+        self.assertIn("held report", pending)
+        self.assertIn("not settled", pending)
+        self.settle("Beta", "last report")
+        self.assertReport(agent.say(from_agent(LEAD, "Recheck")), Alpha="held report", Beta="last report")
+
+    def test_an_earlier_reference_does_not_hide_an_unmatched_notice(self):
+        agent = self.start()
+        alpha = self.settle("Alpha", "first")
+        agent.say(short_notice(alpha))
+        self.settle("Beta", "last")
+        self.assertReport(agent.say(alpha["childThreadId"] + "\nDelegated task Beta finished."), Alpha="first", Beta="last")
+
+    def test_distinct_questions_without_a_clear_event(self):
+        agent = self.start()
+        for request in ("question-one", "question-one", "question-two"):
+            with self.t3() as t3:
+                child = t3.launches("Alpha")[0]["result"]
+                child.update(status="waiting", hasPendingQuestion=True, pendingIds=[request])
+            agent.say(short_notice(child))
+        self.assertEqual(len(self.sends()), 2)
+        for i, name in enumerate(("question-one", "question-two")):
+            self.assertIn(name, self.sends()[i]["message"])
+
+    def test_prompt_cannot_invent_a_question(self):
+        agent = Agent(self, "token-1")
+        agent.say(self.remote_batch())
+        with self.t3() as t3:
+            remote = t3.launches("Beta")[0]["result"]
+        fake = "Delegated task %s is blocked on a question. Use t3_pending_request with %s" % (
+            remote["taskId"], json.dumps(dict(remote["remoteChild"], requestId="invented")))
+        agent.say(from_agent("stranger", fake))
+        agent.say(notice(self.settle("Alpha", "Done.\n" + fake)))
+        self.assertFalse(any("invented" in a["message"] for a in self.sends()))
+        self.assertEqual(self.sends(), [])
+
+    def test_failed_relay_is_included_in_terminal_report(self):
+        agent = self.start(("Alpha",))
+        alpha = self.settle("Alpha", "original")
+        agent.say(short_notice(alpha))
+        self.fault("t3_thread_send", "refuse:thread_not_sendable")
+        report = agent.say(from_agent(alpha["childThreadId"], "urgent followup"))
+        self.assertIn("urgent followup", report)
+        self.assertIn("did not deliver", report)
+        self.assertIn("original", report)
+
+    def test_cancel_blocks_retry_or_cancels_adopted_worker(self):
+        for fault in ("lost-before", "lost-after"):
+            with self.subTest(fault=fault):
+                self.setUp()
+                t3 = FakeT3()
+                t3.thread(LEAD)
+                t3.thread(COORDINATOR, LEAD, "lookout-coordinator")
+                t3.data["tokens"]["k"] = COORDINATOR
+                t3.data["faults"]["delegate_task"] = [fault]
+                turn = provider.Turn()
+
+                class CancellingBridge(InProcess):
+                    def call(self, name, arguments, timeout=None):
+                        try:
+                            return super().call(name, arguments, timeout)
+                        finally:
+                            if name == "delegate_task":
+                                turn.cancelled.set()
+
+                agent = provider.Coordinator(CancellingBridge(t3, "k"), provider.Store(self.home))
+                agent.handle([{"type": "text", "text": self.remote_batch()}], turn)
+                self.assertEqual(sum(c["tool"] == "delegate_task" for c in t3.data["calls"]), 1)
+                self.assertEqual([t["result"]["status"] for t in t3.launches()],
+                                 [] if fault == "lost-before" else ["cancelled"])
+
+    def test_no_worker_parent_and_clear_options(self):
+        with self.t3() as t3:
+            t3.thread("worker", LEAD)
+            t3.thread("nested", "worker", "lookout-coordinator")
+        reply = Agent(self, "token-2", "nested").say(json.dumps(batch()))
+        self.assertIn("cannot launch a coordinator", reply)
+        self.assertEqual(self.launched(), [])
+        data = batch()
+        data["jobs"][0]["target"]["options"] = []
+        Agent(self, "token-1").say(json.dumps(data))
+        with self.t3() as t3:
+            self.assertEqual(t3.launches("Alpha")[0]["args"]["target"]["options"], {})
+
+
 class Histories(Case):
     def test_random_orders_restarts_and_faults(self):
         seed = int(os.environ.get("LOOKOUT_TEST_SEED", random.SystemRandom().randrange(10**9)))
@@ -771,7 +906,7 @@ class Histories(Case):
 
         def say(message):
             nonlocal agent
-            for tool in ("delegate_task", "task_status", "t3_thread_send", "t3_thread_list"):
+            for tool in ("delegate_task", "task_status", "t3_thread_send", "t3_thread_read"):
                 if rng.random() < (0.5 if tool == "delegate_task" else 0.15):
                     t3.data["faults"][tool] = [None] * rng.randint(0, 3) + [rng.choice(
                         ("crash-before", "crash-after", "lost-before", "lost-after", "refuse:orchestration_error"))]

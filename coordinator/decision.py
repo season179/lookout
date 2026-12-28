@@ -11,11 +11,13 @@ MODEL = "drex-max-v2.5"
 # As in worker-monitor/drex.blood, the API key never goes into argv or logs.
 SERVICE = "local.t3-worker-monitor.nace"
 URGENT = re.compile(
-    r"\b(?:blocked|blocker|failed|failures?|rejected|denied|cancelled|canceled|"
+    r"\b(?:blocked|blockers?|failed|failures?|rejected|denied|cancelled|canceled|"
     r"timed? out|needs? (?:approval|input|permission)|data loss|do not merge|"
     r"cannot proceed|must fix|unresolved|unsafe|still running)\b|\bP[01]\b",
     re.I,
 )
+# These phrases are ambiguous. Let Drex read the complete original report.
+RESOLVED = re.compile(r"\b(?:(?:0|zero|no) (?:failed|failures?|blockers?|unresolved)|fixed the failed)\b", re.I)
 QUESTION = {
     "type": "choice",
     "instructions": (
@@ -72,7 +74,7 @@ def assess(summary):
 
     if not isinstance(summary, str) or not summary.strip() or len(summary) > 6000:
         return result("local", "unassessed")
-    if URGENT.search(summary):
+    if URGENT.search(RESOLVED.sub("", summary)):
         return result("local", "check_now")
     try:
         raw = _request(summary)

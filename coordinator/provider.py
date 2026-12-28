@@ -39,7 +39,7 @@ MAX_TEXT = 120000  # T3 limit for a task or a message, in UTF-16 units.
 ROLES = ("implementation", "research", "review", "design", "test", "general")
 ISOLATION = ("shared", "worktree")
 TOOLS = ("orchestrator_capabilities", "delegate_task", "task_status", "task_cancel",
-         "t3_thread_read", "t3_thread_list", "t3_thread_send")
+         "t3_thread_read", "t3_pending_request", "t3_thread_send")
 
 ACTIVE = ("queued", "starting", "running", "waiting")
 TERMINAL = ("completed", "failed", "cancelled", "interrupted")
@@ -96,7 +96,6 @@ T3_ROLE = re.compile(r"\AAct as the (?:%s) sub-agent for this task\.\s*" % "|".j
 T3_BLOCK = re.compile(r"\A<(?:runtime_info|pull_request_linking|external_\w+|t3_\w+)[\s>]")
 # T3 can put earlier context above a notice after a restart, so any line may start one.
 NOTICE = re.compile(r"^Delegated tasks? ", re.M)
-QUESTION = re.compile(r"^Delegated task .{1,600}? is blocked on a question\. Use t3_pending_request with (?=\{)", re.M)
 MONITOR_INPUT = ("[Lookout]\nA worker is waiting for an answer.\n",
                  "[Lookout]\nA worker has stopped at an approval request.\n")
 
@@ -245,6 +244,8 @@ def check_target(target, name, errors):
     if isinstance(provider, str) and provider.strip().casefold() == PROVIDER:
         errors.append(name + " is this coordinator. A coordinator cannot launch a coordinator")
     options = target.get("options", {})
+    if options == []:  # T3 accepts both empty forms for clearing inherited options.
+        return
     if not isinstance(options, dict) or not all(
             key.strip() and isinstance(value, (str, bool)) for key, value in options.items()):
         errors.append(name + ".options must map option ids to text or true/false")
@@ -538,15 +539,9 @@ class Coordinator:
         """Check every target and the ancestry before anything starts."""
         local, self.local = self.local or self.read("orchestrator_capabilities", {}), None
         own = {PROVIDER, local.get("inheritedProviderInstanceId")}
-        ancestor, seen = self.find_parent(), {self.thread}
-        for _ in range(6):
-            info = self.about(ancestor)
-            if info.get("providerInstanceId") in own:
-                raise Refused("A coordinator already runs above this thread. A coordinator cannot launch a coordinator.")
-            seen.add(ancestor)
-            ancestor = info.get("parentThreadId") if info.get("relationshipToParent") == "subagent" else None
-            if not ancestor or ancestor in seen:
-                break
+        lead = self.about(self.find_parent())
+        if lead.get("providerInstanceId") in own or lead.get("relationshipToParent") == "subagent":
+            raise Refused("A worker cannot launch a coordinator. Delegate from the top-level lead.")
         catalogs, errors = {None: local}, []
         for number, job in enumerate(jobs, 1):
             target, environment = job["target"], job["target"].get("environmentId")
@@ -596,10 +591,17 @@ class Coordinator:
     def delegate(self, state, job):
         """Launch one job. Return a reason when the remaining jobs must not be sent."""
         request = {key: job[key] for key in ("title", "task", "role", "target") if key in job}
+        if request["target"].get("options") == []:
+            request["target"] = dict(request["target"], options={})
         request.update(mode="async", isolation=job.get("isolation", "shared"), runtimeMode="inherit",
                        clientRequestId=job["requestId"])
         failures, result = [], None
         for _ in range(2):  # Same credential and same request id: T3 replays, it does not launch twice.
+            if self.turn.cancelled.is_set() or self.turn.closing.is_set():
+                if not failures:
+                    job.update(status="not_launched", detail="Stopped before launch.", review="pending")
+                    return "The coordinator was stopped."
+                break
             try:
                 result = self.bridge.call("delegate_task", request, LAUNCH_TIMEOUT)
                 if isinstance(result.get("taskId"), str) and result["taskId"]:
@@ -615,7 +617,7 @@ class Coordinator:
             answered = all(error.code != "transport" for error in failures)
             if len(failures) == 1 and last.certain:
                 job["status"] = "launch_failed"
-            elif self.adopt(state, job, absent="launch_failed" if answered else "launch_unknown"):
+            elif self.adopt(state, job):
                 return None
             job.update(detail=str(last), review="pending")
             if not answered:
@@ -625,48 +627,65 @@ class Coordinator:
                    link=result.get("link"), linked=self.linked(result))
         self.store.save(state)
         if self.turn.cancelled.is_set():
-            # T3 may have listed this thread's children before this one existed.
-            with contextlib.suppress(BridgeError):
-                self.bridge.call("task_cancel", {"taskId": job["taskId"], "reason": "The coordinator was stopped.",
-                                                 "clientRequestId": job["requestId"] + "-stop"})
-                job.update(status="cancelled", detail="Stopped together with the coordinator.", review="pending")
+            self.cancel_launch(state, job)
         elif result.get("status") not in ACTIVE or result.get("hasPendingQuestion") or result.get("pendingApproval"):
             self.absorb(state, job, result)
         return None
+
+    def cancel_launch(self, state, job):
+        """Cover a task accepted after T3 took its snapshot for parent cancellation."""
+        try:
+            result = self.bridge.call("task_cancel", {"taskId": job["taskId"], "reason": "The coordinator was stopped.",
+                                                      "clientRequestId": job["requestId"] + "-stop"})
+            if result.get("status") in ("cancelled", "interrupted", "cancel_requested"):
+                job.update(status="cancelled", detail="Cancellation requested with the coordinator.", review="pending")
+            else:
+                self.check(state, job)
+        except BridgeError:
+            job.update(noticed=True, detail="Cancellation could not be confirmed.")
+            self.store.log("cancel_unconfirmed", self.thread, status="unknown")
+        self.store.save(state)
 
     @staticmethod
     def linked(result):
         child = result.get("remoteChild") or {}
         return [child["environmentId"], child["threadId"]] if {"environmentId", "threadId"} <= set(child) else None
 
-    def adopt(self, state, job, absent):
-        """Find an unconfirmed launch among this thread's own children. Never send it again."""
+    def activity(self, job, chars=1):
+        """Only trust the scoped T3 ledger, never ids or results copied from a prompt."""
+        cursor = -1
+        for _ in range(5):
+            page = self.read("t3_thread_read", {"threadId": self.thread, "view": "activity", "limit": 100,
+                                                "maxCharsPerItem": chars, "afterPosition": cursor})
+            if (page.get("thread") or {}).get("threadId") != self.thread:
+                return None
+            for item in page.get("items", []):
+                task = item.get("subagentId") or ""
+                if (item.get("type") == "subagent" and task.startswith("node:delegated-task:")
+                        and task.endswith("%3A" + job["requestId"])
+                        and task == job.get("taskId", task)):
+                    return item
+            if not page.get("hasMore") or page.get("nextPosition") is None:
+                break
+            cursor = page["nextPosition"]
+        return None
+
+    def adopt(self, state, job):
+        """T3 records the same client request suffix for both local and linked launches."""
         job["status"] = "launch_unknown"
-        if job["target"].get("environmentId"):
-            return False
         try:
-            rows, cursor = [], 0
-            while cursor is not None and len(rows) < 500:
-                page = self.read("t3_thread_list", {"titleContains": job["title"], "includeSubagents": True,
-                                                    "limit": 100, "cursor": cursor})
-                rows, cursor = rows + page["threads"], page.get("nextCursor")
-            taken = {other.get("childThreadId") for other in state["jobs"] if other is not job}
-            rows = [row["threadId"] for row in rows if row.get("parentThreadId") == self.thread
-                    and row.get("title") == job["title"] and row["threadId"] not in taken]
-            prefix = "thread:delegated-task:"
-            if not rows:
-                job["status"] = absent
-            if len(rows) != 1 or not rows[0].startswith(prefix):
-                return False
-            task = "node:delegated-task:" + rows[0][len(prefix):]
-            result = self.read("task_status", {"taskId": task})
-            if result.get("taskId") != task or result.get("childThreadId") != rows[0]:
-                return False
-        except (BridgeError, KeyError, TypeError, AttributeError):
+            item = self.activity(job)
+        except BridgeError:
             return False
-        job.update(status="running", taskId=task, childThreadId=rows[0], link=result.get("link"))
+        if not item:
+            return False
+        job.update(status="running", taskId=item["subagentId"])
         job.pop("detail", None)
-        self.absorb(state, job, result)
+        self.store.save(state)
+        if self.turn.cancelled.is_set():
+            self.cancel_launch(state, job)
+        else:
+            self.check(state, job)
         return True
 
     # Wake-ups
@@ -675,7 +694,9 @@ class Coordinator:
         texts = [message or "" for _, message in messages]
         lead, senders = state["lead"], [sender for sender, _ in messages]
         trusted = all(sender in (None, lead) for sender in senders)
-        notice = any(NOTICE.search(text) for text in texts)
+        notices = [text[m.start():].split("\n", 1)[0] for sender, text in messages
+                   if not sender and text for m in NOTICE.finditer(text)]
+        notice = bool(notices)
         retry = False
         if trusted and not notice:
             try:
@@ -701,16 +722,24 @@ class Coordinator:
         if any(job["status"] == "planned" for job in state["jobs"]):
             self.launch(state)
 
-        body = "\n".join(texts)
         running = [job for job in state["jobs"] if job["status"] == "running"]
-        named = [job for job in state["jobs"] if job.get("taskId") and self.names(job, body)]
-        if notice and not named or restarted:
-            named = running  # An unmatched notice or a restart may hide a result. Read each one once.
+        # Match each notice separately. History about a previous completion must not
+        # mask a second notice whose title was shortened on a linked machine.
+        named = [job for job in running if any(self.names(job, line) for line in notices)]
+        unmatched = any(not any(self.names(job, line) for job in running) for line in notices)
+        requested = trusted and not notice and not retry and any(
+            text and not text.startswith("[Lookout]") for text in texts)
         for job in running:
-            if job in named or job.get("noticed") or monitor_names(job, messages):
-                self.check(state, job)
+            if restarted or requested or unmatched or job in named or job.get("noticed") or monitor_names(job, messages):
+                completion = any(" is blocked on a question." not in line and self.names(job, line)
+                                 for line in notices)
+                self.check(state, job, completed_notice=completion)
+                if (job.get("linked") and job["status"] == "running" and not job.get("question")
+                        and any(" is blocked on a question." in line for line in notices)):
+                    # A linked request can reach us before the task projection changes.
+                    self.questions(state, job, confirmed=False)
         for sender, text in messages:
-            self.relay(state, sender, text or "", running)
+            self.relay(state, sender, text or "")
         report = self.finish(state)
         if retry and not self.store.enabled() and any(job["status"] in RETRYABLE for job in state["jobs"]):
             return "The Lookout coordinator is switched off, so nothing was retried.\n\n" + report
@@ -727,7 +756,7 @@ class Coordinator:
         for job in state["jobs"]:
             if job["status"] == "launching" or job["status"] == "launch_unknown" and job.get("taskId") is None:
                 known = job["status"] == "launch_unknown"
-                if not self.adopt(state, job, absent="launch_unknown") and not known:
+                if not self.adopt(state, job) and not known:
                     job.update(detail="The coordinator was interrupted during this launch.", review="pending")
                     self.store.log("launch", self.thread, len(state["jobs"]), job["status"])
             elif job["status"] == "planned" and not finish_launch:
@@ -737,60 +766,88 @@ class Coordinator:
             self.store.log("resumed", self.thread, len(state["jobs"]), state["status"])
         self.store.save(state)
 
-    def check(self, state, job):
+    def check(self, state, job, completed_notice=False):
         job["noticed"] = True  # Kept until T3 gives a usable answer, so an interruption cannot drop a result.
         self.store.save(state)
         try:
             result = self.read("task_status", {"taskId": job["taskId"]})
         except BridgeError as error:
-            if error.code in ("task_not_found", "thread_not_found"):
-                job.update(status="lost", detail=str(error), review="pending", noticed=False)
-            else:
-                self.warn(state, job, "status-unread", "T3 did not return this worker's status. %s" % error)
+            self.unsettled(state, job, "T3 did not return this worker's status. Check the worker before retrying.")
             self.store.save(state)
             return
-        self.absorb(state, job, result)
+        self.absorb(state, job, result, completed_notice)
 
-    def absorb(self, state, job, result):
+    def unsettled(self, state, job, reason=None):
+        job["noticed"] = True
+        with contextlib.suppress(BridgeError):
+            item = self.activity(job, chars=20000)
+            if item and item.get("text"):
+                job["provisional"] = item["text"] + (" [truncated]" if item.get("textTruncated") else "")
+        if reason:
+            self.warn(state, job, "status-unread", reason + " Send this coordinator a status request to reconcile.")
+
+    def absorb(self, state, job, result, completed_notice=False):
         """Record one T3 status. Anything unclear stays open and alerts the lead."""
         status, child = result.get("status"), result.get("childThreadId")
-        state["alerts"].pop(self.alert_key(state, job, "status-unread"), None)
-        if result.get("taskId") != job["taskId"] or child and child != (job.get("childThreadId") or child):
-            self.warn(state, job, "mismatch", "T3 returned a status that belongs to different work.")
-        elif status in TERMINAL and result.get("workState") == "result_available" and not result.get("hasPendingChildRuns"):
+        remote = self.linked(result)
+        if (result.get("taskId") != job["taskId"] or job.get("childThreadId") and child != job["childThreadId"]
+                or job.get("linked") and remote != job["linked"]
+                or remote and remote[0] != job["target"].get("environmentId")):
+            self.unsettled(state, job, "T3 returned a status that belongs to different work.")
+            self.store.save(state)
+            return
+        job.update(childThreadId=child, linked=remote, link=result.get("link") or job.get("link"))
+        if status in TERMINAL and result.get("workState") == "result_available" and not result.get("hasPendingChildRuns"):
+            state["alerts"].pop(self.alert_key(state, job, "status-unread"), None)
+            job.pop("provisional", None)
             job.update(status=status, review="pending", noticed=False, link=result.get("link") or job.get("link"))
             job.pop("detail", None)
             for key, field in (("summary", "summary"), ("later", "latestTerminalSummary")):
                 job[key] = result[field] if isinstance(result.get(field), str) and result[field].strip() else None
             self.store.log("worker_finished", self.thread, len(state["jobs"]), status)
         elif status in ACTIVE:
-            job["noticed"] = False
             approval = result.get("pendingApproval")
             if approval:
                 kind = approval.get("kind", "approval") if isinstance(approval, dict) else "approval"
                 self.warn(state, job, "approval:" + digest(approval)[:12],
-                          "The worker waits for an approval (%s). Answer it in the worker thread." % kind)
-            if result.get("hasPendingQuestion"):
-                self.warn(state, job, "question:pending",
-                          "The worker waits for an answer. Use t3_pending_request with threadId %s." % child)
+                          "The worker waits for an approval (%s). Check the worker for an authorized alternative." % kind)
+            job["question"] = bool(result.get("hasPendingQuestion"))
+            if job["question"]:
+                self.questions(state, job)
+            if completed_notice and not approval and not result.get("hasPendingQuestion"):
+                # A notice alone cannot prove that T3 is behind, or justify an alert.
+                self.unsettled(state, job)
             else:
-                state["alerts"].pop(self.alert_key(state, job, "question:pending"), None)
+                job["noticed"] = False
         else:
-            job["noticed"] = True
-            self.warn(state, job, "unclear:%s" % digest(status)[:8],
-                      "T3 reports an unclear status, so this worker is not counted as finished.")
+            self.unsettled(state, job, "T3 reports an unclear status. This worker is not counted as finished.")
         self.store.save(state)
 
-    def relay(self, state, sender, text, running):
-        """Pass on a linked worker's question, and any message a worker sends to its parent."""
-        for question in QUESTION.finditer(text):
-            with contextlib.suppress(ValueError, KeyError, TypeError):
-                ids = json.JSONDecoder().raw_decode(text[question.end():])[0]
-                request = {key: str(ids[key]) for key in ("environmentId", "threadId", "requestId")}
-                for job in running:
-                    if job.get("linked") == [request["environmentId"], request["threadId"]]:
-                        self.warn(state, job, "question:" + digest(request)[:12],
-                                  "The worker waits for an answer. Use t3_pending_request with %s." % json.dumps(request))
+    def questions(self, state, job, confirmed=True):
+        """Use T3's pending request ids, never a request id quoted in worker text."""
+        linked = job.get("linked")
+        target = (dict(environmentId=linked[0], threadId=linked[1]) if linked
+                  else dict(threadId=job.get("childThreadId")))
+        ids = []
+        if target["threadId"]:
+            try:
+                found = self.read("t3_pending_request", dict(action="list", **target)).get("requestIds")
+                if isinstance(found, list):
+                    ids = [i for i in found if isinstance(i, str) and i]
+            except BridgeError:
+                pass
+        for request in ids:
+            self.warn(state, job, "question:" + digest(request)[:16],
+                      "The worker waits for an answer. Check the pending request in the worker thread.",
+                      json.dumps(dict(requestId=request, **target)))
+        if not ids and confirmed:
+            # Prefer another alert over suppressing a second distinct question during an outage.
+            self.warn(state, job, "question:" + uuid.uuid4().hex,
+                      "The worker waits for an answer. Check its pending questions in T3.",
+                      json.dumps(target) if target["threadId"] else None)
+
+    def relay(self, state, sender, text):
+        """Only forward messages from known children, as quoted data."""
         for job in state["jobs"]:
             if sender and sender in (job.get("childThreadId"), tuple(job.get("linked") or ())):
                 self.warn(state, job, "message:" + digest(text)[:12], "The worker sent the coordinator a message.", text)
@@ -829,6 +886,8 @@ class Coordinator:
         self.settle(state, problems, problems)
         self.flush(state)
         for job in clean:
+            if self.turn.cancelled.is_set() or self.turn.closing.is_set():
+                break
             decision = decide(job["summary"])
             self.store.log("assessed", self.thread, len(state["jobs"]), job["status"], decision)
             item = (job, "This result may need action before the other workers finish.", job["summary"])
@@ -870,9 +929,10 @@ class Coordinator:
             self.review(state)
         else:
             # The report carries every result. Only a worker's own message still needs delivery.
-            if state["status"] != "complete":
-                self.store.log("complete", self.thread, len(state["jobs"]), "complete")
-            state.update(status="complete", alerts={
+            outcome = "incomplete" if any(j["status"] == "launch_unknown" for j in state["jobs"]) else "complete"
+            if state["status"] != outcome:
+                self.store.log(outcome, self.thread, len(state["jobs"]), outcome)
+            state.update(status=outcome, alerts={
                 key: alert for key, alert in state["alerts"].items() if ":message:" in key})
             for job in state["jobs"]:
                 job["review"] = "done"
@@ -892,26 +952,34 @@ class Coordinator:
         """The final report is rebuilt from saved state, so a repeated wake returns the same text."""
         jobs = state["jobs"]
         done = sum(job["status"] == "completed" for job in jobs)
-        if state["status"] != "complete":
+        if state["status"] == "running":
             lines = ["Lookout coordinator: waiting. %d of %d workers finished." % (
                 sum(job["status"] in TERMINAL for job in jobs), len(jobs))]
-            lines += [self.line(state, job) for job in jobs]
-            failed = [alert for alert in state["alerts"].values() if alert["status"] == "failed"]
-            for alert in failed:
-                lines += ["", "T3 did not deliver this alert (%s):" % alert["error"], alert["message"]]
-            if any(job.get("noticed") for job in jobs):
-                lines += ["", "A worker's status is not settled. Send this thread any message to read it again: "
-                          + self.thread]
-            return "\n".join(lines)
-        lines = ["LOOKOUT COORDINATOR REPORT: %d of %d workers completed." % (done, len(jobs))]
+        elif state["status"] == "incomplete":
+            lines = ["LOOKOUT COORDINATOR REPORT: incomplete. Check unconfirmed launches before proceeding."]
+        else:
+            lines = ["LOOKOUT COORDINATOR REPORT: %d of %d workers completed." % (done, len(jobs))]
         lines += [self.line(state, job) for job in jobs]
-        if any(job["status"] in RETRYABLE for job in jobs):
+        for alert in state["alerts"].values():
+            if alert["status"] == "failed":
+                lines += ["", "T3 did not deliver this alert (%s):" % alert["error"], alert["message"]]
+        if any(job.get("noticed") for job in jobs):
+            lines += ["", "A worker's status is not settled. Send this thread a status request to read it again: "
+                      + self.thread]
+        if state["status"] != "running" and any(job["status"] in RETRYABLE for job in jobs):
             lines += ["", "To retry only the jobs that did not start, send the same JSON to this coordinator thread: "
                       + self.thread]
         if any(job["status"] == "launch_unknown" for job in jobs):
             lines += ["", "T3 did not confirm every launch. Look for a worker with that title before you delegate it again."]
+        # A waiting turn can be the last reply the lead receives if T3 closed the
+        # final child before its status lookup succeeded. Include the held reports.
         for job in jobs:
+            if job["status"] in OPEN and not job.get("provisional"):
+                continue
             lines += ["", "## %d. %s (%s)" % (jobs.index(job) + 1, job["title"], LABELS.get(job["status"], job["status"]))]
+            if job.get("provisional"):
+                lines += ["Unverified activity. Check the final worker status.",
+                          *self.quote(state, job, job["provisional"])]
             if job.get("detail"):
                 lines.append(job["detail"])
             if job.get("summary"):

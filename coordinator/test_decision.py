@@ -13,6 +13,15 @@ def reply(choice="hold", confidence=0.93):
 
 
 class Decisions(unittest.TestCase):
+    @patch("decision._request", return_value=reply())
+    def test_resolved_issues_get_the_full_context_check(self, request):
+        for text in ("42 passed, 0 failed.", "Review complete: no blockers, no unresolved issues.",
+                     "Fixed the failed migration test. Suite green."):
+            self.assertEqual(decision.assess(text)["action"], "hold")
+            request.assert_called_with(text)
+        self.assertEqual(decision.assess("0 failed, still blocked on approval")["action"], "alert")
+        self.assertEqual(request.call_count, 3)
+
     @patch("decision._request", side_effect=AssertionError("must avoid remote call"))
     def test_immediate(self, _):
         for text in (None, "", " ", "A" * 6001, "P1 Reproducible bug", "Tests failed",

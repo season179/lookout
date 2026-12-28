@@ -20,7 +20,8 @@ class T3:
             create table projection_projects(project_id, title, workspace_root);
             create table {P}threads(thread_id, project_id, title, provider_instance_id, created_at, payload_json);
             create table {P}subagents(subagent_id, thread_id, run_id, child_thread_id, origin, status,
-                provider_instance_id, started_at, completed_at, completion_delivery_state, payload_json);
+                provider_instance_id, started_at, completed_at, completion_delivery_state, payload_json,
+                updated_at, driver);
             create table {P}runs(run_id, thread_id, requested_at, payload_json);
             create table {P}messages(message_id, thread_id, run_id, role, created_at, payload_json);
             create table {P}run_attempts(attempt_id, run_id);
@@ -45,11 +46,17 @@ class T3:
         return t
 
     def job(self, thread, run, a, b=None, status='completed', provider='claudeAgent', child=None, kind='delegate-task',
-            origin='app_owned', delivery='acknowledged'):
+            origin='app_owned', delivery='acknowledged', updated=None, linked=None):
+        """linked = thread id on another machine: T3 leaves child_thread_id empty and fills remoteChild."""
         j = self.id(kind)
-        child = child or self.thread(a, thread, provider)
+        body = {'prompt': SECRET, 'result': SECRET}
+        if linked:
+            body['remoteChild'] = {'environmentId': 'wsl', 'threadId': linked, 'label': SECRET, 'title': SECRET}
+        else:
+            child = child or self.thread(a, thread, provider)
         self.add(P + 'subagents', j, thread, run, child, origin, status if b else 'running', provider, m.iso(a),
-                 m.iso(b) if b else None, delivery if b else None, json.dumps({'prompt': SECRET, 'result': SECRET}))
+                 m.iso(b) if b else None, delivery if b else None, json.dumps(body),
+                 m.iso(updated or b or a), 'remote' if linked else provider)
         return j, child
 
     def notice(self, thread, run, at, *jobs, opens=False, usage=None, sender=None, ends=None):
@@ -62,8 +69,12 @@ class T3:
             self.add(P + 'provider_turns', thread, run + ':1', m.iso(at), m.iso(ends or at + 1),
                      json.dumps({'turnTokenUsage': usage}))
 
-    def direct(self, lead, run, at, lengths, delay=0):
-        out = [self.job(lead, run, at + i, at + n) for i, n in enumerate(lengths)]
+    def model(self, lead, run, model='astra', at=T0 - 5000):
+        self.add(P + 'runs', run, lead, m.iso(at), json.dumps({'modelSelection': {'model': model}}))
+
+    def direct(self, lead, run, at, lengths, delay=0, linked=0):
+        out = [self.job(lead, run, at + i, at + n, linked=f'{run}-far-{i}' if i < linked else None)
+               for i, n in enumerate(lengths)]
         for (j, _), n in zip(out, lengths):
             self.notice(lead, run, at + n + delay, j)
         return out
@@ -144,6 +155,7 @@ class Direct(Case):
                     members = [jobs[j] for j in b['sent']]
                     self.assertEqual(len({x[:2] for x in members}), 1)
                     if len(members) > 1:
+                        self.assertLessEqual(max(x[2] for x in members) - min(x[2] for x in members), m.SPREAD)
                         self.assertLess(max(x[2] for x in members), min(x[3] for x in members))
                 t3.db.close()
 
@@ -305,7 +317,168 @@ class Failures(Case):
         self.assertEqual(set(flags), {'coordinator_without_workers'})
 
 
+class AsOf(Case):
+    """Evidence recorded after a window ends must not repair that window."""
+
+    def delivery(self, end=T0 + 300):
+        batch = self.t3.report(end=end)['trial']['multi_worker']['direct']
+        return {k: batch['delivery'][k] for k in ('missing', 'unknown', 'read_in_turn')}, batch['untimed_by_reason']
+
+    def pair(self, **k):
+        return [self.t3.job(self.lead, 'r1', T0 + i, T0 + 30, **k)[0] for i in range(2)]
+
+    def test_notice_after_the_window_leaves_the_result_missing(self):
+        for j in self.pair(updated=T0 + 900):
+            self.t3.notice(self.lead, 'r2', T0 + 900, j)
+        self.assertEqual(self.delivery(), ({'missing': 2, 'unknown': 0, 'read_in_turn': 0}, {'missing_notice': 1}))
+        self.assertEqual(self.delivery(T0 + DAY), ({'missing': 0, 'unknown': 0, 'read_in_turn': 0}, {}))
+
+    def test_later_acknowledgement_without_notice_is_unknown(self):
+        self.pair(updated=T0 + 900)
+        self.assertEqual(self.delivery(), ({'missing': 0, 'unknown': 2, 'read_in_turn': 0}, {'unknown_delivery': 1}))
+        self.assertEqual(self.delivery(T0 + DAY), ({'missing': 0, 'unknown': 0, 'read_in_turn': 2}, {'read_in_turn': 1}))
+
+    def test_never_delivered_is_missing_even_if_the_record_changed_later(self):
+        self.pair(updated=T0 + 900, delivery=None)
+        self.assertEqual(self.delivery()[0], {'missing': 2, 'unknown': 0, 'read_in_turn': 0})
+
+    def test_delivered_state_without_a_notice_is_unknown(self):
+        self.pair(delivery='delivered')
+        self.assertEqual(self.delivery()[0], {'missing': 0, 'unknown': 2, 'read_in_turn': 0})
+
+    def test_baseline_gap_survives_a_notice_in_the_trial(self):
+        for i in range(2):
+            j, _ = self.t3.job(self.lead, 'r1', T0 - 500 + i, T0 - 400, updated=T0 + 50)
+            self.t3.notice(self.lead, 'r2', T0 + 50, j)
+        self.assertEqual(self.t3.report()['baseline']['multi_worker']['direct']['delivery']['missing'], 2)
+
+
+class Retry(Case):
+    def test_failure_notice_is_not_delivery(self):
+        for state in ('failed', 'cancelled', 'interrupted'):
+            with self.subTest(state=state):
+                lead = self.t3.thread(T0)
+                row, child = self.t3.job(lead, 'r1', T0, T0 + 90, state, m.COORDINATOR)
+                for _ in range(2):
+                    self.t3.job(child, 'c', T0 + 2, T0 + 60)
+                self.t3.notice(lead, 'r2', T0 + 90, row, opens=True, usage=used(100, 1, 0))
+                b, = (b for b in self.t3.window().multi('coordinator') if b['lead'] == lead)
+                self.assertEqual((b['stranded'], b['untimed'], b['notices'], b['premature']), (2, 'coordinator_failed', 1, False))
+                for k in ('elapsed_s', 'delivery_delay_s', 'first_result_wait_s', 'opened_input_tokens'):
+                    self.assertIsNone(b[k], k)
+        r = self.t3.report()
+        arm = r['trial']['multi_worker']['coordinator']
+        self.assertEqual((arm['delivery']['stranded_results'], arm['delivery']['failed_coordinator_batches']), (6, 3))
+        self.assertEqual(arm['timed_batches']['count'], 0)
+        self.assertEqual(r['trial_concerns']['worker_results_at_risk_after_coordinator_failure']['count'], 3)
+        self.assertNotIn('worker_results_never_delivered', r['trial_concerns'])
+
+    def test_early_messages_belong_to_one_assignment(self):
+        for state, b in (('interrupted', T0 + 100), ('running', None)):
+            with self.subTest(state=state):
+                lead = self.t3.thread(T0)
+                _, child = self.t3.job(lead, 'r1', T0, b, state, m.COORDINATOR)
+                for _ in range(2):
+                    self.t3.job(child, 'c', T0 + 2, T0 + 400)
+                self.t3.notice(lead, 'r1', T0 + 50, sender=child)
+                self.t3.job(lead, 'r2', T0 + 120, T0 + 500, provider=m.COORDINATOR, child=child, kind='thread-send')
+                for _ in range(2):
+                    self.t3.job(child, 'c2', T0 + 122, T0 + 400)
+                self.t3.notice(lead, 'r2', T0 + 120, sender=child)  # exactly at the retry
+                self.t3.notice(lead, 'r2', T0 + 130, sender=child)
+                self.assertEqual([b['early_messages'] for b in self.t3.window().multi('coordinator') if b['lead'] == lead], [1, 2])
+
+
+class Linked(Case):
+    """Workers on another T3 machine have no child_thread_id."""
+
+    def coordinated(self, at=T0):
+        row, child = self.t3.job(self.lead, 'r1', at, at + 100, provider=m.COORDINATOR)
+        self.t3.job(child, 'c', at + 2, at + 80, linked='far-1')
+        self.t3.job(child, 'c', at + 2, at + 90)
+        self.t3.notice(self.lead, 'r2', at + 100, row)
+
+    def test_followup_and_direct_contact_are_seen(self):
+        self.coordinated()
+        self.t3.job(self.lead, 'r3', T0 + 200, T0 + 210, linked='far-1', kind='remote-followup')
+        r = self.t3.report()
+        arm = r['trial']['multi_worker']['coordinator']
+        self.assertEqual(arm['followed_up_within_1h']['count'], 1)
+        self.assertEqual(arm['batches_by_worker_location'], {'mixed': 1})
+        self.assertEqual(arm['early_messages_lower_bound_batches'], 1)
+        self.assertEqual(r['trial']['linked_workers'], {'assignments': 2, 'without_thread_id': 0})
+        self.assertEqual(r['trial']['jobs']['direct_followups'], 1)
+        self.assertEqual(r['trial_concerns']['lead_contacted_coordinator_worker_directly']['count'], 1)
+
+    def test_contact_with_a_worker_from_before_the_trial_is_seen(self):
+        self.coordinated(T0 - 1000)
+        self.t3.job(self.lead, 'r3', T0 + 200, T0 + 210, linked='far-1', kind='remote-followup')
+        self.assertIn('lead_contacted_coordinator_worker_directly', self.t3.report()['trial_concerns'])
+
+    def test_contact_with_an_unrelated_linked_worker_is_not_flagged(self):
+        self.coordinated()
+        self.t3.job(self.lead, 'r3', T0 + 200, T0 + 210, linked='far-2', kind='remote-followup')
+        self.assertEqual(self.t3.report()['trial_concerns'], {})
+
+    def test_message_is_matched_when_t3_records_its_sender(self):
+        self.t3.direct(self.lead, 'r1', T0, [60, 90], linked=2)
+        self.t3.notice(self.lead, 'r1', T0 + 20, sender='r1-far-0')
+        r = self.t3.report()['trial']
+        self.assertEqual(r['lead_wakeups']['direct']['early_messages'], 1)
+        self.assertEqual(r['lead_wakeups']['all_routes']['messages_from_other_threads'], 0)
+        self.assertEqual(self.t3.window().multi('direct')[0]['early_messages'], 1)
+
+    def test_worker_without_any_thread_id_is_qualified_not_guessed(self):
+        self.t3.direct(self.lead, 'r1', T0, [60, 90], linked=2)
+        self.t3.db.execute(f"update {P}subagents set payload_json='{{}}' where payload_json like '%far-0%'")
+        r = self.t3.report()['trial']
+        self.assertEqual(r['linked_workers'], {'assignments': 2, 'without_thread_id': 1})
+        self.assertEqual(r['multi_worker']['direct']['batches_by_worker_location'], {'linked': 1})
+        self.assertEqual(r['multi_worker']['direct']['followed_up_within_1h']['of'], 0)
+
+
 class Comparison(Case):
+    def test_only_groups_of_the_same_size_model_and_location_are_alike(self):
+        def baseline(n, model, linked):
+            for _ in range(3):
+                lead, run = self.t3.thread(T0 - 5000), self.t3.id('run')
+                if model:
+                    self.t3.model(lead, run, model)
+                self.t3.direct(lead, run, T0 - 4000, [100] * n, linked=linked)
+        self.t3.model(self.lead, 'r1')
+        self.t3.coordinated(self.lead, 'r1', T0, [100] * 6)
+        alike = lambda: self.t3.report()['matched']['against_baseline_direct']['like_for_like']['matched']
+        for n, model, linked in [(5, 'astra', 0), (7, 'astra', 0), (6, 'opus', 0), (6, None, 0), (6, 'astra', 6), (6, 'astra', 1)]:
+            baseline(n, model, linked)
+            self.assertEqual(alike(), 0, (n, model, linked))
+        baseline(6, 'astra', 0)
+        self.assertEqual(alike(), 1)
+
+    def test_unknown_model_never_matches_itself(self):
+        for i in range(3):
+            self.t3.direct(self.t3.thread(T0 - 5000), f'b{i}', T0 - 4000, [100, 100])
+        self.t3.coordinated(self.lead, 'r1', T0, [100, 100])
+        tiers = self.t3.report()['matched']['against_baseline_direct']
+        self.assertEqual((tiers['like_for_like']['matched'], tiers['same_size']['matched']), (0, 1))
+
+    def test_jobs_far_apart_in_a_long_run_are_split(self):
+        for at in (0, m.SPREAD, m.SPREAD + 1, m.SPREAD + 20):
+            self.t3.job(self.lead, 'r1', T0 + at, T0 + 3000)
+        self.assertEqual([len(b['sent']) for b in self.t3.window().multi('direct')], [2, 2])
+
+    def test_groups_over_eight_are_counted_but_not_compared(self):
+        self.t3.direct(self.lead, 'r1', T0, [60] * 8)
+        self.t3.direct(self.lead, 'r2', T0, [60] * 9)
+        arm = self.t3.report()['trial']['multi_worker']['direct']
+        self.assertEqual((arm['batches_by_size'], arm['larger_groups_excluded']), ({'8': 1}, 1))
+
+    def test_groups_the_lead_waited_for_are_disclosed_as_untimed(self):
+        self.t3.direct(self.lead, 'r1', T0, [60, 70])
+        for i in range(2):
+            self.t3.job(self.lead, 'r2', T0 + i, T0 + 50)
+        arm = self.t3.report()['trial']['multi_worker']['direct']
+        self.assertEqual((arm['timed_batches']['count'], arm['untimed_by_reason']), (1, {'read_in_turn': 1}))
+
     def test_selection_is_per_dispatch_even_when_the_same_lead_switches_models(self):
         for run, model in [('one', 'astra'), ('two', 'neon'), ('three', 'opus')]:
             self.t3.add(P + 'runs', run, self.lead, m.iso(T0 - 10),
@@ -319,9 +492,13 @@ class Comparison(Case):
 
     def fill(self, trials):
         for i in range(6):
-            self.t3.direct(self.t3.thread(T0 - 5000), f'b{i}', T0 - 4000 + i, [100, 200])
+            lead = self.t3.thread(T0 - 5000)
+            self.t3.model(lead, f'b{i}')
+            self.t3.direct(lead, f'b{i}', T0 - 4000 + i, [100, 200])
         for i in range(trials):
-            self.t3.coordinated(self.t3.thread(T0), f't{i}', T0 + 100 * i, [100, 200])
+            lead = self.t3.thread(T0)
+            self.t3.model(lead, f't{i}')
+            self.t3.coordinated(lead, f't{i}', T0 + 100 * i, [100, 200])
 
     def test_matched_difference(self):
         self.fill(6)
@@ -350,6 +527,20 @@ class Comparison(Case):
 
 
 class Safety(Case):
+    def test_pause_excludes_direct_launches_but_keeps_prior_work(self):
+        file = self.t3.path.with_name("trial.json")
+        file.write_text(json.dumps(dict(activated_at=m.iso(T0), pauses=[
+            dict(paused_at=m.iso(T0 + 10), resumed_at=m.iso(T0 + 80))])))
+        self.t3.coordinated(self.lead, 'r1', T0, [30, 50])
+        self.t3.direct(self.lead, 'r2', T0 + 10, [20, 30])
+        self.t3.direct(self.lead, 'r3', T0 + 80, [10, 20])
+        trial = self.t3.report(pauses=m.pause_windows(file, T0))['trial']
+        self.assertEqual(trial['excluded']['new_direct_jobs_during_pause'], 2)
+        self.assertEqual(trial['jobs']['direct_new'], 2)
+        self.assertEqual(trial['multi_worker']['coordinator']['timed_batches']['count'], 1)
+        with self.assertRaises(m.Bad):
+            m.pause_windows(file, T0 + 1)
+
     def test_exclusions_are_counted(self):
         for t in (self.t3.thread(T0, project='scratch'), self.t3.thread(T0, title='Routing check opus'), self.lead):
             self.t3.coordinated(t, 'r', T0, [10, 20])
