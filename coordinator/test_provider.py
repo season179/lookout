@@ -780,12 +780,25 @@ class RecoveryChecks(Case):
 
     def test_remote_identity_cannot_change_after_launch(self):
         agent = Agent(self, "token-1")
+        self.fault("delegate_task", None, "provisioning")
         agent.say(self.remote_batch())
+        self.assertNotIn("not settled", agent.say("Recheck"))  # Bind the delayed ID while still running.
         agent.say(short_notice(self.settle("Alpha", "mac-receipt")))
         remote = self.settle("Beta", "wrong worker", remoteChild={"environmentId": "wsl", "threadId": "other"})
         self.assertIn("waiting", agent.say(short_notice(remote)))
         self.assertIn("different work", self.sends()[0]["message"])
         self.settle("Beta", "wsl-receipt", remoteChild={"environmentId": "wsl", "threadId": "remote-1"})
+        self.assertReport(agent.say("Recheck"), Alpha="mac-receipt", Beta="wsl-receipt")
+
+    def test_linked_task_cannot_switch_to_a_local_worker(self):
+        agent = Agent(self, "token-1")
+        self.fault("delegate_task", None, "provisioning")
+        agent.say(self.remote_batch())
+        agent.say(short_notice(self.settle("Alpha", "mac-receipt")))
+        wrong = self.settle("Beta", "wrong worker", remoteChild=None, childThreadId="unexpected-local")
+        self.assertIn("waiting", agent.say(short_notice(wrong)))
+        self.assertIn("different work", self.sends()[0]["message"])
+        self.settle("Beta", "wsl-receipt", childThreadId=None, remoteChild={"environmentId": "wsl", "threadId": "remote-1"})
         self.assertReport(agent.say("Recheck"), Alpha="mac-receipt", Beta="wsl-receipt")
 
     def test_shortened_linked_notice_survives_lag(self):
@@ -798,6 +811,22 @@ class RecoveryChecks(Case):
         self.settle("Beta", "wsl-receipt")
         final = agent.say(short_notice(self.settle("Alpha", "mac-receipt")))
         self.assertReport(final, Alpha="mac-receipt", Beta="wsl-receipt")
+
+    def test_replayed_sibling_notice_with_matching_suffix_is_not_completion(self):
+        agent = Agent(self, "token-1")
+        agent.say(self.remote_batch())
+        alpha = self.settle("Alpha", "first")
+        agent.say(short_notice(alpha))
+        agent.kill()
+        # Force the two saved task IDs to share their last four characters.
+        path, = (self.home / "threads").glob("*.json")
+        saved = json.loads(path.read_text())
+        first, second = saved["jobs"]
+        first["taskId"] = alpha["taskId"] = "finished-" + second["taskId"][-4:]
+        path.write_text(json.dumps(saved))
+        resumed = Agent(self, "token-2")
+        self.assertNotIn("not settled", resumed.say(notice(alpha)))
+        self.assertReport(resumed.say(short_notice(self.settle("Beta", "last"))), Alpha="first", Beta="last")
 
     def test_lost_linked_launch_is_recovered_from_this_threads_ledger(self):
         for delayed in (False, True):
@@ -826,6 +855,35 @@ class RecoveryChecks(Case):
         self.assertIn("Unverified activity", pending)
         self.assertIn("last report", pending)
         self.assertReport(agent.say("Check again"), Alpha="held report", Beta="last report")
+
+    def test_running_worker_recovers_after_unreadable_status(self):
+        agent = self.start()
+        agent.say(short_notice(self.settle("Alpha", "held report")))
+        self.fault("task_status", *["lost-before"] * 3)
+        self.assertIn("not settled", agent.say("Recheck"))
+        recovered = agent.say("Recheck")
+        self.assertIn("waiting. 1 of 2", recovered)
+        self.assertNotIn("not settled", recovered)
+        self.assertNotIn("not settled", agent.say("Recheck"))
+        self.assertEqual(len(self.sends()), 1)
+        self.assertReport(agent.say(short_notice(self.settle("Beta", "done"))), Alpha="held report", Beta="done")
+
+    def test_restart_during_status_read_preserves_only_real_completion_notices(self):
+        for completion in (False, True):
+            with self.subTest(completion=completion):
+                self.setUp()
+                agent = self.start()
+                agent.say(short_notice(self.settle("Alpha", "held report")))
+                with self.t3() as t3:
+                    beta = t3.launches("Beta")[0]["result"]
+                self.fault("task_status", "hang-before")
+                agent.begin(short_notice(beta) if completion else "Recheck")
+                self.wait_for_hang()
+                agent.kill()
+                resumed = Agent(self, "token-2")
+                self.assertEqual("not settled" in resumed.say("Recheck"), completion)
+                self.assertEqual("not settled" in resumed.say("Recheck"), completion)
+                self.assertReport(resumed.say(short_notice(self.settle("Beta", "done"))), Alpha="held report", Beta="done")
 
     def test_lead_can_reconcile_after_lag(self):
         agent = self.start()

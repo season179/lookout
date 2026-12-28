@@ -737,7 +737,7 @@ class Coordinator:
         for job in running:
             if restarted or requested or unmatched or job in named or job.get("noticed") or monitor_names(job, messages):
                 completion = any(" is blocked on a question." not in line and
-                                 (self.names(job, line) or self.unique_suffix(job, running, line)) for line in notices)
+                                 (self.names(job, line) or self.unique_suffix(job, state["jobs"], line)) for line in notices)
                 self.check(state, job, completed_notice=completion)
                 if (job.get("linked") and job["status"] == "running" and not job.get("question")
                         and any(" is blocked on a question." in line for line in notices)):
@@ -750,12 +750,15 @@ class Coordinator:
             return "The Lookout coordinator is switched off, so nothing was retried.\n\n" + report
         return report
 
-    @staticmethod
-    def unique_suffix(job, running, line):
+    @classmethod
+    def unique_suffix(cls, job, jobs, line):
         # A shortened linked title can still hint at which status to recheck.
         suffix = job["taskId"][-4:]
-        return (job["target"].get("environmentId") and "(\u2026%s)" % suffix in line
-                and sum(other["taskId"].endswith(suffix) for other in running) == 1)
+        if not job["target"].get("environmentId") or "(\u2026%s)" % suffix not in line:
+            return False
+        # T3 may replay a notice for a sibling that already finished.
+        return not any(other["taskId"].endswith(suffix) or cls.names(other, line)
+                       for other in jobs if other is not job and other.get("taskId"))
 
     @staticmethod
     def names(job, text):
@@ -779,7 +782,10 @@ class Coordinator:
         self.store.save(state)
 
     def check(self, state, job, completed_notice=False):
-        completed_notice = completed_notice or job.get("noticed", False)
+        # A failed or interrupted read needs another check, but only a completion
+        # notice makes a later "running" response insufficient.
+        if completed_notice:
+            job["completionNoticed"] = True
         job["noticed"] = True  # Kept until T3 gives a usable answer, so an interruption cannot drop a result.
         self.store.save(state)
         try:
@@ -788,7 +794,7 @@ class Coordinator:
             self.unsettled(state, job, "T3 did not return this worker's status. Check the worker before retrying.")
             self.store.save(state)
             return
-        self.absorb(state, job, result, completed_notice)
+        self.absorb(state, job, result)
 
     def unsettled(self, state, job, reason=None):
         job["noticed"] = True
@@ -799,13 +805,14 @@ class Coordinator:
         if reason:
             self.warn(state, job, "status-unread", reason + " Send this coordinator a status request to reconcile.")
 
-    def absorb(self, state, job, result, completed_notice=False):
+    def absorb(self, state, job, result):
         """Record one T3 status. Anything unclear stays open and alerts the lead."""
         status, child = result.get("status"), result.get("childThreadId")
         remote = self.linked(result)
         reported = result.get("remoteChild")
         known = job.get("linked")
         if (result.get("taskId") != job["taskId"] or job.get("childThreadId") and child != job["childThreadId"]
+                or job["target"].get("environmentId") and child is not None and not job.get("childThreadId")
                 or known and all(known) and remote != known
                 or isinstance(reported, dict) and reported.get("environmentId") is not None
                 and reported["environmentId"] != job["target"].get("environmentId")):
@@ -814,9 +821,8 @@ class Coordinator:
             return
         job.update(childThreadId=child, linked=remote, link=result.get("link") or job.get("link"))
         if status in TERMINAL and result.get("workState") == "result_available" and not result.get("hasPendingChildRuns"):
-            state["alerts"].pop(self.alert_key(state, job, "status-unread"), None)
-            job.pop("provisional", None)
-            job.update(status=status, review="pending", noticed=False, link=result.get("link") or job.get("link"))
+            self.status_confirmed(state, job)
+            job.update(status=status, review="pending", link=result.get("link") or job.get("link"))
             job.pop("detail", None)
             for key, field in (("summary", "summary"), ("later", "latestTerminalSummary")):
                 job[key] = result[field] if isinstance(result.get(field), str) and result[field].strip() else None
@@ -830,14 +836,20 @@ class Coordinator:
             job["question"] = bool(result.get("hasPendingQuestion"))
             if job["question"]:
                 self.questions(state, job)
-            if completed_notice and not approval and not result.get("hasPendingQuestion"):
+            if job.get("completionNoticed") and not approval and not job["question"]:
                 # A notice alone cannot prove that T3 is behind, or justify an alert.
                 self.unsettled(state, job)
             else:
-                job["noticed"] = False
+                self.status_confirmed(state, job)
         else:
             self.unsettled(state, job, "T3 reports an unclear status. This worker is not counted as finished.")
         self.store.save(state)
+
+    def status_confirmed(self, state, job):
+        job["noticed"] = False
+        job.pop("completionNoticed", None)
+        job.pop("provisional", None)
+        state["alerts"].pop(self.alert_key(state, job, "status-unread"), None)
 
     def questions(self, state, job, confirmed=True):
         """Use T3's pending request ids, never a request id quoted in worker text."""
