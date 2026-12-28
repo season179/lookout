@@ -62,7 +62,9 @@ class FakeT3:
             raise T3Error("capability_denied")
         return {"parentThreadId": None if remote else me, "inheritedProviderInstanceId": "lookout-coordinator",
                 "providers": [
-                    {"providerInstanceId": "codex", "canRunChildTask": True, "omittedModels": 2, "models": [{"id": "astra"}]},
+                    {"providerInstanceId": "codex", "driverKind": "codex", "canRunChildTask": True, "omittedModels": 2, "models": [{"id": "astra"}]},
+                    {"providerInstanceId": "claudeAgent", "driverKind": "claudeAgent", "canRunChildTask": True,
+                     "models": [{"id": "claude-opus-5-6"}]},
                     {"providerInstanceId": "claude", "canRunChildTask": True, "models": [{"id": "opus"}]},
                     {"providerInstanceId": "offline", "canRunChildTask": False, "models": [{"id": "x"}]},
                     {"providerInstanceId": "lookout-coordinator", "canRunChildTask": True, "models": [{"id": "default"}]}]}
@@ -491,6 +493,18 @@ class Alerts(Case):
 
 
 class Launches(Case):
+    def test_driver_passes_through_for_matching_local_and_linked_targets(self):
+        data = batch()
+        for item in data['jobs']:
+            item['target'] = dict(providerInstanceId='claudeAgent', driverKind='claudeAgent',
+                                  model='claude-opus-5-6', options={'effort': 'medium'})
+        data['jobs'][1]['target'].update(environmentId='wsl', projectId='playground')
+        agent = Agent(self, "token-1")
+        self.assertIn("waiting", agent.say(json.dumps(data)))
+        with self.t3() as t3:
+            self.assertEqual([t["args"]["target"] for t in t3.launches()],
+                             [item["target"] for item in data["jobs"]])
+
     def test_invalid_batches_start_nothing(self):
         good = json.dumps(batch())
         nested = batch()
@@ -508,7 +522,8 @@ class Launches(Case):
                              ("target", {"providerInstanceId": "claude", "model": "unlisted"}),
                              ("target", {"providerInstanceId": "Lookout-Coordinator", "model": "default", "environmentId": "wsl"}),
                              ("target", {"providerInstanceId": "lookout-coordinator", "model": "default", "environmentId": "wsl"}),
-                             ("target", {"providerInstanceId": "codex", "model": "astra", "driverKind": "codex"}),
+                             ("target", {"providerInstanceId": "codex", "model": "astra", "driverKind": "claudeAgent"}),
+                             ("target", {"providerInstanceId": "codex", "model": "astra", "driverKind": 42}),
                              ("target", {"providerInstanceId": "codex", "model": "astra", "projectId": "elsewhere"}),
                              ("target", {"providerInstanceId": "codex", "model": "astra", "environmentId": "unlinked"})):
             changes.append(json.dumps({"jobs": [job("Good"), job("Bad", **{field: value})]}))

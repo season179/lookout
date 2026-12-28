@@ -216,9 +216,9 @@ def validate(batch):
 
 def check_target(target, name, errors):
     if not check_keys(target, name, ("providerInstanceId", "model"),
-                      ("options", "environmentId", "projectId"), errors):
+                      ("options", "environmentId", "projectId", "driverKind"), errors):
         return
-    for key in ("providerInstanceId", "model", "environmentId", "projectId"):
+    for key in ("providerInstanceId", "model", "environmentId", "projectId", "driverKind"):
         if key in target:
             check_text(target[key], "%s.%s" % (name, key), 256, errors, True)
     provider = target.get("providerInstanceId")
@@ -538,6 +538,8 @@ class Coordinator:
                 errors.append("Job %d targets this coordinator. A coordinator cannot launch a coordinator" % number)
             elif provider is None:
                 errors.append("Job %d names a provider that T3 does not list there" % number)
+            elif "driverKind" in target and target["driverKind"] != provider.get("driverKind"):
+                errors.append("Job %d names a different driver from the selected provider" % number)
             elif provider.get("canRunChildTask") is False:
                 errors.append("Job %d names a provider that cannot run child tasks now" % number)
             elif (not provider.get("omittedModels") and provider.get("models")
