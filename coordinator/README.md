@@ -1,0 +1,21 @@
+# Lookout coordinator trial
+
+A lead can give one group of independent jobs to this local T3 provider. Each worker finishes in its own delegated thread. The coordinator collects the results and returns one report. Single jobs and dependent steps can still use ordinary delegation.
+
+## Trial setup
+
+Use a local ACP provider named `lookout-coordinator`, model `default`. Run Python 3 with `-EsB` and the absolute path to `provider.py`. Keep `decision.py` beside it. Turn on the trial only for leads. The existing worker monitor and menu app run independently.
+
+For each ready group of two to eight jobs the lead calls `delegate_task` once with the coordinator target, async mode, shared isolation and inherited permissions. The entire task is a JSON object with a `jobs` array. Each job needs a distinct title, a task and a target with both `providerInstanceId` and `model`. Each job retains its own role, model options and workspace isolation. Keep machine and project identifiers in the job target. Never send the same work through both routes.
+
+Use a fresh coordinator task for each group. A provider exit can leave a launch unconfirmed. Check the child links before retrying. A restart during early alert delivery may repeat that alert. Use T3's normal task cancellation to stop the group. Turning off the trial still allows accepted groups to finish.
+
+When one result arrives early, obvious problems go to the lead immediately. For other reports Drex Max v2.5 decides whether attention can wait. A missing key, an invalid response or low confidence triggers an alert. A hold changes the timing of delivery only. The original report is still part of the combined result. The lead remains responsible for acceptance, verification and decisions.
+
+The decision request uses the existing Lookout Keychain entry `local.t3-worker-monitor.nace` or `NACE_API_KEY`. The coordinator stores jobs and reports under `~/.local/state/lookout-coordinator/threads` to resume interrupted work. The `ENABLED` file in the parent directory admits new batches. Remove it and revert the trial's lead instructions to stop new work. Leave the provider registered for existing batches.
+
+## Evaluation
+
+Run `python3 measure.py --start ACTUAL_UTC_START` to compare the trial against the previous seven days. Use an ISO timestamp with a time zone. Report the number of matched groups, any lost or duplicate results, how often leads were interrupted, and time to the last delivered result. A quiet day or a different task mix can obscure regressions. Inspect the actual work before attributing a change to the coordinator.
+
+Run the offline checks from this directory with `python3 -B -m unittest discover`.
