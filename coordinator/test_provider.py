@@ -531,6 +531,28 @@ class Alerts(Case):
         with self.t3() as t3:
             self.assertEqual(len([r for r in t3.data["receipts"] if " send " in r]), 1)
 
+    def test_new_status_incidents_after_recovery_reach_the_lead(self):
+        agent = self.start()
+        agent.say(short_notice(self.settle("Alpha", "first")))
+        # T3 receives the first alert but loses the reply. Retrying this alert
+        # must reuse the ID, while a new incident needs its own receipt.
+        self.fault("t3_thread_send", "lost-after")
+        for _ in range(2):
+            self.fault("task_status", *["lost-before"] * 3)
+            self.assertIn("not settled", agent.say("Recheck"))
+            self.assertNotIn("not settled", agent.say("Recheck"))
+        with self.t3() as t3:
+            t3.launches("Beta")[0]["result"].update(status="paused")
+        self.assertNotIn("did not deliver", agent.say("Recheck"))
+        agent.say("Recheck")  # Same incident.
+        sends = self.sends()
+        self.assertEqual(len(sends), 4)
+        self.assertEqual(sends[0]["clientRequestId"], sends[1]["clientRequestId"])
+        self.assertEqual(sends[1]["message"], sends[2]["message"])
+        self.assertIn("unclear status", sends[3]["message"])
+        self.assertEqual(len({s["clientRequestId"] for s in sends}), 3)
+        self.assertReport(agent.say(short_notice(self.settle("Beta", "last"))), Alpha="first", Beta="last")
+
 
 class Launches(Case):
     def test_driver_passes_through_for_matching_local_and_linked_targets(self):
@@ -814,7 +836,9 @@ class RecoveryChecks(Case):
 
     def test_replayed_sibling_notice_with_matching_suffix_is_not_completion(self):
         agent = Agent(self, "token-1")
-        agent.say(self.remote_batch())
+        data = json.loads(self.remote_batch())
+        data["jobs"][0]["target"].update(environmentId="wsl", projectId="sandbox")
+        agent.say(json.dumps(data))
         alpha = self.settle("Alpha", "first")
         agent.say(short_notice(alpha))
         agent.kill()
@@ -826,6 +850,7 @@ class RecoveryChecks(Case):
         path.write_text(json.dumps(saved))
         resumed = Agent(self, "token-2")
         self.assertNotIn("not settled", resumed.say(notice(alpha)))
+        self.assertNotIn("not settled", resumed.say(notice(alpha).replace('"Alpha"', '"Al…"')))
         self.assertReport(resumed.say(short_notice(self.settle("Beta", "last"))), Alpha="first", Beta="last")
 
     def test_lost_linked_launch_is_recovered_from_this_threads_ledger(self):

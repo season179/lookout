@@ -898,8 +898,10 @@ class Coordinator:
             lines += ["", self.line(state, job), "Reason: " + reason]
             if output:
                 lines += self.quote(state, job, clip(output, 50000 // len(items)))
+        # Persist one delivery ID before the first send. Retries reuse it, but
+        # a new incident after recovery can reuse the key without replaying an old receipt.
         state["alerts"][key] = {"status": "queued", "message": "\n".join(lines),
-                                "id": "lookout-alert-" + digest(self.thread, state["mark"], key)[:40]}
+                                "id": "lookout-alert-" + secrets.token_hex(20)}
         self.store.save(state)
 
     def review(self, state):
