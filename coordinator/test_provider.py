@@ -80,7 +80,7 @@ class FakeT3:
         receipt = "%s delegate %s" % (token, args["clientRequestId"])  # Scoped to the credential, as in T3.
         if receipt in self.data["receipts"]:
             return self.data["tasks"][self.data["receipts"][receipt]]["result"]
-        command = "command%%3Amcp%%3A%s%%3A%s" % (token, args["clientRequestId"])
+        command = "command%%3Amcp%%3A%d%%3A%s" % (list(self.data["tokens"]).index(token), args["clientRequestId"])
         task, child = "node:delegated-task:" + command, "thread:delegated-task:" + command
         remote = args["target"].get("environmentId")
         result = {"taskId": task, "childThreadId": None if remote else child, "status": "starting", "summary": None,
@@ -157,7 +157,7 @@ root = Path(os.environ["STUB_DECISION"])
 def assess(summary):
     with (root / "assessed.jsonl").open("a") as f: f.write(json.dumps(summary) + "\\n")
     mode = (root / "decision").read_text()
-    print("a stray print must not reach the protocol")
+    print("a stray print must not reach the protocol", flush=True)
     if mode == "raise": raise RuntimeError("SECRET-IN-ERROR")
     if mode == "hang": time.sleep(30)
     if mode == "bad": return {"action": "maybe"}
@@ -174,8 +174,8 @@ p.main()
 '''
 
 
-def job(title, **extra):
-    return dict({"title": title, "task": "BRIEF for " + title, "role": "test", "isolation": "shared",
+def job(name, **extra):
+    return dict({"title": name, "task": "BRIEF for " + name, "role": "test", "isolation": "shared",
                  "target": {"providerInstanceId": "codex", "model": "astra", "options": {"effort": "high"}}}, **extra)
 
 
@@ -506,6 +506,8 @@ class Launches(Case):
                              ("target", {"providerInstanceId": "missing", "model": "x"}),
                              ("target", {"providerInstanceId": "offline", "model": "x"}),
                              ("target", {"providerInstanceId": "claude", "model": "unlisted"}),
+                             ("target", {"providerInstanceId": "Lookout-Coordinator", "model": "default", "environmentId": "wsl"}),
+                             ("target", {"providerInstanceId": "lookout-coordinator", "model": "default", "environmentId": "wsl"}),
                              ("target", {"providerInstanceId": "codex", "model": "astra", "driverKind": "codex"}),
                              ("target", {"providerInstanceId": "codex", "model": "astra", "projectId": "elsewhere"}),
                              ("target", {"providerInstanceId": "codex", "model": "astra", "environmentId": "unlinked"})):
@@ -728,7 +730,7 @@ class Histories(Case):
         def say(message):
             nonlocal agent
             for tool in ("delegate_task", "task_status", "t3_thread_send", "t3_thread_list"):
-                if rng.random() < 0.15:
+                if rng.random() < (0.5 if tool == "delegate_task" else 0.15):
                     t3.data["faults"][tool] = [None] * rng.randint(0, 3) + [rng.choice(
                         ("crash-before", "crash-after", "lost-before", "lost-after", "refuse:orchestration_error"))]
             try:
