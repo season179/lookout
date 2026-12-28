@@ -308,7 +308,7 @@ class Failures(Case):
 class Comparison(Case):
     def test_selection_is_per_dispatch_even_when_the_same_lead_switches_models(self):
         for run, model in [('one', 'astra'), ('two', 'neon'), ('three', 'opus')]:
-            self.t3.add(P + 'runs', run, self.lead, m.iso(T0),
+            self.t3.add(P + 'runs', run, self.lead, m.iso(T0 - 10),
                         json.dumps({'modelSelection': {'model': model}}))
         self.t3.coordinated(self.lead, 'one', T0 + 10, [10, 20])
         self.t3.direct(self.lead, 'two', T0 + 50, [10, 20])

@@ -155,7 +155,9 @@ class Window:
                 select json_extract(payload_json,'$.userMessageId') message, requested_at,
                        run_id, json_extract(payload_json,'$.modelSelection.model') model,
                        json_extract(payload_json,'$.startedAt') started
-                from {P}runs where thread_id=? and requested_at>=?''', (lead, iso(self.start))):
+                from {P}runs where thread_id=? and (requested_at>=? or run_id in (
+                    select run_id from {P}subagents where thread_id=? and started_at>=? and started_at<?))''',
+                                (lead, iso(self.start), lead, iso(self.start), iso(self.end))):
                 opened[r['message']] = when(r['started'] or r['requested_at'])
                 self.lead_model[lead, r['run_id']] = r['model'] or 'unknown'
             for r in db.execute(f'''

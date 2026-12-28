@@ -94,8 +94,9 @@ T3_SENDER = re.compile(r'\A\[T3 Code: the agent in T3 thread ("(?:[^"\\]|\\.)*")
                        r'(?: on linked environment ("(?:[^"\\]|\\.)*"))? sent this message, not the user\.\]\s*')
 T3_ROLE = re.compile(r"\AAct as the (?:%s) sub-agent for this task\.\s*" % "|".join(ROLES))
 T3_BLOCK = re.compile(r"\A<(?:runtime_info|pull_request_linking|external_\w+|t3_\w+)[\s>]")
-NOTICE = re.compile(r"\ADelegated tasks? (?:finished\.|\S)")
-QUESTION = re.compile(r"\ADelegated task .{1,600}? is blocked on a question\. Use t3_pending_request with (?=\{)")
+# T3 can put earlier context above a notice after a restart, so any line may start one.
+NOTICE = re.compile(r"^Delegated tasks? ", re.M)
+QUESTION = re.compile(r"^Delegated task .{1,600}? is blocked on a question\. Use t3_pending_request with (?=\{)", re.M)
 
 
 def read_prompt(blocks):
@@ -652,7 +653,7 @@ class Coordinator:
         texts = [message or "" for _, message in messages]
         lead, senders = state["lead"], [sender for sender, _ in messages]
         trusted = all(sender in (None, lead) for sender in senders)
-        notice = any(NOTICE.match(text) for text in texts)
+        notice = any(NOTICE.search(text) for text in texts)
         retry = False
         if trusted and not notice:
             try:
@@ -731,6 +732,7 @@ class Coordinator:
     def absorb(self, state, job, result):
         """Record one T3 status. Anything unclear stays open and alerts the lead."""
         status, child = result.get("status"), result.get("childThreadId")
+        state["alerts"].pop(self.alert_key(state, job, "status-unread"), None)
         if result.get("taskId") != job["taskId"] or child and child != (job.get("childThreadId") or child):
             self.warn(state, job, "mismatch", "T3 returned a status that belongs to different work.")
         elif status in TERMINAL and result.get("workState") == "result_available" and not result.get("hasPendingChildRuns"):
@@ -759,8 +761,7 @@ class Coordinator:
 
     def relay(self, state, sender, text, running):
         """Pass on a linked worker's question, and any message a worker sends to its parent."""
-        question = QUESTION.match(text)
-        if question:
+        for question in QUESTION.finditer(text):
             with contextlib.suppress(ValueError, KeyError, TypeError):
                 ids = json.JSONDecoder().raw_decode(text[question.end():])[0]
                 request = {key: str(ids[key]) for key in ("environmentId", "threadId", "requestId")}
@@ -846,12 +847,14 @@ class Coordinator:
             state["status"] = "running"
             self.review(state)
         else:
-            # The report carries every result, so queued alerts are no longer needed.
+            # The report carries every result. Only a worker's own message still needs delivery.
             if state["status"] != "complete":
                 self.store.log("complete", self.thread, len(state["jobs"]), "complete")
-            state.update(status="complete", alerts={})
+            state.update(status="complete", alerts={
+                key: alert for key, alert in state["alerts"].items() if ":message:" in key})
             for job in state["jobs"]:
                 job["review"] = "done"
+            self.flush(state)
         self.store.save(state)
         return self.report(state)
 
@@ -914,7 +917,7 @@ class Server:
         self.sessions, self.threads, self.writing = {}, [], threading.Lock()
 
     def emit(self, **message):
-        with self.writing:
+        with self.writing, contextlib.suppress(OSError):  # T3 can close the pipe during a turn.
             self.sink.write(json.dumps(dict(jsonrpc="2.0", **message)) + "\n")
             self.sink.flush()
 
