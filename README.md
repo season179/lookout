@@ -2,6 +2,8 @@
 
 Lookout watches T3 work, disk usage and worktrees waiting for Clove to remove them on this Mac. Two independent login jobs collect the reports. The worker job can also [send guidance in T3](worker-monitor/README.md#send-guidance-in-t3) when enabled. Neither job deletes files, interrupts work or answers prompts.
 
+The optional [investigation tools](investigation/README.md) help T3 agents choose evidence, rank candidate sources and check several questions at once. They run on demand and have a separate switch.
+
 ```sh
 lookout             # Worker signals, disk inventory and waiting worktrees
 lookout disk        # Disk report with guidance for each item
