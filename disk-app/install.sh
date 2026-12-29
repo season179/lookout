@@ -41,7 +41,12 @@ cleanup() {
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-./build.sh "$tmp/Lookout.app"
+# An archive from package.sh holds the built app in place of the sources.
+if [[ -d Lookout.app && ! -f main.swift ]]; then
+  cp -R Lookout.app "$tmp/Lookout.app"
+else
+  ./build.sh "$tmp/Lookout.app"
+fi
 new=$(signature "$tmp/Lookout.app")
 [[ -n "$new" ]] || fail 'Cannot read the signature of the new build.'
 

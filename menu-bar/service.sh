@@ -79,7 +79,12 @@ mkdir -p "$state" "${app%/*}" "${plist%/*}"
 chmod 700 "$state"
 tmp=$(mktemp -d "$state/build.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
-/usr/bin/swiftc -O -warnings-as-errors Status.swift main.swift -o "$tmp/lookout-menu"
+# An archive from package.sh holds the built program in place of the sources.
+if [[ -f lookout-menu && ! -f main.swift ]]; then
+  cp lookout-menu "$tmp/lookout-menu"
+else
+  /usr/bin/swiftc -O -warnings-as-errors Status.swift main.swift -o "$tmp/lookout-menu"
+fi
 chmod 700 "$tmp/lookout-menu"
 
 # Replace only a binary that this script installed, or one identical to this build.

@@ -52,7 +52,7 @@ impl Fixture {
     }
     fn control(&self, command: &str) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_lookout-control"))
-            .arg(command)
+            .args(command.split(' '))
             .env("HOME", self.home.path())
             .output()
             .unwrap();
@@ -100,12 +100,84 @@ impl Fixture {
     }
 }
 
+/// Everything under a home directory, sorted by path.
+fn tree(home: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![home.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let name = path.strip_prefix(home).unwrap();
+                found.push(name.to_str().unwrap().to_string());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn clean_home_needs_no_profiles() {
+    let home = tempdir().unwrap();
+    let state = ".local/state/lookout-investigation";
+    let binary = home.path().join(state).join("lookout-investigation");
+    let app = Fixture { home, binary };
+    let files = |names: &[&str]| {
+        let expected: Vec<_> = names.iter().map(|name| format!("{state}/{name}")).collect();
+        assert_eq!(tree(app.home.path()), expected);
+    };
+    assert_eq!(app.control("status"), "Disabled\n");
+    files(&[]);
+    app.control("install");
+    app.control("start");
+    assert_eq!(app.control("status"), "Enabled (tools only)\n");
+    files(&["ENABLED", "control.lock", "lookout-investigation"]);
+    let tools = app.cli("--tools", &Value::Null, 0);
+    assert_eq!(tools.as_array().unwrap().len(), 3);
+    let plan = app.cli("--plan", &json!({"question":"Why?","scope":"test"}), 0);
+    assert_eq!(plan["next_reads"][0], "failure_log");
+
+    for args in [
+        &["start", "--profiles"][..],
+        &["start", "--profile"],
+        &["start --profiles"],
+        &["status", "--profiles"],
+        &["start", "--profiles", "--profiles"],
+        &[],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_lookout-control"))
+            .args(args)
+            .env("HOME", app.home.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        let error = String::from_utf8(out.stderr).unwrap();
+        let reason = if args == ["start", "--profiles"] {
+            "Missing profile."
+        } else {
+            "Usage: lookout-control"
+        };
+        assert!(error.contains(reason), "{args:?}: {error}");
+        assert_eq!(app.control("status"), "Enabled (tools only)\n");
+    }
+
+    app.control("stop");
+    app.control("stop");
+    app.control("stop --profiles");
+    assert_eq!(app.control("status"), "Disabled\n");
+    assert_eq!(app.cli("--tools", &Value::Null, 0), json!([]));
+    files(&["control.lock", "lookout-investigation"]);
+}
+
 #[test]
 fn migration_and_switch_apply_to_an_open_server() {
     let app = Fixture::new();
     assert_eq!(app.cli("--tools", &Value::Null, 0), json!([]));
     app.call(&["--plan"], b"{}", None, 2);
-    app.control("start");
+    app.control("start --profiles");
     let legacy = PROFILES.map(|name| {
         let path = app.home.path().join(name);
         let rules = fs::read_to_string(&path).unwrap();
@@ -122,7 +194,7 @@ fn migration_and_switch_apply_to_an_open_server() {
         fs::write(&path, old).unwrap();
         rules
     });
-    app.control("start");
+    app.control("start --profiles");
     assert!(
         app.control("status")
             .contains("Enabled (3/3 lead profiles, 3/3 Drex profiles)")

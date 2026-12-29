@@ -11,7 +11,9 @@ mkdir "$out"
 trap 'rm -rf "$out"' EXIT
 mkdir -p "$out/Contents/MacOS"
 cp Info.plist "$out/Contents/Info.plist"
-swiftc -O -warnings-as-errors ./*.swift -o "$out/Contents/MacOS/Lookout"
+# package.sh sets an older macOS target. Without one, the app is built for this Mac.
+swiftc ${MACOSX_DEPLOYMENT_TARGET:+-target "arm64-apple-macos$MACOSX_DEPLOYMENT_TARGET"} \
+  -O -warnings-as-errors ./*.swift -o "$out/Contents/MacOS/Lookout"
 codesign --force --sign - "$out"
 codesign --verify --strict "$out"
 trap - EXIT

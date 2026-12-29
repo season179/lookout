@@ -15,7 +15,13 @@ usage() {
 }
 
 build_helper() {
-  swiftc -O -parse-as-library -warnings-as-errors Transport.swift Steering.swift -o "$1"
+  # An archive from package.sh holds the built helper in place of the sources.
+  if [[ -f lookout-steer && ! -f Steering.swift ]]; then
+    cp lookout-steer "$1"
+    chmod 700 "$1"
+  else
+    swiftc -O -parse-as-library -warnings-as-errors Transport.swift Steering.swift -o "$1"
+  fi
 }
 
 case ${1-} in
