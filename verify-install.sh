@@ -254,7 +254,7 @@ for part_label in "worker $worker t3-worker-monitor worker-monitor/service.sh" "
       folder) ln -sf "$HOME/else" "$saved" ;;
       dangling) ln -sf "$HOME/nowhere" "$saved" ;;
     esac
-    kept() { stat -f '%Sp %m %l %i %Y' "$saved"; shasum < "$saved" 2>/dev/null || true; ls "$HOME/else" "$HOME/nowhere" 2>/dev/null || true; cat "$HOME/else/target"; }
+    kept() { stat -f '%Sp %m %l %i %Y' "$saved"; { shasum < "$saved"; } 2>/dev/null || true; ls "$HOME/else" "$HOME/nowhere" 2>/dev/null || true; cat "$HOME/else/target"; }
     before=$(kept)
     touch "$HOME/broken-$label"
     check "$name: a failed start is reported" exits 1 setup $choice
