@@ -172,7 +172,30 @@ source_home no-desktop; touch "$HOME/no-desktop"
 blocked 'no desktop login' all 'Log in at the desktop'
 for label in $worker $disk; do
   source_home "unloaded-$label"; mkdir -p "$HOME/Library/LaunchAgents"; echo keep > "$HOME/Library/LaunchAgents/$label.plist"
-  blocked "an unloaded $label" all 'To resume it with its settings'
+  blocked "an unloaded $label" all "a job file exists at $HOME/Library/LaunchAgents/$label.plist"
+done
+# An unloaded menu job file is never replaced, even when its label and program match.
+for kind in unknown custom linked dangling; do
+  source_home "menu-$kind"
+  plist="$HOME/Library/LaunchAgents/$menu.plist"
+  mkdir -p "${plist%/*}"
+  file=$plist
+  if [[ $kind == linked || $kind == dangling ]]; then file="$HOME/target.plist"; ln -s "$file" "$plist"; fi
+  case $kind in
+    unknown) echo keep > "$file" ;;
+    custom|linked)
+      plutil -create xml1 "$file"
+      plutil -insert Label -string $menu "$file"
+      plutil -insert ProgramArguments -array "$file"
+      plutil -insert ProgramArguments.0 -string "$HOME/.local/bin/lookout-menu" "$file"
+      plutil -insert EnvironmentVariables -dictionary "$file"
+      plutil -insert EnvironmentVariables.CUSTOM -string mine "$file" ;;
+  esac
+  for choice in worker all; do
+    blocked "$choice with an unloaded $kind menu job file" $choice "a job file exists at $plist"
+    check "$choice with an unloaded $kind menu job file: nothing suggests loading it" refused grep bootstrap "$testroot/out"
+  done
+  check "disk with an unloaded $kind menu job file: it does not matter" setup --dry-run disk
 done
 source_home command; mkdir -p "$HOME/.local/bin"; echo mine > "$HOME/.local/bin/lookout"
 blocked 'another lookout command' all 'A different program exists'
@@ -204,6 +227,46 @@ check 'failed job: the earlier part stays' loaded $worker
 rm "$HOME/broken-$menu"
 check 'failed job: the same command finishes the install' setup all
 check 'failed job: all jobs are loaded' test "$(ls "$HOME/jobs" | wc -l)" -eq 3
+
+# A failed start keeps the settings that an earlier stop saved, and the same command can run again.
+for part_label in "worker $worker t3-worker-monitor worker-monitor/service.sh" "disk $disk lookout service.sh"; do
+  read -r choice label folder script <<< "$part_label"
+  source_home "first-$choice"
+  saved="$HOME/.local/state/$folder/disabled.plist" plist="$HOME/Library/LaunchAgents/$label.plist"
+  touch "$HOME/broken-$label"
+  check "first start of $choice fails: it is reported" exits 1 setup $choice
+  check "first start of $choice fails: no job file is left" absent "$plist"
+  check "first start of $choice fails: the new job file is saved" test "$(plutil -extract Label raw -o - "$saved")" = "$label"
+  rm "$HOME/broken-$label"
+  check "first start of $choice fails: a retry succeeds" setup $choice
+  for kind in file link folder dangling; do
+    source_home "saved-$choice-$kind"
+    saved="$HOME/.local/state/$folder/disabled.plist" plist="$HOME/Library/LaunchAgents/$label.plist"
+    name="$choice restart with a saved $kind"
+    check "$name: the first install succeeds" setup $choice
+    check "$name: a stop saves the job file" box "$HOME/src/$script" stop
+    check "$name: the saved file is the stopped job" test "$(plutil -extract Label raw -o - "$saved")" = "$label"
+    mkdir "$HOME/else"
+    echo mine > "$HOME/else/target"
+    case $kind in
+      file) plutil -insert EnvironmentVariables -json '{"CUSTOM":"mine"}' "$saved" ;;
+      link) ln -sf "$HOME/else/target" "$saved" ;;
+      folder) ln -sf "$HOME/else" "$saved" ;;
+      dangling) ln -sf "$HOME/nowhere" "$saved" ;;
+    esac
+    kept() { stat -f '%Sp %m %l %i %Y' "$saved"; shasum < "$saved" 2>/dev/null || true; ls "$HOME/else" "$HOME/nowhere" 2>/dev/null || true; cat "$HOME/else/target"; }
+    before=$(kept)
+    touch "$HOME/broken-$label"
+    check "$name: a failed start is reported" exits 1 setup $choice
+    check "$name: a failed start changes no saved settings" test "$(kept)" = "$before"
+    check "$name: a failed start leaves no job file" absent "$plist"
+    check "$name: a second failure is the same" exits 1 setup $choice
+    rm "$HOME/broken-$label"
+    check "$name: a retry succeeds" setup $choice
+    check "$name: the job is loaded" loaded "$label"
+    check "$name: the retry changes no saved settings" test "$(kept)" = "$before"
+  done
+done
 
 source_home archive
 pack() { box "$HOME/src/package.sh" "$@"; }

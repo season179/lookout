@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 const BINARY: &str = "lookout-investigation";
 /// Content of the switch after a plain start. Profile starts, including older releases, leave it empty.
 const TOOLS_ONLY: &[u8] = b"tools only\n";
+/// Exact content of the record of a profile start. Any other file at that path belongs to the user.
+const RECORD: &[u8] = b"lookout-control edited the lead profiles\n";
 const COMMANDS: [&str; 5] = [
     "install",
     "start",
@@ -98,8 +100,29 @@ fn status(root: &Path, home: &Path) -> String {
 /// Whether a profile start may have left rules to clean up. Older releases recorded only an empty switch.
 /// Without this evidence, status and a plain stop never open a profile.
 fn managed(root: &Path) -> bool {
-    root.join("PROFILES").symlink_metadata().is_ok()
+    recorded(&root.join("PROFILES"))
         || existing(&root.join("ENABLED")).is_ok_and(|mode| mode.is_some_and(|m| m.is_empty()))
+}
+
+fn recorded(record: &Path) -> bool {
+    existing(record).is_ok_and(|data| data.as_deref() == Some(RECORD))
+}
+
+/// Creates the record, or refuses to replace a file that this tool did not write.
+fn claim(record: &Path, write: Writer) -> Result<(), String> {
+    match existing(record)? {
+        None => write(record, None, RECORD),
+        Some(data) if data == RECORD => Ok(()),
+        Some(_) => Err(at(record, "Unrecognized file left untouched.")),
+    }
+}
+
+fn release(record: &Path) -> Result<(), String> {
+    if recorded(record) {
+        remove(record)
+    } else {
+        Ok(())
+    }
 }
 
 fn control(
@@ -190,7 +213,7 @@ fn start_profiles(
     let switch = existing(live)?;
     // Recorded before the first edit, so an interrupted start can still be cleaned up.
     let record = root.join("PROFILES");
-    write(&record, existing(&record)?.as_deref(), b"")?;
+    claim(&record, write)?;
     let mut applied = Vec::new();
     let result = edits
         .iter()
@@ -212,7 +235,7 @@ fn start_profiles(
         errors.extend(write(path, Some(after), before).err());
     }
     if errors.is_empty() && !edits.iter().any(|(_, before, _)| has_rules(before)) {
-        errors.extend(remove(&record).err());
+        errors.extend(release(&record).err());
     }
     if errors.is_empty() {
         return Err(original);
@@ -236,8 +259,7 @@ fn stop(
     let managed = managed(root);
     if managed {
         // Removing the switch also removes the only evidence from an older release.
-        let kept = existing(&record).and_then(|prior| write(&record, prior.as_deref(), b""));
-        errors.extend(kept.err());
+        errors.extend(claim(&record, write).err());
     }
     remove(live)?;
     if !managed && !all {
@@ -252,7 +274,7 @@ fn stop(
     };
     errors.extend(profiles.iter().filter_map(|p| clean(p).err()));
     if errors.is_empty() {
-        return remove(&record);
+        return release(&record);
     }
     Err(format!("Disabled. {}", errors.join(" / ")))
 }
@@ -778,6 +800,88 @@ mod tests {
             f.read(),
             [ORIGINAL.to_vec(), ORIGINAL.to_vec(), on(ORIGINAL)]
         );
+    }
+
+    /// Puts something other than a valid record at the path and returns a check that it is unchanged.
+    fn foreign_record(f: &Fixture, kind: usize) -> impl Fn() + use<> {
+        let record = f.root.join("PROFILES");
+        let target = f.home.join("release/record");
+        let truncated = &RECORD[..RECORD.len() - 1];
+        let data = [b"my notes\n", b"".as_slice(), truncated, RECORD, b""][kind].to_vec();
+        match kind {
+            // A link to valid content is still not a record.
+            3 => {
+                fs::write(&target, &data).unwrap();
+                symlink(&target, &record).unwrap();
+            }
+            4 => fs::create_dir(&record).unwrap(),
+            _ => fs::write(&record, &data).unwrap(),
+        }
+        move || match kind {
+            3 => {
+                assert_eq!(fs::read_link(&record).unwrap(), target);
+                assert_eq!(fs::read(&target).unwrap(), data);
+            }
+            4 => assert!(record.symlink_metadata().unwrap().is_dir()),
+            _ => assert_eq!(fs::read(&record).unwrap(), data, "kind {kind}"),
+        }
+    }
+
+    #[test]
+    fn a_foreign_record_is_not_an_opt_in() {
+        for kind in 0..5 {
+            let f = Fixture::installed();
+            let assert_untouched = foreign_record(&f, kind);
+            for path in &f.profiles {
+                fs::write(path, on(ORIGINAL)).unwrap();
+            }
+            let rules = [on(ORIGINAL), on(ORIGINAL), on(ORIGINAL)];
+            for (before, report) in [("stop", "Disabled"), ("start", "Enabled (tools only)")] {
+                f.run(before).unwrap();
+                assert_eq!(status(&f.root, &f.home), report);
+                // Opting in is refused and leaves the switch as it was.
+                let error = f.run("start --profiles").unwrap_err();
+                assert!(error.contains("PROFILES: "), "{error}");
+                assert_eq!(status(&f.root, &f.home), report);
+                assert_eq!(f.read(), rules);
+                assert_untouched();
+            }
+            f.run("stop").unwrap();
+            assert_eq!(status(&f.root, &f.home), "Disabled");
+            assert_eq!(f.read(), rules);
+            assert_untouched();
+
+            for path in &f.profiles {
+                fs::write(path, ORIGINAL).unwrap();
+            }
+            f.run("start --profiles").unwrap_err();
+            assert!(!f.enabled());
+            assert_eq!(f.read(), [ORIGINAL; 3]);
+
+            for path in &f.profiles {
+                fs::write(path, on(ORIGINAL)).unwrap();
+            }
+            f.run("stop --profiles").unwrap();
+            assert_eq!(f.read(), [ORIGINAL; 3]);
+            assert_untouched();
+        }
+    }
+
+    #[test]
+    fn an_older_enabled_install_stops_despite_a_foreign_record() {
+        for kind in 0..5 {
+            let f = Fixture::installed();
+            f.run("start --profiles").unwrap();
+            fs::remove_file(f.root.join("PROFILES")).unwrap();
+            let assert_untouched = foreign_record(&f, kind);
+            assert!(status(&f.root, &f.home).starts_with("Enabled (3/3"));
+            let error = f.run("stop").unwrap_err();
+            assert!(error.starts_with("Disabled. "), "{error}");
+            assert!(error.contains("PROFILES: "), "{error}");
+            assert!(!f.enabled());
+            assert_eq!(f.read(), [ORIGINAL; 3]);
+            assert_untouched();
+        }
     }
 
     #[test]

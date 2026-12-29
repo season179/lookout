@@ -58,9 +58,9 @@ wanted() { # wanted LABEL NAME
     113) ;;
     *) problem "macOS cannot report the state of $1 (launchctl error $code)." ;;
   esac
-  # The menu script can start its own unloaded job. The other two refuse any existing file.
-  if [[ $1 != local.lookout.menu ]] && exists "$plist"; then
-    problem "$2 has a job file but is not running. To resume it with its settings, run: launchctl bootstrap $domain \"$plist\""
+  # The file can hold custom settings or belong to another program, even if its label matches.
+  if exists "$plist"; then
+    problem "$2 is not running, but a job file exists at $plist. Setup leaves it unchanged because it may hold your settings or belong to another program. Check the file. If you do not need it, move it aside: mv -i \"$plist\" \"$plist.old\""
   fi
   echo "$2: will be installed."
 }

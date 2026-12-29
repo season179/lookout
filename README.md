@@ -2,69 +2,62 @@
 
 Lookout is a local Mac monitor for [T3 Code](worker-monitor/README.md) workers and standalone disk usage.
 
-- **Local T3 worker monitoring**: checks active T3 Code threads and subagents every 15 seconds using local rules, showing status in a menu bar icon and CLI so stalled, looping, or approval-blocked runs surface early.
-- **Standalone disk monitoring**: watches macOS Data volume free space, sudden drops, and developer cache growth every 5 minutes—with macOS notifications, saved alert reports, and optional Clove worktree cleanup—without requiring T3 Code or any model.
+The worker job checks active T3 Code threads and subagents every 15 seconds using local rules. It surfaces stalled, looping, or approval-blocked runs in a menu bar icon and status output.
 
-Lookout is an open-source preview and an independent project. It is not affiliated with T3 Code, Anomaly (Blood), Nace (Drex), Clove, or OrbStack.
+The disk job runs on its own without T3 Code or any model. It watches macOS Data volume free space, sudden drops, developer cache growth, and stalled Clove worktree removals every 5 minutes, with macOS notifications and saved alert reports.
 
-Two independent per-user login jobs collect local reports. Neither job deletes files, kills processes, unmounts volumes, interrupts work, or answers prompts. Optional [T3 guidance](worker-monitor/README.md#send-guidance-in-t3), external decision models, and the separate source-only [investigation tools](investigation/README.md) (available in a source checkout, not included in a monitor-only archive from `package.sh`) stay off unless you explicitly enable them.
+Lookout is an open-source preview and an independent project. It is not affiliated with T3 Code, Anomaly (Blood), Nace (Drex), Clove, or OrbStack. Neither background job deletes files, kills processes, unmounts volumes, interrupts work, or answers prompts. Optional [T3 guidance](worker-monitor/README.md#send-guidance-in-t3), decision models, and the separate [investigation tools](investigation/README.md) stay off unless you enable them.
 
 ## Quick start
 
-Run a dry run first to check this Mac and see what will be installed without changing anything, then install the parts you want:
+Run a dry run first to check this Mac without changing anything, then install the local worker monitor and menu bar icon.
 
 ```sh
-# Local T3 worker monitor + menu bar icon
 ./install.sh --dry-run worker
 ./install.sh worker
-
-# Standalone disk monitoring: Lookout.app (prompts for notifications) + lookout CLI + disk job
-./install.sh --dry-run disk
-./install.sh disk
-
-# Both worker monitoring and disk monitoring
-./install.sh --dry-run all
-./install.sh all
 ```
 
-- `worker` builds and starts the local rules-only T3 worker monitor (`local.t3-worker-monitor`) and the menu bar icon (`local.lookout.menu`). Worker-only installs do not need the standalone `lookout` CLI: inspect status from the menu bar icon, `./worker-monitor/service.sh status`, or `~/.local/bin/t3-worker-monitor --status`.
-- `disk` installs `~/Applications/Lookout.app` (and opens it so you can allow macOS notifications), installs `~/.local/bin/lookout` and `~/.local/bin/lookout-disk`, and starts the 5-minute disk job (`local.lookout.disk`). It works on its own without T3 Code.
-- `all` installs both.
+Replace `worker` with `disk` or `all` to install standalone disk monitoring or both.
 
-`install.sh` is intended for fresh installs and for adding components that are not yet loaded. Any job that is already loaded keeps its current version and settings. Before installing, `install.sh` checks for conflicting binaries or unloaded job files and exits without changes if anything needs attention.
+| Choice | What it installs | How to inspect |
+| --- | --- | --- |
+| `worker` | Local rules-only worker monitor (`local.t3-worker-monitor`) and menu bar icon (`local.lookout.menu`) | Menu bar icon, `./worker-monitor/service.sh status`, or `~/.local/bin/t3-worker-monitor --status` (no `lookout` CLI needed) |
+| `disk` | `~/Applications/Lookout.app` (opens to ask for notification permission), `~/.local/bin/lookout`, `~/.local/bin/lookout-disk`, and the disk job (`local.lookout.disk`) | `lookout` / `lookout disk` / `lookout alerts` (or `~/.local/bin/lookout`) and `Lookout.app` |
+| `all` | Both `worker` and `disk` | Menu bar icon, `lookout` CLI, and `Lookout.app` |
 
-Keep this checkout folder so you can check status or stop individual parts with their existing service scripts:
+Fresh installs start with local rules only, no network calls, and no T3 guidance. Any job that is already loaded keeps its current version and settings, including any model or `--steer` configuration you previously set. In a source checkout, `--dry-run` checks prerequisites and job state, while comparing existing installed monitor binaries against the newly compiled output happens after the build step.
+
+Keep this folder so you can stop or inspect any part with its service script. Stopping one job leaves the others running.
 
 ```sh
-./worker-monitor/service.sh stop   # Stop the T3 worker job
-./menu-bar/service.sh stop         # Stop the menu bar icon
-./service.sh stop                  # Stop the disk job
+./worker-monitor/service.sh stop
+./menu-bar/service.sh stop
+./service.sh stop
 ```
 
-Stopping one job leaves the others running. Replace `stop` with `status` to inspect any job. If `~/.local/bin` is not in your `PATH`, run `~/.local/bin/lookout`.
+Replace `stop` with `status` to inspect a job.
 
 ## Prerequisites
 
-- **Apple silicon Mac running macOS 15 or later**, logged into a desktop session (Lookout runs as per-user LaunchAgents).
-- **Blood 0.0.23** to build the worker and disk monitors—available from the [Blood releases](https://github.com/anomalyco/blood/releases) page.
-- **Xcode command line tools** (`xcode-select --install`) to build the Swift apps: the menu bar icon, `Lookout.app`, and the optional T3 guidance helper (`lookout-steer`). Running the standalone `./monitor` CLI in `worker-monitor/` does not require Swift.
-- **No Rust required for the monitors**: a current Rust toolchain is needed only if you build the optional [investigation tools](investigation/README.md) from a source checkout (not included in monitor-only `package.sh` archives).
-- **T3 Code 0.1.17 (for worker monitoring only)**: the worker monitor reads `~/.t3/userdata/statev2.sqlite` in safe read-only mode (including committed WAL data) and depends on T3 Code's private internal projection schema, verified against T3 Code 0.1.17. Recheck after T3 updates. Disk monitoring runs standalone without T3 Code.
-- **Optional integrations** (neither is required):
-  - **OrbStack**: when `~/.orbstack/run/docker.sock` is present, disk scans include Docker build cache in the inventory, compare Docker images, build cache, volumes, and running containers across sudden drops, and inspect running containers during worktree cleanup checks.
-  - **Clove**: when `~/.clove` and a Homebrew Clove binary (`/opt/homebrew/bin/clove` or `/usr/local/bin/clove`) are present, disk inventory measures Clove storage (with writes and network blocked) and the 5-minute disk job tracks worktrees waiting for Clove removal.
+Lookout targets an Apple silicon Mac running macOS 15 or later, logged into a desktop session for per-user LaunchAgents.
+
+- **Blood 0.0.23** builds the worker and disk monitors. Download it from the [Blood releases](https://github.com/anomalyco/blood/releases) page.
+- **Xcode command line tools** (`xcode-select --install`) build the Swift apps—the menu bar icon, `Lookout.app`, and the optional T3 guidance helper (`lookout-steer`). Running `./monitor` manually in `worker-monitor/` does not need Swift.
+- **No Rust for the monitors.** A current Rust toolchain is needed only if you build the optional [investigation tools](investigation/README.md) from a source checkout.
+- **T3 Code 0.1.17 (worker monitoring only).** The worker monitor reads `~/.t3/userdata/statev2.sqlite` in safe read-only mode, including committed WAL data. It relies on T3 Code's private internal projection schema, verified against 0.1.17, so recheck after T3 updates. Disk monitoring works without T3 Code.
+- **Optional OrbStack and Clove.** Neither is required. When `~/.orbstack/run/docker.sock` exists, disk scans track Docker build cache, compare Docker growth on drops, and inspect running containers for stalled worktree removals. When `~/.clove` and a Homebrew Clove binary (`/opt/homebrew/bin/clove` or `/usr/local/bin/clove`) exist, disk inventory measures Clove storage with writes and network blocked, and the disk job tracks worktrees waiting for Clove removal.
 
 ## Local data, models, and T3 guidance
 
-- **Local by default**: installing `worker`, `disk`, or `all` makes no network requests, calls no hosted models, and requires no Full Disk Access.
-- **Where Lookout writes**: private (`0700`) state directories under `~/.local/state/` (`t3-worker-monitor`, `lookout`, `lookout-menu`, `lookout-app`, plus `lookout-investigation` if installed), binaries under `~/.local/bin/`, `~/Applications/Lookout.app`, and per-user LaunchAgents in `~/Library/LaunchAgents/`.
-- **Data boundaries**: worker reports omit prompts, briefs, excerpts, commands, and command output, and redact credential-like patterns before any optional model call. Disk drop new-file scans read file attributes only, never file contents, and skip private user folders.
-- **When Drex or custom models are used**: only if you explicitly start the worker monitor with `drex` (configured via `NACE_API_KEY` or macOS Keychain service `local.t3-worker-monitor.nace`) or a custom adapter script—see [Choose a decision model](worker-monitor/README.md#choose-a-decision-model)—or when you enable and run the optional [investigation tools](investigation/README.md) from a source checkout.
-- **When T3 guidance is sent**: only if you explicitly sign in with `./worker-monitor/service.sh login` and start the worker job with `--steer`—see [Send guidance in T3](worker-monitor/README.md#send-guidance-in-t3). Manual scans and replays never send messages.
+Fresh installs run locally with no network requests, no hosted models, and no Full Disk Access. Lookout writes private (`0700`) state under `~/.local/state/` (`t3-worker-monitor`, `lookout`, `lookout-menu`, `lookout-app`, plus `lookout-investigation` if installed), binaries under `~/.local/bin/`, `~/Applications/Lookout.app`, and LaunchAgents in `~/Library/LaunchAgents/`.
+
+Worker reports omit prompts, briefs, excerpts, commands, and output. Before an optional model call, Lookout filters common credential patterns, though it cannot guarantee total redaction of every secret format. Disk drop new-file scans read file attributes only, never contents, and skip private user folders.
+
+Drex or a custom model runs only if you explicitly start the worker monitor with `drex` (using `NACE_API_KEY` or Keychain service `local.t3-worker-monitor.nace`) or a custom adapter—see [Choose a decision model](worker-monitor/README.md#choose-a-decision-model)—or when you enable and run the optional [investigation tools](investigation/README.md). T3 guidance is sent only after you sign in with `./worker-monitor/service.sh login` and start the worker job with `--steer`—see [Send guidance in T3](worker-monitor/README.md#send-guidance-in-t3). Manual scans and replays never send messages.
 
 ## CLI commands
 
-The `lookout` command is installed by `./install.sh disk` or `./install.sh all` (into `~/.local/bin/lookout`). If you only installed `worker`, use the menu bar icon, `./worker-monitor/service.sh status`, or `~/.local/bin/t3-worker-monitor --status` instead—no `lookout` CLI is required.
+`./install.sh disk` and `./install.sh all` install `~/.local/bin/lookout`. Worker-only installs do not need it and can use the menu bar icon, `./worker-monitor/service.sh status`, or `~/.local/bin/t3-worker-monitor --status`.
 
 ```sh
 lookout             # Worker signals, disk inventory and waiting worktrees
@@ -145,7 +138,7 @@ Sizes are leads for manual review. APFS can share blocks and Docker can retain s
 
 The disk job stores the latest report and bounded event history together under `~/.local/state/lookout/latest.json`. A nonblocking lock excludes overlapping writes, and a failed capacity check leaves the last report in place. If the file is damaged, stop the disk job, preserve the damaged file under another name, and start the job for a fresh baseline.
 
-> **Rolling back to an older disk monitor:** stop the disk job (`./service.sh stop`), then preserve and move `~/.local/state/lookout/latest.json` aside (for example, `mv ~/.local/state/lookout/latest.json ~/.local/state/lookout/latest.json.bak`) before starting the older build. Older builds use fixed 200 GB / 100 GB thresholds and may reject reports saved with scaled pressure levels.
+> **Rolling back to an older disk monitor:** stop the disk job (`./service.sh stop`), then preserve and move `~/.local/state/lookout/latest.json` to a unique path without overwriting an earlier backup (for example, `mv -i ~/.local/state/lookout/latest.json ~/.local/state/lookout/latest.json.before-rollback`) before starting the older build. Older builds use fixed 200 GB / 100 GB thresholds and may reject reports saved with scaled pressure levels.
 
 ## Worktree cleanup
 
@@ -168,7 +161,7 @@ Current incidents and log position live in `~/.local/state/lookout/cleanup.json`
 
 ## Services, upgrades, and packaging
 
-The [worker monitor guide](worker-monitor/README.md) covers the independent 15-second T3 job, local rules, optional `--steer` guidance, and optional decision models. In a source checkout, the [investigation guide](investigation/README.md) covers the optional source-only Rust tools (omitted from monitor-only `package.sh` archives).
+The [worker monitor guide](worker-monitor/README.md) covers the independent 15-second T3 job, local rules, optional `--steer` guidance, and optional decision models. The [investigation guide](investigation/README.md) covers the optional source-only Rust tools.
 
 ### Managing and upgrading installed parts
 
@@ -193,7 +186,7 @@ To bundle the Mac monitors, menu bar app, `Lookout.app`, `lookout-steer` helper,
 - Requires an Apple silicon Mac with Blood 0.0.23 and the Xcode command line tools; targets macOS 15.0+.
 - Installs and uploads nothing.
 - Binaries are ad-hoc signed and **not notarized**.
-- Contains no Rust code or binaries (the optional investigation tools remain source-only).
+- Includes `investigation/README.md` for reference, but contains no Rust code or investigation binaries (the tools themselves stay source-only).
 
 ### Verification
 
@@ -202,10 +195,13 @@ With Blood 0.0.23, the Xcode command line tools, and standard macOS tools instal
 ```sh
 (cd disk-monitor && blood test && blood check && blood lint && blood build -o lookout-disk && ./verify.sh)
 ./check-service.sh
+./verify-install.sh
 ./disk-app/verify.sh
 ./menu-bar/verify.sh
 (cd worker-monitor && blood test && blood check && blood lint && blood build -o monitor && ./verify.sh && ./verify-guidance.sh && ./verify-steering.sh && ./verify-service.sh)
 ```
+
+For the optional Rust investigation suite, see [investigation/README.md#verification](investigation/README.md#verification).
 
 ## License and third-party notices
 

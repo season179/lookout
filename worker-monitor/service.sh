@@ -99,6 +99,10 @@ plutil -lint "$tmp"
 mv "$tmp" "$plist"
 trap - EXIT
 if ! launchctl bootstrap "$domain" "$plist"; then
-  mv "$plist" "$state/disabled.plist"
+  # Settings saved by an earlier stop stay as they are. ln never replaces a file, and -h never follows a link.
+  saved="$state/disabled.plist"
+  if [[ ! -e "$saved" && ! -L "$saved" ]]; then ln -h "$plist" "$saved" || true; fi
+  rm -f "$plist"
+  echo 'macOS did not start the job. Run the same command to try again.' >&2
   exit 1
 fi
