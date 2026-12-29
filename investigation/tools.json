@@ -1,0 +1,316 @@
+[
+  {
+    "name": "lookout_investigate",
+    "description": "Plan the next independent evidence reads for failed tests, CI, merge or release blockers, or choose among other supplied read-only sources. Returns up to three IDs. Use your normal authorized tools to fetch them. Verify all gaps and follow up as needed. No commands run.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2400,
+          "description": "What failed and why? Include the target PR, run or test."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "test",
+            "ci",
+            "merge",
+            "release",
+            "custom"
+          ],
+          "description": "Defaults to ci. Use custom for your own read-only choices."
+        },
+        "observations": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "Actual evidence already read, by catalog ID. Include prior reads on each call.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 6000
+              }
+            },
+            "required": [
+              "id",
+              "text"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "choices": {
+          "type": "array",
+          "maxItems": 64,
+          "description": "Additional available read-only sources. Repeat the same list on follow-ups.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+              },
+              "description": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              },
+              "requires": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                },
+                "maxItems": 64,
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "id",
+              "description"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "maxItems": 64,
+          "uniqueItems": true,
+          "description": "Additional essential evidence IDs."
+        },
+        "unavailable": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{0,63}$"
+          },
+          "maxItems": 64,
+          "uniqueItems": true,
+          "description": "IDs that could not be read. They remain missing."
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "drex_decide",
+    "description": "Get typed judgments about supplied state from Drex. noul gives the probability of yes, choice picks one label and score rates against ordered levels. Advisory only: it cannot fetch facts, authorize or act. method 'unavailable' means no opinion, so decide yourself.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "state": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32000
+            },
+            {
+              "type": "object",
+              "minProperties": 1
+            }
+          ],
+          "description": "Evidence up to 32000 characters. Objects count after JSON encoding."
+        },
+        "questions": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 16,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "noul"
+                    ]
+                  },
+                  "instructions": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000
+                  },
+                  "criteria": {
+                    "type": "object",
+                    "properties": {
+                      "true": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 600
+                      },
+                      "false": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 600
+                      }
+                    },
+                    "required": [
+                      "true",
+                      "false"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "required": [
+                  "type",
+                  "instructions"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "choice"
+                    ]
+                  },
+                  "instructions": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000
+                  },
+                  "criteria": {
+                    "type": "object",
+                    "minProperties": 2,
+                    "maxProperties": 16,
+                    "propertyNames": {
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+                    },
+                    "additionalProperties": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 600
+                    }
+                  }
+                },
+                "required": [
+                  "type",
+                  "instructions",
+                  "criteria"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "score"
+                    ]
+                  },
+                  "instructions": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000
+                  },
+                  "criteria": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 600
+                    },
+                    "minItems": 2,
+                    "maxItems": 10,
+                    "uniqueItems": true,
+                    "description": "Levels in order. The first is 0."
+                  }
+                },
+                "required": [
+                  "type",
+                  "instructions",
+                  "criteria"
+                ],
+                "additionalProperties": false
+              }
+            ]
+          },
+          "description": "Independent questions by ID, answered in one request."
+        }
+      },
+      "required": [
+        "state",
+        "questions"
+      ],
+      "additionalProperties": false,
+      "description": "The complete request including JSON escaping is limited to 48000 characters."
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  },
+  {
+    "name": "drex_rank",
+    "description": "Rank supplied candidates by relevance to a question with Drex. Returns every ID with its probability, highest first. Advisory only. method 'unavailable' means no ranking.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "candidates": {
+          "type": "object",
+          "minProperties": 2,
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 600
+          },
+          "description": "Text to compare, by ID."
+        },
+        "context": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000,
+          "description": "Background that affects relevance."
+        }
+      },
+      "required": [
+        "question",
+        "candidates"
+      ],
+      "additionalProperties": false,
+      "description": "The complete request including JSON escaping is limited to 48000 characters."
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "openWorldHint": true
+    }
+  }
+]
