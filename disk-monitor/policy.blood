@@ -12,6 +12,7 @@ priv struct Item {
 priv struct Input {
     now: u64
     free: u64
+    total: Option<u64>
     items: Vec<Item>
 }
 
@@ -29,6 +30,8 @@ priv struct Reading {
 priv struct Report {
     now: u64
     free: u64
+    /// Volume size. Reports from older versions have none.
+    total: Option<u64>
     level: str
     scan: bool
     spike: bool
@@ -37,14 +40,31 @@ priv struct Report {
     items: Vec<Reading>
 }
 
-priv fn pressure(free: u64) -> str {
-    if free < 100000000000 { return "critical" }
-    if free < 200000000000 { return "warning" }
+/// Free space below these many bytes is low.
+@derive(Copy)
+priv struct Limits {
+    warning: u64
+    critical: u64
+}
+
+/// 10% and 5% of the volume, at most 200 GB and 100 GB. A size that is absent, zero or smaller
+/// than the free space is unknown and gets the full limits.
+priv fn limits(free: u64, total: Option<u64>) -> Limits {
+    let full = Limits { warning: 200000000000, critical: 100000000000 }
+    let .Some(size) = total else { return full }
+    if size == 0 || size < free { return full }
+    Limits { warning: std.num.min(full.warning, size / 10), critical: std.num.min(full.critical, size / 20) }
+}
+
+priv fn pressure(free: u64, total: Option<u64>) -> str {
+    let limit = limits(free, total)
+    if free < limit.critical { return "critical" }
+    if free < limit.warning { return "warning" }
     "ok"
 }
 
-priv fn plan(now: u64, free: u64, prev: Option<Report>) -> Report {
-    let level = pressure(free)
+priv fn plan(now: u64, free: u64, total: Option<u64>, prev: Option<Report>) -> Report {
+    let level = pressure(free, total)
     let scan = true
     let spike = false
     let alerts: Vec<str> = []
@@ -62,10 +82,13 @@ priv fn plan(now: u64, free: u64, prev: Option<Report>) -> Report {
         }
     }
     if entering {
-        let limit: u64 = if level == "critical" { 100 } else { 200 }
-        alerts.push("Less than $limit GB free.")
+        let limit = limits(free, total)
+        let bytes = if level == "critical" { limit.critical } else { limit.warning }
+        // Rounded up, so that the text is always true.
+        let gb = (bytes + 999999999) / 1000000000
+        alerts.push("Less than $gb GB free.")
     }
-    Report { now: now, free: free, level: level, scan: scan, spike: spike, scanned: scanned, alerts: alerts, items: items }
+    Report { now: now, free: free, total: total, level: level, scan: scan, spike: spike, scanned: scanned, alerts: alerts, items: items }
 }
 
 priv fn measure(item: Item, now: u64, prev: Option<Report>) -> Reading {
@@ -93,23 +116,23 @@ priv fn finish(mut report: Report, items: Vec<Item>, prev: Option<Report>) {
 }
 
 test "clock rollback resets baselines and overflow cannot trigger fake growth" {
-    let p = plan(1000, std.u64.MAX, .None)
-    let r = plan(900, 0, .Some(p.clone()))
+    let p = plan(1000, std.u64.MAX, .None, .None)
+    let r = plan(900, 0, .None, .Some(p.clone()))
     assert r.scan && !r.spike && r.scanned == 900
-    let still_low = plan(899, 0, .Some(r))
+    let still_low = plan(899, 0, .None, .Some(r))
     assert still_low.alerts.is_empty() && !still_low.spike
-    let q = plan(1001, std.u64.MAX, .Some(p))
+    let q = plan(1001, std.u64.MAX, .None, .Some(p))
     assert !q.scan && !q.spike
 }
 
 test "pressure transitions and daily baseline" {
-    let p = plan(100, 200000000000, .None)
+    let p = plan(100, 200000000000, .None, .None)
     assert p.level == "ok" && p.scan && p.alerts.is_empty()
-    let q = plan(400, 199999999999, .Some(p))
+    let q = plan(400, 199999999999, .None, .Some(p))
     assert q.level == "warning" && q.scan && q.alerts.len() == 1
-    let r = plan(700, 199999999999, .Some(q))
+    let r = plan(700, 199999999999, .None, .Some(q))
     assert !r.scan && r.alerts.is_empty()
-    assert plan(86800, r.free, .Some(r)).scan
+    assert plan(86800, r.free, .None, .Some(r)).scan
 }
 
 /// Explore all four-step orders of recovery, warning, critical and steady space.
@@ -127,7 +150,7 @@ test "pressure and spike alerts across 256 four-sample sequences" {
             let spike = step > 0 && last >= free + 10000000000
             let warning = free < 200000000000 && (step == 0 || last >= 200000000000)
             let critical = free < 100000000000 && (step == 0 || last >= 100000000000)
-            let r = plan(step * 300, free, prev)
+            let r = plan(step * 300, free, .None, prev)
             assert r.scan == (step == 0 || spike || warning || critical)
             assert r.spike == spike
             assert (!r.alerts.is_empty()) == (warning || critical || (spike && !last_spike))
@@ -136,4 +159,47 @@ test "pressure and spike alerts across 256 four-sample sequences" {
             prev = .Some(move r)
         }
     }
+}
+
+test "limits follow the volume size up to the full limits" {
+    let gb: u64 = 1000000000
+    for size in [128 * gb, 256 * gb, 500 * gb, 994610155520, 2000 * gb - 1, 2000 * gb, 8000 * gb, std.u64.MAX] {
+        let warning = std.num.min(size / 10, 200 * gb)
+        let critical = std.num.min(size / 20, 100 * gb)
+        assert pressure(warning, .Some(size)) == "ok"
+        assert pressure(warning - 1, .Some(size)) == "warning"
+        assert pressure(critical, .Some(size)) == "warning"
+        assert pressure(critical - 1, .Some(size)) == "critical"
+        assert pressure(0, .Some(size)) == "critical"
+    }
+}
+
+test "an unknown or impossible volume size keeps the full limits" {
+    let free: u64 = 150000000000
+    let unknown: Vec<Option<u64>> = [.None, .Some(0), .Some(1), .Some(free - 1)]
+    for total in unknown {
+        assert pressure(free, total) == "warning"
+        assert pressure(99999999999, .Some(1)) == "critical"
+    }
+    assert pressure(free, .Some(free)) == "ok"
+}
+
+test "alerts name the limit that was crossed" {
+    let small = plan(0, 11000000000, .Some(256000000000), .None)
+    assert small.alerts == ["Less than 13 GB free."]
+    assert plan(0, 20000000000, .Some(256000000000), .None).alerts == ["Less than 26 GB free."]
+    assert plan(0, 150000000000, .Some(2000000000000), .None).alerts == ["Less than 200 GB free."]
+    assert plan(0, 0, .None, .None).alerts == ["Less than 100 GB free."]
+}
+
+test "a report without a volume size still decodes and carries its baseline" {
+    let text = "{\"now\":100,\"free\":50000000000,\"level\":\"critical\",\"scan\":true,\"spike\":false,\"scanned\":100,\"alerts\":[],\"items\":[]}"
+    let old = std.json.decode<Report>(text)?
+    assert old.total.is_none() && old.level == pressure(old.free, old.total)
+    // The same free space is fine on a 256 GB disk, so the upgrade is silent.
+    let r = plan(400, old.free, .Some(256000000000), .Some(old))
+    assert r.level == "ok" && !r.scan && r.alerts.is_empty() && r.scanned == 100
+    let again = std.json.decode<Report>(std.json.encode(r))?
+    assert again.total == .Some(256000000000)
+    assert plan(700, 25000000000, .Some(256000000000), .Some(again)).level == "warning"
 }

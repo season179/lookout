@@ -76,6 +76,7 @@ def shape(r):
         raise AssertionError(f"stdout is not one JSON value: {r.stdout[:300]!r}")
     assert isinstance(o, dict), "report is not an object"
     assert is_uint(o.get("now")) and is_uint(o.get("free")), "now and free must be unsigned integers"
+    assert "total" in o and (o["total"] is None or is_uint(o["total"])), "total must be null or an unsigned integer"
     assert o.get("level") in ("ok", "warning", "critical"), f"level {o.get('level')!r}"
     assert type(o.get("scan")) is bool and type(o.get("spike")) is bool, "scan and spike must be booleans"
     assert isinstance(o.get("alerts"), list) and all(isinstance(a, str) and a for a in o["alerts"]), "alerts"
@@ -88,8 +89,10 @@ def shape(r):
     return o
 
 
-def report(now, free, items=(), prev=None):
-    args = [path("input.json", {"now": now, "free": free, "items": list(items)})]
+def report(now, free, items=(), prev=None, total=None):
+    """Without a total, the input has no such field."""
+    size = {} if total is None else {"total": total}
+    args = [path("input.json", {"now": now, "free": free, **size, "items": list(items)})]
     if prev is not None:
         args.append(path("previous.json", prev))
     return shape(execute("--simulate", *args))
@@ -99,23 +102,32 @@ def item(name, size, status="ok", reason=""):
     return {"name": name, "bytes": size, "status": status, "reason": reason}
 
 
-def level(free):
-    return "critical" if free < 100 * GB else "warning" if free < 200 * GB else "ok"
+def limits(free, total):
+    """Warning and critical limits: 10% and 5% of a known size, at most 200 GB and 100 GB."""
+    if not total or total < free:
+        return 200 * GB, 100 * GB
+    return min(200 * GB, total // 10), min(100 * GB, total // 20)
+
+
+def level(free, total=None):
+    warning, critical = limits(free, total)
+    return "critical" if free < critical else "warning" if free < warning else "ok"
 
 
 RANK = {"ok": 0, "warning": 1, "critical": 2}
 
 
-def judge(o, now, free, items, prev, last_scan):
+def judge(o, now, free, items, prev, last_scan, total=None):
     """Compare one report with the written rules. `last_scan` is tracked here, not read from the report."""
     def eq(name, got, want):
         assert got == want, f"{name}: want {want!r}, got {got!r}"
     eq("now", o["now"], now)
     eq("free", o["free"], free)
-    eq("level", o["level"], level(free))
+    eq("total", o["total"], total)
+    eq("level", o["level"], level(free, total))
     spike = prev is not None and now - prev["now"] <= 900 and prev["free"] - free >= 10 * GB
-    old = level(prev["free"]) if prev else "ok"
-    worse = RANK[level(free)] > RANK[old]
+    old = level(prev["free"], prev.get("total")) if prev else "ok"
+    worse = RANK[level(free, total)] > RANK[old]
     scan = prev is None or now - last_scan >= DAY or spike or worse
     eq("spike", o["spike"], spike)
     eq("scan", o["scan"], scan)
@@ -124,9 +136,12 @@ def judge(o, now, free, items, prev, last_scan):
              and before[i["name"]]["status"] == "ok" and i["bytes"] - before[i["name"]]["bytes"] >= 5 * GB]
     # One alert for each grown item, plus one or two for worse pressure and a new spike.
     events = int(worse) + int(spike and not (prev and prev["spike"]))
-    recovered = old != "ok" and level(free) == "ok"  # A recovery notice is optional.
+    recovered = old != "ok" and level(free, total) == "ok"  # A recovery notice is optional.
     low, high = len(grown) + min(events, 1), len(grown) + events + recovered
     assert low <= len(o["alerts"]) <= high, f"alerts: want {low} to {high}, grown {grown}, got {o['alerts']}"
+    if worse:
+        gb = -(-limits(free, total)[level(free, total) == "critical"] // GB)
+        assert f"Less than {gb} GB free." in o["alerts"], f"no alert names the {gb} GB limit: {o['alerts']}"
     for name in grown:
         eq(f"alerts that name {name!r}", sum(name in a for a in o["alerts"]), 1)
     if not scan:
@@ -147,13 +162,14 @@ def judge(o, now, free, items, prev, last_scan):
 
 
 def replay(steps, start=T0):
-    """Feed each full report into the next run. Return (reports, error)."""
+    """Feed each full report into the next run. A step is (seconds later, free, items[, total]). Return (reports, error)."""
     now, prev, last, out = start, None, None, []
-    for n, (dt, free, items) in enumerate(steps):
+    for n, (dt, free, items, *size) in enumerate(steps):
         now += dt
+        total = size[0] if size else None
         try:
-            o = report(now, free, items, prev)
-            if judge(o, now, free, items, prev, last):
+            o = report(now, free, items, prev, total)
+            if judge(o, now, free, items, prev, last, total):
                 last = now
         except (AssertionError, subprocess.TimeoutExpired) as e:
             return out, f"step {n + 1}: {e}"
@@ -183,6 +199,24 @@ def rules():
     # Pressure limits.
     for free in (0, 100 * GB - 1, 100 * GB, 200 * GB - 1, 200 * GB, 500 * GB, 2**63 - 1):
         story(f"first run at {free} bytes", (0, free, a))
+    # Limits that follow the volume size. Free space can be no more than a real size.
+    for total in (GB, 128 * GB, 256 * GB, 500 * GB, 994_610_155_520, 2000 * GB - 1, 2000 * GB, 8000 * GB):
+        for limit in limits(0, total):
+            for free in (limit - 1, limit):
+                story(f"{free} bytes free of {total}", (0, free, a, total))
+    for total in (0, 1, 150 * GB - 1):
+        story(f"an impossible size of {total} bytes keeps the full limits", (0, 150 * GB, a, total))
+    story("a small disk warns once at each limit", (0, 100 * GB, a, 256 * GB), *[(3600, 25 * GB, a, 256 * GB)] * 2,
+          *[(3600, 12 * GB, a, 256 * GB)] * 2, (3600, 100 * GB, a, 256 * GB))
+    # The first run after an upgrade reads a report without a size. Lower limits must not cause an alert.
+    for free in (50 * GB, 150 * GB, 300 * GB):
+        old = report(T0, free, a)
+        del old["total"]
+        try:
+            judge(report(T0 + 300, free, b, old, 500 * GB), T0 + 300, free, b, old, T0, 500 * GB)
+            check(f"upgrade with {free} bytes free", True)
+        except AssertionError as e:
+            check(f"upgrade with {free} bytes free", False, str(e))
     # Spike limits. Levels stay "ok", so only the drop and the time matter.
     for dt, drop in ((0, 10 * GB), (1, 10 * GB), (900, 10 * GB), (901, 10 * GB), (900, 10 * GB - 1), (60, 50 * GB)):
         story(f"drop of {drop} bytes in {dt} s", (0, 900 * GB, a), (dt, 900 * GB - drop, b))
@@ -263,6 +297,8 @@ def refused():
         bad(f"no {key}", {k: v for k, v in good.items() if k != key})
         for value in (None, -1, 1.5, "5", True, {}):
             bad(f"{key} = {value!r}", {**good, key: value})
+    for value in (-1, 1.5, "5", True, {}, 2**64):
+        bad(f"total = {value!r}", {**good, "total": value})
     bad("free above 64 bits", {**good, "free": 2**64})
     for key in ("name", "bytes", "status"):
         bad(f"item without {key}", {**good, "items": [{k: v for k, v in item("x", 5).items() if k != key}]})
@@ -299,13 +335,15 @@ def generated():
     rng = random.Random(SEED)
     for n in range(30):
         steps, free = [], rng.choice((900, 250, 150, 50)) * GB
+        total = rng.choice((None, 0, 500 * GB, 1000 * GB, 2000 * GB, 4000 * GB))
         for _ in range(12):
             free = max(0, rng.choice((free, free, free - 10 * GB, free - 10 * GB + 1, free - 40 * GB, free + 60 * GB,
-                                      100 * GB, 100 * GB - 1, 200 * GB, 200 * GB - 1, 300 * GB)))
+                                      100 * GB, 100 * GB - 1, 200 * GB, 200 * GB - 1, 300 * GB,
+                                      50 * GB, 50 * GB - 1, 25 * GB, 25 * GB - 1)))
             items = [item(name, rng.choice((0, 1, 5 * GB, 5 * GB + 1, 30 * GB, 2**53 + 1)), s, "" if s == "ok" else "why")
                      for name in rng.sample(["Library", "Projects", "Movies"], rng.randint(0, 3))
                      for s in [rng.choice(("ok", "ok", "ok", "unavailable", "missing"))]]
-            steps.append((rng.choice((0, 60, 899, 900, 901, 3600, 43200, DAY - 1, DAY)), free, items))
+            steps.append((rng.choice((0, 60, 899, 900, 901, 3600, 43200, DAY - 1, DAY)), free, items, total))
         error = replay(steps)[1]
         if error:
             i = 0
@@ -316,7 +354,7 @@ def generated():
                     steps, error, i = shorter, e, 0
                 else:
                     i += 1
-            error += f"\n  seed {SEED}, shortest history [seconds later, free, items]: {json.dumps(steps)}"
+            error += f"\n  seed {SEED}, shortest history [seconds later, free, items, total]: {json.dumps(steps)}"
         check(f"generated history {n + 1}", not error, error or "")
         if error:
             break

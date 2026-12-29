@@ -30,7 +30,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
     if args.len() > start {
         let raw = std.sys.Fs.read_text(args[start]) ?? ""
         let .Ok(p) = try std.json.decode<Report>(raw) else { return problem("Invalid previous disk report") }
-        if p.scanned > p.now || p.level != pressure(p.free) { return problem("Inconsistent previous disk report") }
+        if p.scanned > p.now || p.level != pressure(p.free, p.total) { return problem("Inconsistent previous disk report") }
         let names: Set<str> = Set.new()
         for r in p.items {
             if r.name.is_empty() || !names.insert(r.name.clone()) ||
@@ -44,7 +44,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
         let raw = std.sys.Fs.read_text(args[1]) ?? ""
         let .Ok(input) = try std.json.decode<Input>(raw) else { return problem("Invalid simulated sample") }
         if !valid(input.items) { return problem("Invalid inventory") }
-        let r = plan(input.now, input.free, prev)
+        let r = plan(input.now, input.free, input.total, prev)
         finish(mut r, input.items, prev)
         r
     } else {
@@ -52,9 +52,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys
         if !valid_home(home) { return problem("Invalid HOME") }
         let .Ok(info) = try std.sys.Fs.lstat(home) else { return problem("Invalid HOME") }
         if info.kind != .Dir { return problem("Invalid HOME") }
-        let .Some(free) = capacity() else { return problem("Could not measure free space") }
+        let .Some(space) = capacity() else { return problem("Could not measure free space") }
         let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
-        let r = plan(now, free, prev)
+        let r = plan(now, space.free, space.total, prev)
         if r.scan {
             let items = inventory(home)
             if !valid(items) { return problem("Invalid live inventory") }

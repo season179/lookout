@@ -3,11 +3,16 @@
 mod control;
 
 fn main() -> std::process::ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    let command = args.next();
-    let result = match (command.as_deref().and_then(|arg| arg.to_str()), args.next()) {
-        (Some(cmd @ ("install" | "start" | "status" | "stop")), None) => control::run(cmd),
-        _ => Err("Usage: lookout-control install | start | status | stop".into()),
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
+    let result = match args[..] {
+        [command @ ("install" | "start" | "status" | "stop")] => control::run(command),
+        ["start", "--profiles"] => control::run("start --profiles"),
+        ["stop", "--profiles"] => control::run("stop --profiles"),
+        _ => Err(
+            "Usage: lookout-control install | start [--profiles] | status | stop [--profiles]"
+                .into(),
+        ),
     };
     if let Err(message) = result {
         eprintln!("{message}");
