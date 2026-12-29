@@ -599,12 +599,15 @@ fn hostile_reports_stay_bounded() {
 #[test]
 fn the_scan_stops_after_the_file_that_reaches_the_byte_limit() {
     let repo = Repo::new(&[]);
-    let text = "widget = 1\n".repeat(90_000);
+    let text = "widget = 1\n".to_owned() + &"# filler\n".repeat(110_000);
     for i in 0..40 {
         repo.put(&format!("w{i}.py"), &text);
     }
-    // 32 files hold 31.68 MB, so the limit of 32 MB allows one more.
-    assert_eq!(repo.find("widget", "").reasons.len(), 33);
+    // 32 files hold 31.7 MB, so the limit of 32 MB allows one more. Only the
+    // byte limit can apply, because the deadline is far away.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let found = discover_until(&repo.root, "widget", "", false, deadline);
+    assert_eq!(found.reasons.len(), 33);
 }
 
 #[test]
