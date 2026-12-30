@@ -1,0 +1,5 @@
+Package {
+    name: "docker"
+    version: "0.1.0"
+    entry: "docker.main"
+}

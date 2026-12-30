@@ -19,7 +19,8 @@ disk="disk-monitor/lookout-disk"
 disk_dest="$bin/lookout-disk"
 dir="$HOME/.local/state/lookout"
 app="$HOME/Applications/Lookout.app"
-# Only replace known copies from 2a64cce, ea05dae, 27011f2 and fc651e0.
+# Only replace known copies from 70720c4, 2a64cce, ea05dae, 27011f2 and fc651e0.
+before_orbstack=c5ac199190451f2a2e8c4779a51b2a75dfcb8c49de3bfc507d6b73227b1057c1
 installed=191a827bc02d6f12c27019695a3b36366995eba9b050f0e134541fe41b300294
 disk_reports=5f7d9e01c554b046312288191bc5d83cc2359134cadedfa746898606fc947c58
 previous=01aec3249b690d8c8897453c791068a01e1dedc1d64d2dc41220e533f9076fb8
@@ -48,7 +49,7 @@ installed_digest() {
 # Check every target before changing any.
 digest=$(installed_digest "$dest")
 cmp -s lookout "$dest" ||
-  [[ $digest == "$installed  -" || $digest == "$previous  -" || $digest == "$prior  -" || $digest == "$disk_reports  -" ]] ||
+  [[ $digest == "$before_orbstack  -" || $digest == "$installed  -" || $digest == "$previous  -" || $digest == "$prior  -" || $digest == "$disk_reports  -" ]] ||
   fail "Refusing to overwrite $dest"
 if [[ $with_disk ]]; then
   digest=$(installed_digest "$disk_dest")

@@ -6,7 +6,7 @@ The worker job checks active T3 Code threads and subagents every 15 seconds usin
 
 The disk job runs on its own without T3 Code or any model. It watches macOS Data volume free space, sudden drops, developer cache growth, and stalled Clove worktree removals every 5 minutes, with macOS notifications and saved alert reports.
 
-Lookout is an open-source preview and an independent project. It is not affiliated with T3 Code, Anomaly (Blood), Nace (Drex), Clove, or OrbStack. Neither background job deletes files, kills processes, unmounts volumes, interrupts work, or answers prompts. Optional [T3 guidance](worker-monitor/README.md#send-guidance-in-t3), decision models, and the separate [investigation tools](investigation/README.md) stay off unless you enable them.
+Lookout is an open-source preview and an independent project. It is not affiliated with T3 Code, Anomaly (Blood), Nace (Drex), Clove, or OrbStack. By default, neither background job deletes files, kills processes, unmounts volumes, interrupts work, or answers prompts. Optional [OrbStack test cleanup](#orbstack-test-cleanup), [T3 guidance](worker-monitor/README.md#send-guidance-in-t3), decision models, and the separate [investigation tools](investigation/README.md) stay off unless you enable them.
 
 ## Quick start
 
@@ -65,6 +65,7 @@ lookout disk        # Disk report with guidance for each item
 lookout alerts      # Worker signals, recent disk alerts and waiting worktrees
 lookout fallbacks   # Why the last 100 failed model checks used local rules
 lookout cleanup     # Waiting worktrees, applications and open references
+lookout orbstack    # Optional cleanup of labeled test containers and volumes
 lookout --json      # All three snapshots with freshness flags
 lookout scan        # Take the next disk sample now, using the usual inventory rules
 ```
@@ -134,7 +135,7 @@ Alerts saved by older versions stay in the list. They show their original text a
 
 The inventory covers 25 sources including developer caches, browser data, T3 scratch folders and worktrees, Orca bot runs, Hermes cache, local OrbStack build cache, and Clove storage. Lookout asks Docker for the build cache total directly. The pnpm row counts package files without links or indexes. Lookout runs Clove's disk report with writes and network access blocked; if macOS cannot apply those restrictions, Clove usage shows as unavailable. The inventory gives its commands a combined 100-second budget, and a timeout shows as unavailable. Growth comparisons restart after any missing or unavailable reading.
 
-Sizes are leads for manual review. APFS can share blocks and Docker can retain space inside its VM—do not add the rows to estimate recoverable space. A cache can still serve an active job, and a stopped container can hold the only copy of a failed test. Lookout leaves ownership, expiry, and deletion to the tools and people responsible for the data.
+Sizes are leads for manual review. APFS can share blocks and Docker can retain space inside its VM—do not add the rows to estimate recoverable space. A cache can still serve an active job, and a stopped container can hold the only copy of a failed test. Lookout leaves ownership, expiry, and deletion to the tools and people responsible for the data. The one exception is the optional [OrbStack test cleanup](#orbstack-test-cleanup), which acts only on items you labeled for it.
 
 The disk job stores the latest report and bounded event history together under `~/.local/state/lookout/latest.json`. A nonblocking lock excludes overlapping writes, and a failed capacity check leaves the last report in place. If the file is damaged, stop the disk job, preserve the damaged file under another name, and start the job for a fresh baseline.
 
@@ -159,6 +160,173 @@ Lookout reads local Clove state and new entries in the PR watcher's log. It chec
 
 Current incidents and log position live in `~/.local/state/lookout/cleanup.json`. The first check starts at the end of the log. Without a pending request, Lookout needs eject failures on separate checks and drops the case after two hours of successful checks without another failure. A failed check leaves the previous evidence available. If the report contains damaged data, Lookout keeps a copy beside it and starts the timers over.
 
+## OrbStack test cleanup
+
+Tests that crash or get killed can leave containers and scratch volumes behind. Lookout can remove the ones you labeled as disposable, once a day, after they have been unused for 24 hours. This is a fallback for a test's own teardown. It is off by default, and nothing without a label is ever removed.
+
+```sh
+lookout orbstack preview          # What a check would remove, keep and skip now. Changes nothing.
+lookout orbstack enable           # Turn on the daily check for this OrbStack engine
+lookout orbstack status           # The setting, your holds and recent checks, without contacting Docker
+lookout orbstack keep container NAME
+lookout orbstack unkeep container NAME
+lookout orbstack disable
+```
+
+Run `preview` before `enable`. The first check runs with the next disk scan, which can be within minutes.
+
+### Label a test run
+
+The examples name Docker's `orbstack` context, so they never reach another engine. Check once that this context is the OrbStack on this Mac:
+
+```sh
+docker context inspect orbstack --format '{{.Endpoints.docker.Host}}'   # Must be unix://, with your ~/.orbstack/run/docker.sock
+```
+
+If the answer is different, stop: the examples would act on another engine.
+
+**Most tests need no label.** With `--rm` and a volume without a name, Docker removes both when the container stops:
+
+```sh
+docker --context orbstack run --rm \
+  --mount type=volume,dst=/scratch \
+  IMAGE COMMAND
+```
+
+**Label a test when you want to look at it afterwards.** The container and its named scratch volume then stay when it ends, and Lookout removes them later. Give every run its own UUID and never use it again. Put the labels on the container and the volume themselves:
+
+```sh
+run=$(uuidgen) &&
+docker --context orbstack volume create \
+  --label local.lookout.volume=single-use-scratch \
+  --label "local.lookout.run=$run" \
+  "scratch-$run" &&
+docker --context orbstack run --name "test-$run" \
+  --label local.lookout.container=disposable-test \
+  --label "local.lookout.run=$run" \
+  --mount "type=volume,src=scratch-$run,dst=/scratch" \
+  IMAGE COMMAND
+```
+
+The container goes at the first daily check that finds it stopped for 24 hours. The volume follows about two days later, because the checks must first see it unused for a day.
+
+- Do not add a script step that always removes the volume by name. `docker volume create` also succeeds when a volume with that name already exists, so such a step can delete data that the script did not create.
+- Lookout leaves a container with `--rm` to Docker. A named volume stays after `--rm`.
+- When Lookout removes a container, all its volumes stay, including ones without a name, which then have no owner. Use `--rm`, or named and labeled scratch volumes.
+- A killed test can leave its container running. Lookout never stops a container, so that one stays, and so do the other items of its run.
+
+The volume label is a promise: only this run uses the volume, and nobody needs it afterwards. Never put it on a database or a shared cache. Leave it off when a run spans more than a day with pauses in which no container uses the volume.
+
+### Keep something for debugging
+
+To keep a run, leave out `--rm` and use a debug label in place of the disposable ones:
+
+```sh
+run=$(uuidgen) &&
+docker --context orbstack volume create \
+  --label local.lookout.debug=1 --label "local.lookout.run=$run" \
+  "debug-$run" &&
+docker --context orbstack run --name "debug-$run" \
+  --label local.lookout.debug=1 --label "local.lookout.run=$run" \
+  --mount "type=volume,src=debug-$run,dst=/scratch" \
+  IMAGE COMMAND
+```
+
+`local.lookout.keep` works the same way. Any value protects, even `false`. These labels and holds only stop Lookout. Docker still removes a `--rm` container, and your own scripts still do what they do.
+
+Docker labels cannot change after creation. For something that already exists, use a hold:
+
+```sh
+lookout orbstack keep container test-NAME   # Also accepts: volume NAME, or run UUID
+```
+
+A label or a hold on any container or volume protects its whole test run. A kept volume also protects every container that uses it, from any run: by name, through a bind mount of its files, or through another volume that points to them. Holds stay until you run `unkeep`, also while cleanup is off. If OrbStack is not running when you first hold a container or volume, Lookout cannot read its run. The rest of that run is then protected for as long as the held item exists. Repeat the command when OrbStack runs to add the run. Repeating `keep` never removes a protection: if a new volume with a kept name belongs to another run, Lookout keeps both runs. `unkeep` ends all of it.
+
+After `keep` or `disable` returns, Lookout sends no new removal for what they cover. Docker can still finish a request that it already received, for example from a check that was killed.
+
+### What has to be true
+
+| Item | Removed only when |
+| --- | --- |
+| Container | It has both labels, with a UUID as the run. It stopped at least 24 hours ago by Docker's own finish time. It has no restart policy. No other container uses its network, process, or IPC namespace, its volumes through `--volumes-from`, or a link to it. It uses no kept volume. Its image is still there and has no Lookout container, run, keep, or debug label. Every other container of the run also qualifies, and no volume of the run is kept. |
+| Volume | It has exactly the two labels, and its name contains the run UUID and no other UUID. It is plain local storage of the engine, at least 24 hours old. No container uses it, including stopped and never-started ones and bind mounts of its files, and no container of its run remains. The daily checks saw this same volume unused for at least 24 hours, and never saw a container of another run use it. |
+| Image | Never. Docker does not record when an image was last used, so Lookout cannot prove that it is idle. `preview` lists images labeled `local.lookout.image=disposable-test` as skipped. Creation dates, tag dates, and Docker's short event history are not proof. |
+
+Images pass their labels to every container, and `docker commit` copies container labels to the new image. A label that the image also has therefore marks nothing. Never put these labels in a Dockerfile.
+
+A bind mount of `~/OrbStack/docker/volumes`, or of any folder above it, counts as use of every volume. That includes your whole home folder: a development container that mounts it protects all volumes that exist at that time for good. Mount only the project folder to avoid this.
+
+Lookout keeps every volume with two or more UUIDs in its name, such as `scratch-RUN1-RUN2`. If Docker gives no volume list, only the name shows whose volume a container uses, and such a name does not tell that.
+
+Once Lookout has seen another run use a volume, that volume stays for good, also after a disable, a clock change, or a new volume with the same name. Every volume from before a certain moment also stays for good if Lookout then loses its record, if its list of 500 volumes is full of shared ones, or if Docker twice gives no volume list while a container uses a volume or a folder above all volumes. Remove those yourself.
+
+`preview` also lists stopped containers and unused volumes without any Lookout label. Review those once by hand, one at a time. An unused volume can be the only copy of a database. Lookout never removes them and does not count them as space to recover.
+
+### How a check works
+
+The five-minute disk job runs `lookout scan`. When cleanup is on and a day has passed, the scan ends with a cleanup check, after the disk report, notifications, and worktree check. **A `lookout scan` that you run yourself does the same**, so it can also remove items. A failed cleanup check never fails the scan, and it sends no notification.
+
+Lookout only uses `~/.orbstack/run/docker.sock`. It ignores Docker contexts and variables such as `DOCKER_HOST`, never starts or restarts OrbStack, and stops if the engine is not the one you enabled. `preview` uses the same reading, saved record, and limits as the check, so it shows nothing as ready that a check would refuse.
+
+Right before each removal, Lookout reads all containers and volumes again, then the details of the run, and the item itself last. It saves what it is about to do, checks that these readings are at most 10 seconds old, and sends one request without force. Docker itself then refuses a running container or a mounted volume.
+
+- **Incomplete answers:** nothing goes unless Docker's container count, container list, and volume lists agree. If Docker lists a container but says that it does not exist, Lookout reads everything again, up to three times. If that does not help, the containers that it could need stay, and the result is partial.
+- **Limits:** a check removes up to 50 items and starts no request after 45 seconds. The rest wait a day. With more than 500 containers, no container goes.
+- **Trouble:** an error or a lost reply ends the check. Lookout looks up the item and never repeats the request. If the answer is not clear, the result stays `unknown` until a later check. The next check starts from the beginning a day later, or an hour later if OrbStack was not available.
+- **Interruptions and sleep:** an interrupted check waits for the next day and then looks up its last request. A Mac that sleeps during a check ends it.
+- **Clocks and records:** if the clock changes, or Lookout's record is missing or damaged, it removes nothing for a day. It cannot see a clock change that happens together with a restart of the Mac.
+
+**What can still go wrong:** Docker cannot remove an item "only if unchanged", so a short gap stays between the last reading and the removal. In that gap, a container can start and exit again, and its new output is lost. Another program can also remove a volume and create a new one with the same name, or bind-mount its files, and Docker does not refuse that. A UUID that you never use again makes this very unlikely.
+
+Lookout compares bind mounts by their paths only. It ignores letter case in Mac paths, and it knows that `/mnt/mac` and `/System/Volumes/Data` lead to the same Mac files. It cannot see a symbolic link, on the Mac or inside OrbStack, that leads to a volume. Do not mount a volume's files through such a link.
+
+Results are in `lookout orbstack status`. They include why labeled items stayed. Docker's size estimate and the change in the Mac's free space are separate numbers. OrbStack can return space later, and other programs change free space too. Settings and results are private files, `orbstack-policy.json` and `orbstack-state.json`, in `~/.local/state/lookout/`. Cleanup refuses to run if `~/Applications`, `~/.local`, or a folder below them on the way to the app or these files is a link.
+
+### Use it from a script
+
+`preview --json` and `status --json` print one JSON object. In a preview, `status` is `complete`, `partial`, or `unavailable`. A container, volume, or image list that Docker did not give is `null`, and an empty list is `[]`. Each item has an `action` (`remove`, `wait`, `protect`, `review`, or `skip`), a short `code`, and a `reason`. An item without a `bytes` field has an unknown size. While `enabled` is `false`, `remove` means that a check would remove the item if you turned cleanup on.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Done. For a preview, the answer is complete, even if it is empty. |
+| 1 | The command failed, or a saved file is damaged or missing. |
+| 3 | The preview is partial, or a check would refuse to remove anything, for example because you turned cleanup on for another OrbStack engine. See `problems`. |
+| 64 | Wrong arguments. |
+| 69 | OrbStack is not available, or the engine at its socket is not a local OrbStack engine. |
+
+### Build cache
+
+Docker has its own cleanup for the build cache, so Lookout only reports it and never changes or starts a builder. `preview` shows the cache of the engine's built-in builder. Docker's limits count unshared data. Data shared with images is extra and does not go away with the cache.
+
+15 GB is a reasonable target for a Mac that builds test images. This is a separate choice, and it affects every project that builds in OrbStack. First check that you look at the local engine and its own builder. Both commands only read, as long as you leave out `--bootstrap`:
+
+```sh
+docker context inspect orbstack --format '{{.Endpoints.docker.Host}}'   # Must be unix://, with your ~/.orbstack/run/docker.sock
+docker --context orbstack buildx inspect orbstack                       # Must say: Driver: docker, Endpoint: orbstack
+```
+
+Naming both the context and the builder matters. Without them, Docker uses the current ones, which can be remote. If either answer is different, stop: these settings are not for that builder. Otherwise, to change the rules, edit the engine configuration in OrbStack's Docker settings:
+
+```json
+{
+  "builder": {
+    "gc": {
+      "enabled": true,
+      "policy": [
+        { "all": true, "filter": ["until=720h"] },
+        { "all": true, "maxUsedSpace": "15000000000" }
+      ]
+    }
+  }
+}
+```
+
+- A `policy` list replaces all existing rules. Keep any age rule you still want as its own entry, such as the 30-day rule above. With `"all": true`, a rule also covers Docker's internal and frontend images.
+- Write bytes for a decimal limit. Docker reads `15GB` as 15 GiB, which is about 16.1 GB.
+- `maxUsedSpace` is a target, not a hard cap. A running build and shared data can exceed it. `reservedSpace` is the opposite, an amount that Docker always keeps.
+- A smaller cache frees space but makes some builds slower, because they start again from the source.
+- The change needs an engine restart, which stops running containers. Pick a quiet moment.
+
 ## Services, upgrades, and packaging
 
 The [worker monitor guide](worker-monitor/README.md) covers the independent 15-second T3 job, local rules, optional `--steer` guidance, and optional decision models. The [investigation guide](investigation/README.md) covers the optional source-only Rust tools.
@@ -166,7 +334,7 @@ The [worker monitor guide](worker-monitor/README.md) covers the independent 15-s
 ### Managing and upgrading installed parts
 
 - **Disk app (`Lookout.app`)**: quit `Lookout.app` before upgrading so an open copy does not stay on the old version, then run `./disk-app/install.sh`. It builds and ad-hoc signs `~/Applications/Lookout.app` on this Mac and opens it to check notification permission. It refuses to replace an app it did not install or that has changed. To build without installing, run `./disk-app/build.sh OUTPUT.app` with a new path.
-- **Disk command and monitor in an existing installation**: `./service.sh start` installs `~/.local/bin/lookout`, `~/.local/bin/lookout-disk`, and `local.lookout.disk` (refusing conflicting binaries, existing jobs, or a missing `Lookout.app`). To update a recognized earlier installation (from commits `ea05dae`, `27011f2`, `fc651e0`, or `2a64cce`) while leaving the disk job loaded, build `disk-monitor/lookout-disk`, update the app, and run:
+- **Disk command and monitor in an existing installation**: `./service.sh start` installs `~/.local/bin/lookout`, `~/.local/bin/lookout-disk`, and `local.lookout.disk` (refusing conflicting binaries, existing jobs, or a missing `Lookout.app`). To update a recognized earlier installation (from commits `70720c4`, `ea05dae`, `27011f2`, `fc651e0`, or `2a64cce`) while leaving the disk job loaded, build `disk-monitor/lookout-disk`, update the app, and run:
   ```sh
   ./disk-app/install.sh
   ./disk-app/upgrade-command.sh --with-disk
@@ -196,10 +364,13 @@ With Blood 0.0.23, the Xcode command line tools, and standard macOS tools instal
 (cd disk-monitor && blood test && blood check && blood lint && blood build -o lookout-disk && ./verify.sh)
 ./check-service.sh
 ./verify-install.sh
+(cd disk-app/tests/docker && blood test && blood check && blood lint)
 ./disk-app/verify.sh
 ./menu-bar/verify.sh
 (cd worker-monitor && blood test && blood check && blood lint && blood build -o monitor && ./verify.sh && ./verify-guidance.sh && ./verify-steering.sh && ./verify-service.sh)
 ```
+
+`check-service.sh`, `verify-install.sh`, and `disk-app/verify.sh` accept a part name for a focused run. For the OrbStack cleanup, run `./disk-app/verify.sh orbstack` and `./check-service.sh orbstack`. They use a temporary home and a fake engine, never your own OrbStack. The fake engine is a small Blood program in `disk-app/tests/docker`. The checks that need it build it in a temporary folder.
 
 For the optional Rust investigation suite, see [investigation/README.md#verification](investigation/README.md#verification).
 

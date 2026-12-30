@@ -1,0 +1,262 @@
+namespace docker
+
+/// `engine.json`. The tests write it, and a deletion or an edit changes it.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Engine {
+    containers: Vec<Box>,
+    volumes: Vec<Volume>,
+    /// The labels of each known image.
+    images: Map<str, std.json.Value>,
+    /// Values that replace fields of `/info`.
+    @std.Json(omit_empty) info: Map<str, std.json.Value>,
+    /// The answer to the search for marked images.
+    @std.Json(omit_empty) marked: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Box {
+    id: str,
+    name: str,
+    labels: std.json.Value,
+    state: str,
+    started: str,
+    finished: str,
+    image: str,
+    volumes: Vec<str> = [],
+    binds: Vec<str> = [],
+    pid: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Volume {
+    name: str,
+    labels: std.json.Value,
+    created: str,
+}
+
+/// One line of `rules.json`. It changes the answer to some requests.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Rule {
+    /// A pattern for `METHOD TARGET`. Only `^`, `$`, `.` and `.*` are special.
+    @std.Json(rename: "match") pattern: str,
+    /// The rule leaves the first `skip` matches alone, then applies `times` times.
+    skip: u64 = 0,
+    times: u64 = 1,
+    /// New fields for containers, by ID. They change before the answer.
+    @std.Json(omit_empty) edit: Map<str, Map<str, std.json.Value>>,
+    /// This status goes out without the work.
+    status: Option<u64>,
+    /// This text replaces the answer.
+    body: Option<str>,
+    /// A wait in seconds after the work.
+    hang: u64 = 0,
+    /// The connection closes without an answer, after the work.
+    drop: bool = false,
+}
+
+/// How often each rule matched. A new `rules.json` starts again, and the file is optional.
+priv struct Counts {
+    seen: Vec<u64>,
+    changed: i64,
+}
+
+priv fn matches_at(pattern: str, i: u64, text: str, at: u64) -> bool {
+    let rest: view str = pattern[i..]
+    if rest.is_empty() { return true }
+    if rest == "$" { return at == text.len() }
+    if rest.starts_with(".*") {
+        for end in at..=text.len() {
+            if matches_at(pattern, i + 2, text, end) { return true }
+        }
+        return false
+    }
+    at < text.len() && (rest.byte(0) == '.' || rest.byte(0) == text.byte(at)) && matches_at(pattern, i + 1, text, at + 1)
+}
+
+priv fn finds(pattern: str, text: str) -> bool {
+    if pattern.starts_with("^") { return matches_at(pattern, 1, text, 0) }
+    for at in 0..=text.len() {
+        if matches_at(pattern, 0, text, at) { return true }
+    }
+    false
+}
+
+/// The first rule that applies to `line` now.
+priv fn rule(rules: Vec<Rule>, line: str, mut counts: Counts) -> Option<u64> {
+    for i in 0..rules.len() {
+        if !finds(rules[i].pattern, line) { continue }
+        counts.seen[i] += 1
+        if counts.seen[i] > rules[i].skip && counts.seen[i] <= rules[i].skip + rules[i].times { return .Some(i) }
+    }
+    .None
+}
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+priv fn users(engine: Engine, volume: str) -> u64 {
+    let count: u64 = 0
+    for box in engine.containers {
+        if box.volumes.contains(volume) { count += 1 }
+    }
+    count
+}
+
+priv fn row(box: Box) -> str {
+    let mounts: Vec<str> = []
+    for v in box.volumes {
+        let source = quoted("/var/lib/docker/volumes/$v/_data")
+        mounts.push("{\"Type\":\"volume\",\"Name\":${quoted(v)},\"Source\":$source}")
+    }
+    for b in box.binds { mounts.push("{\"Type\":\"bind\",\"Source\":${quoted(b)}}") }
+    let name = quoted("/${box.name}")
+    """
+    {"Id":${quoted(box.id)},"Names":[$name],"ImageID":${quoted(box.image)},"State":${quoted(box.state)},"Created":1767225600,
+     "Labels":${box.labels},"Mounts":[${std.text.join(mounts, ",")}],"HostConfig":{"NetworkMode":"bridge"},"Command":"secret"}
+    """
+}
+
+priv fn detail(box: Box) -> str {
+    let up = box.state == "running"
+    let pid: u64 = if up { 7 } else { 0 }
+    let name = quoted("/${box.name}")
+    """
+    {"Id":${quoted(box.id)},"Name":$name,"Created":"2026-01-01T00:00:00Z","Image":${quoted(box.image)},"SizeRw":120000000,
+     "Config":{"Labels":${box.labels},"Env":["TOKEN=secret"]},"ExecIDs":null,
+     "HostConfig":{"AutoRemove":false,"RestartPolicy":{"Name":"no"},"NetworkMode":"bridge","PidMode":${quoted(box.pid)},
+      "IpcMode":"private","VolumesFrom":null,"Links":null},
+     "State":{"Status":${quoted(box.state)},"Running":$up,"Paused":false,"Restarting":false,"Dead":false,"Pid":$pid,
+      "StartedAt":${quoted(box.started)},"FinishedAt":${quoted(box.finished)}}}
+    """
+}
+
+/// One volume. `usage` is an extra field, or nothing.
+priv fn stored(v: Volume, usage: str) -> str {
+    let folder = quoted("/var/lib/docker/volumes/${v.name}/_data")
+    """
+    {"Name":${quoted(v.name)},"Driver":"local","Scope":"local","Mountpoint":$folder,
+     "CreatedAt":${quoted(v.created)},"Labels":${v.labels},"Options":null$usage}
+    """
+}
+
+priv fn info(engine: Engine, now: std.time.Timestamp) -> str fails { std.json.Bad } {
+    let time = std.time.format_civil(std.time.at_offset(now, 28800), "%FT%T.%N+08:00")
+    let text = """
+        {"ID":"7d5f3c1e-0000-4000-8000-000000000001","Name":"orbstack","OperatingSystem":"OrbStack","SystemTime":"$time",
+         "ServerVersion":"29.0.0","DockerRootDir":"/var/lib/docker","Containers":${engine.containers.len()},
+         "Swarm":{"LocalNodeState":"inactive"}}
+        """
+    let fields = std.json.decode<Map<str, std.json.Value>>(text)?
+    engine.info.for_each { k, v => fields.insert(k.clone(), v.clone()) }
+    std.json.encode(fields)
+}
+
+/// Removes one item. Docker refuses a running container and a volume that a container uses.
+priv fn remove(mut engine: Engine, path: str) -> Reply {
+    if between(path, "containers/", "") is .Some(name) {
+        let .Some(i) = engine.containers.find_index { b => b.id == name || b.name == name } else { return reply(404, "{}") }
+        if engine.containers[i].state == "running" { return reply(409, "{}") }
+        let id = engine.containers[i].id.clone()
+        engine.containers.retain { b => b.id != id }
+        return reply(204, "")
+    }
+    if between(path, "volumes/", "") is .Some(name) {
+        let .Some(_) = engine.volumes.find_index { v => v.name == name } else { return reply(404, "{}") }
+        if users(engine, name) > 0 { return reply(409, "{}") }
+        engine.volumes.retain { v => v.name != name }
+        return reply(204, "")
+    }
+    reply(500, "{}")
+}
+
+/// Does the work of one request. A request that Docker would answer in another way gets status 500.
+priv fn answer(mut engine: Engine, method: str, target: str, now: std.time.Timestamp) -> Reply fails { std.json.Bad } {
+    let (version, path, query) = parts(target)
+    // The daily check always names its API version. The disk report does not.
+    if version != "v1.52" { return reply(500, "{}") }
+    if method == "DELETE" { return remove(mut engine, path) }
+    if method != "GET" { return reply(500, "{}") }
+    let kind = field(query, "type") ?? ""
+    let filters = field(query, "filters") ?? ""
+    let list: Vec<str> = []
+    if path == "info" { return reply(200, info(engine, now)?) }
+    if path == "containers/json" && (field(query, "all") ?? "") == "1" {
+        for box in engine.containers { list.push(row(box)) }
+        return reply(200, "[${std.text.join(list, ",")}]")
+    }
+    if between(path, "containers/", "/json") is .Some(name) {
+        let .Some(i) = engine.containers.find_index { b => b.id == name || b.name == name } else { return reply(404, "{}") }
+        return reply(200, detail(engine.containers[i]))
+    }
+    if between(path, "images/", "/json") is .Some(name) {
+        let config = if engine.images.get_view(name) is .Some(labels) { "{\"Labels\":$labels}" } else { "{}" }
+        return reply(200, "{\"Id\":${quoted(name)},\"Config\":$config}")
+    }
+    if path == "images/json" && filters == r#"{"label":["local.lookout.image=disposable-test"]}"# {
+        return reply(200, std.json.encode(engine.marked))
+    }
+    if path == "system/df" && kind == "volume" {
+        for v in engine.volumes {
+            list.push(stored(v, ",\"UsageData\":{\"Size\":30000000,\"RefCount\":${users(engine, v.name)}}"))
+        }
+        // Docker sends an empty object when there are no volumes.
+        if list.is_empty() { return reply(200, r#"{"VolumeUsage":{}}"#) }
+        return reply(200, "{\"VolumeUsage\":{\"TotalCount\":${list.len()},\"Items\":[${std.text.join(list, ",")}]}}")
+    }
+    if path == "system/df" && kind == "build-cache" {
+        return reply(200, """
+            {"BuildCacheUsage":{"TotalCount":2,"Items":[
+             {"Size":16000000000,"Shared":false,"InUse":true},{"Size":1000000000,"Shared":true,"InUse":false}]}}
+            """)
+    }
+    if path == "volumes" && (query.is_empty() || filters == r#"{"dangling":["true"]}"#) {
+        for v in engine.volumes {
+            if query.is_empty() || users(engine, v.name) == 0 { list.push(stored(v, "")) }
+        }
+        return reply(200, "{\"Volumes\":[${std.text.join(list, ",")}],\"Warnings\":null}")
+    }
+    if between(path, "volumes/", "") is .Some(name) {
+        let .Some(i) = engine.volumes.find_index { v => v.name == name } else { return reply(404, "{}") }
+        return reply(200, stored(engine.volumes[i], ""))
+    }
+    reply(500, "{}")
+}
+
+/// Changes the containers that `one` names. Returns whether there is a change to save.
+priv fn edit(mut engine: Engine, one: Rule) -> bool fails { std.json.Bad } {
+    for i in 0..engine.containers.len() {
+        let .Some(changes) = one.edit.get_view(engine.containers[i].id) else { continue }
+        let fields = std.json.decode<Map<str, std.json.Value>>(std.json.encode(engine.containers[i]))?
+        changes.for_each { k, v => fields.insert(k.clone(), v.clone()) }
+        engine.containers[i] = std.json.decode<Box>(std.json.encode(fields))?
+    }
+    one.edit.len() > 0
+}
+
+/// Applies the rules to one request and saves the engine only when it changed.
+priv fn engine_reply(method: str, target: str, mut counts: Counts) -> Reply
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    note("$method $target")?
+    let ruled = std.sys.Fs.exists("rules.json")?
+    let rules = std.json.decode<Vec<Rule>>(if ruled { std.sys.Fs.read_text("rules.json")? } else { "[]" })?
+    let time = if ruled { std.sys.Fs.stat("rules.json")?.modified.ns } else { 0 }
+    if time != counts.changed || rules.len() != counts.seen.len() {
+        counts.changed = time
+        counts.seen = Vec.filled(rules.len(), 0)
+    }
+    let engine = std.json.decode<Engine>(std.sys.Fs.read_text("engine.json")?)?
+    let found = rule(rules, "$method $target", mut counts)
+    let changed = if found is .Some(i) { edit(mut engine, rules[i])? } else { false }
+    let status: Option<u64> = if found is .Some(i) { rules[i].status } else { .None }
+    let r = if status is .Some(code) { reply(code, "{}") } else { answer(mut engine, method, target, std.sys.Clock.wall())? }
+    if changed || (status.is_none() && r.status == 204) { std.sys.Fs.write_atomic("engine.json", std.json.encode(engine))? }
+    if found is .Some(i) {
+        r.slow = rules[i].hang
+        r.drop = rules[i].drop
+        if rules[i].body is .Some(body) { r.body = reply(0, body).body }
+    }
+    r
+}

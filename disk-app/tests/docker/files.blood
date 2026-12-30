@@ -1,0 +1,32 @@
+namespace docker
+
+/// The file that holds the answer to `target`. Each reading that the disk report must not ask is `wide`.
+priv fn file_name(target: str) -> str {
+    let (_, path, query) = parts(target)
+    let size = field(query, "size") ?? ""
+    if path == "containers/json" { return if query.contains("size") { "wide" } else { "list" } }
+    if path == "system/df" {
+        let kind = field(query, "type") ?? ""
+        return if kind == "image" || kind == "build-cache" || kind == "volume" { kind } else { "wide" }
+    }
+    let id = between(path, "containers/", "/json") ?? ""
+    if id.len() == 64 && std.enc.is_lower_hex(id) && (size == "1" || size == "true") { id } else { "wide" }
+}
+
+/// Answers from `engine/NAME`. Each line of `trouble` changes one answer: `NAME hangs|fails|gone`.
+priv fn file_reply(method: str, target: str) -> Reply needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if method != "GET" { return reply(501, "{}") }
+    let name = file_name(target)
+    note(name)?
+    let trouble = ""
+    if std.sys.Fs.exists("trouble")? {
+        for line in std.sys.Fs.read_text("trouble")?.lines() {
+            if line.starts_with("$name ") { trouble = line[name.len() + 1..] }
+        }
+    }
+    let secret = r#"{"message":"secret"}"#
+    if trouble == "fails" { return reply(500, secret) }
+    if trouble == "gone" || !std.sys.Fs.exists("engine/$name")? { return reply(404, secret) }
+    let slow: u64 = if trouble == "hangs" { 20 } else { 0 }
+    Reply { status: 200, body: std.bytes.Bytes.from_vec(std.sys.Fs.read("engine/$name")?), slow }
+}

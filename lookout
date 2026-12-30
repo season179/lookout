@@ -1,5 +1,6 @@
 #!/bin/bash
-# The only writes are atomic reports inside Lookout's private state directory.
+# The only writes are atomic reports inside Lookout's private state directory. After `lookout orbstack enable`, a scan
+# can also let Lookout.app remove labeled OrbStack test resources once a day.
 set -euo pipefail
 export PATH=/usr/bin:/bin
 umask 077
@@ -8,13 +9,22 @@ case "$HOME/" in
   /*) [[ -d "$HOME" && ! -L "$HOME" ]] || exit 1 ;;
   *) exit 1 ;;
 esac
-if (( $# > 1 )); then echo 'Expected one Lookout command' >&2; exit 2; fi
+if (( $# > 1 )) && [[ $1 != orbstack ]]; then echo 'Expected one Lookout command' >&2; exit 2; fi
 here=$(cd "$(dirname "$0")" && pwd)
 dir="$HOME/.local/state/lookout"
 disk="$dir/latest.json"
 cleanup="$dir/cleanup.json"
 app="$HOME/Applications/Lookout.app/Contents/MacOS/Lookout"
 workers="$HOME/.local/state/t3-worker-monitor/latest.json"
+
+# The OrbStack cleanup can remove things, so it only runs from a real app bundle, never through a link.
+real_app() {
+  local folder
+  for folder in "$HOME/Applications"{,/Lookout.app{,/Contents,/Contents/MacOS}}; do
+    [[ -d "$folder" && ! -L "$folder" ]] || return 1
+  done
+  [[ -f "$app" && ! -L "$app" && -x "$app" ]]
+}
 
 sample() {
   [[ ! -L "$dir" ]] || exit 1
@@ -123,6 +133,13 @@ sample() {
   if [[ ! -L "$HOME/.clove" && ( -d "$HOME/.clove" || -f "$cleanup" ) ]]; then
     (cd "$HOME" && timeout -k 1 25 "$app" --cleanup-scan </dev/null 9>&-) ||
       echo 'Worktree check unavailable. See lookout cleanup.' >&2
+  fi
+  # Off by default: this file exists only after an orbstack command changed a setting. The app decides whether the
+  # daily check is on and due. It has its own lock, so release this one and never delay the next disk sample.
+  if [[ -e "$dir/orbstack-policy.json" || -L "$dir/orbstack-policy.json" ]]; then
+    exec 9>&-
+    (cd "$HOME" && real_app && timeout -k 1 75 "$app" --orbstack-check </dev/null) ||
+      echo 'OrbStack check incomplete. See lookout orbstack status.' >&2
   fi
 }
 
@@ -272,6 +289,10 @@ summary() {
 
 case ${1:-status} in
   scan) sample ;;
+  orbstack)
+    real_app || { echo 'Lookout.app is missing, or a folder on its path is a link. Run disk-app/install.sh first.' >&2; exit 1; }
+    cd "$HOME"
+    exec "$app" --orbstack "${@:2}" </dev/null ;;
   --json) summary ;;
   fallbacks)
     history="${workers%/*}/fallbacks.json"
@@ -323,5 +344,5 @@ case ${1:-status} in
             ($o.holders[] | "    \(.app|@json) (\(.pid)) · \(.reference|@json)")
            else empty end))
       end' ;;
-  *) echo "Usage: lookout [status|disk|alerts|cleanup|fallbacks|--json|scan]" >&2; exit 2 ;;
+  *) echo "Usage: lookout [status|disk|alerts|cleanup|fallbacks|orbstack|--json|scan]" >&2; exit 2 ;;
 esac

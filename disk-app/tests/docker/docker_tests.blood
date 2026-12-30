@@ -1,0 +1,163 @@
+namespace docker
+
+priv fn sample() -> Engine fails { std.json.Bad } {
+    std.json.decode<Engine>(r#"{"containers":[
+        {"id":"a1","name":"job","labels":{"k":"v"},"state":"exited","started":"s","finished":"f","image":"i","volumes":["data"]},
+        {"id":"b2","name":"server","labels":{},"state":"running","started":"s","finished":"f","image":"i","binds":["/x"]}],
+        "volumes":[{"name":"data","labels":null,"created":"c"},{"name":"free","labels":{},"created":"c"}],"images":{"i":{"m":"1"}}}"#)?
+}
+
+priv fn ask(mut engine: Engine, method: str, target: str) -> (u64, str) fails { std.json.Bad, std.Malformed } {
+    let r = answer(mut engine, method, target, std.time.Timestamp { ns: 1767225600500000000 })?
+    let body = r.body.to_str()?
+    if !body.is_empty() { let _ = std.json.Value.parse(body)? }
+    (r.status, body)
+}
+
+test "patterns" {
+    for (pattern, text, want) in [
+        ("^DELETE", "DELETE /x", true), ("^DELETE", "GET /DELETE", false), ("/volumes$", "GET /v1.52/volumes", true),
+        ("/volumes$", "GET /v1.52/volumes?a", false), ("volumes.filters", "GET /volumes?filters=", true),
+        ("volumes.filters", "GET /volumesfilters", false), ("GET .*/a1/json", "GET /v1.52/containers/a1/json?size=1", true),
+        ("GET .*/a1/json", "GET /v1.52/containers/a2/json", false), ("^DELETE.*a1", "DELETE /v1.52/containers/a1", true), ("a.", "a", false),
+    ] { assert finds(pattern, text) == want }
+}
+
+test "a rule skips, applies and stops" {
+    let rules = std.json.decode<Vec<Rule>>(r#"[{"match":"^GET","skip":1,"times":2},{"match":"x"}]"#)?
+    let counts = Counts { seen: [0, 0], changed: 0 }
+    assert rule(rules, "GET /", mut counts).is_none()
+    assert rule(rules, "POST /", mut counts).is_none()
+    assert rule(rules, "GET /x", mut counts) == .Some(0)
+    assert rule(rules, "GET /", mut counts) == .Some(0)
+    assert rule(rules, "GET /", mut counts).is_none()
+    // The first rule applied before, so the second rule did not count that request.
+    assert rule(rules, "GET /x", mut counts) == .Some(1)
+    assert rule(rules, "GET /x", mut counts).is_none()
+}
+
+test "a wrong rule or container field fails" {
+    assert (try std.json.decode<Vec<Rule>>(r#"[{"match":"x","time":2}]"#)).is_err()
+    let engine = sample()?
+    let rules = std.json.decode<Vec<Rule>>(r#"[{"match":"x","edit":{"a1":{"status":"running"}}},{"match":"x","edit":{"a1":{"state":"running"}}}]"#)?
+    assert (try edit(mut engine, rules[0])).is_err()
+    assert edit(mut engine, rules[1])?
+    assert engine.containers[0].state == "running" && engine.containers[0].name == "job"
+}
+
+test "removal follows Docker" {
+    let engine = sample()?
+    for (method, target, status) in [
+        ("DELETE", "/v1.52/containers/server", 409u64), ("DELETE", "/v1.52/containers/none", 404), ("DELETE", "/v1.52/volumes/data", 409),
+        ("DELETE", "/v1.52/volumes/none", 404), ("DELETE", "/v1.52/images/i", 500), ("DELETE", "/containers/a1", 500), ("POST", "/v1.52/containers/a1", 500),
+    ] { assert ask(mut engine, method, target)?.0 == status }
+    assert engine.containers.len() == 2 && engine.volumes.len() == 2
+    assert ask(mut engine, "DELETE", "/v1.52/containers/a1")? == (204, "")
+    assert engine.containers.len() == 1 && engine.containers[0].id == "b2"
+    assert ask(mut engine, "DELETE", "/v1.52/volumes/data")? == (204, "")
+    assert engine.volumes.len() == 1 && engine.volumes[0].name == "free"
+}
+
+test "readings" {
+    let engine = sample()?
+    let (_, list) = ask(mut engine, "GET", "/v1.52/containers/json?all=1")?
+    assert list.contains(r#""Names":["/job"]"#) && list.contains(r#""Name":"data","Source":"/var/lib/docker/volumes/data/_data""#)
+    assert list.contains(r#"{"Type":"bind","Source":"/x"}"#)
+    assert ask(mut engine, "GET", "/v1.52/containers/json")?.0 == 500
+    assert ask(mut engine, "POST", "/v1.52/containers/json?all=1")?.0 == 500
+    assert ask(mut engine, "GET", "/v1.52/containers/b2/json")?.1.contains(r#""Running":true"#)
+    let (_, volumes) = ask(mut engine, "GET", "/v1.52/volumes")?
+    assert volumes.contains(r#""Name":"data""#) && volumes.contains(r#""Labels":null"#)
+    let (_, loose) = ask(mut engine, "GET", "/v1.52/volumes?filters=%7B%22dangling%22%3A%5B%22true%22%5D%7D")?
+    assert !loose.contains(r#""Name":"data""#) && loose.contains(r#""Name":"free""#)
+    assert ask(mut engine, "GET", "/v1.52/volumes?filters=x")?.0 == 500
+    assert ask(mut engine, "GET", "/v1.52/system/df?type=volume")?.1.contains(r#""UsageData":{"Size":30000000,"RefCount":1}"#)
+    assert ask(mut engine, "GET", "/v1.52/system/df")?.0 == 500
+    assert ask(mut engine, "GET", "/v1.52/system/df?type=build-cache")?.1.contains(r#""InUse":true"#)
+    assert ask(mut engine, "GET", "/v1.52/images/i/json")? == (200, r#"{"Id":"i","Config":{"Labels":{"m":"1"}}}"#)
+    assert ask(mut engine, "GET", "/v1.52/images/none/json")? == (200, r#"{"Id":"none","Config":{}}"#)
+    let time = r#""SystemTime":"2026-01-01T08:00:00.500000000+08:00""#
+    assert ask(mut engine, "GET", "/v1.52/info")?.1.contains(time)
+    engine.info.insert("Name", .Null)
+    let (_, info) = ask(mut engine, "GET", "/v1.52/info")?
+    assert info.contains(r#""Name":null"#) && !info.contains("orbstack")
+}
+
+test "file names" {
+    let id = std.text.join(Vec.filled(64, "a"), "")
+    for (target, want) in [
+        ("/v1.44/containers/json?all=1", "list"), ("/containers/json", "list"), ("/containers/json?size=1", "wide"),
+        ("/system/df?type=image", "image"), ("/v1.44/system/df?type=build-cache", "build-cache"), ("/system/df", "wide"), ("/system/df?type=container", "wide"),
+        ("/containers/$id/json?size=1", id.clone()), ("/containers/$id/json", "wide"), ("/containers/${id}a/json?size=1", "wide"), ("/info", "wide"),
+    ] { assert file_name(target) == want }
+}
+
+test "answers on the wire" {
+    assert wire(reply(200, "{\"a\":\"0123456789\"}"), false).to_str()? ==
+        "HTTP/1.1 200 \r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n12\r\n{\"a\":\"0123456789\"}\r\n0\r\n\r\n"
+    assert wire(reply(200, ""), false).to_str()?.ends_with("chunked\r\n\r\n0\r\n\r\n")
+    assert wire(reply(500, "{}"), true).to_str()?.ends_with("Content-Length: 2\r\n\r\n{}")
+    assert wire(reply(204, ""), false).to_str()? == "HTTP/1.1 204 \r\nConnection: close\r\n\r\n"
+}
+
+/// Sends one request through a real socket pair and returns the bytes that come back.
+priv fn send(mode: str, line: str, counts: view std.sync.Mutex<Counts>) -> str
+    needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let (near, far) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move near)
+    {
+        defer std.sys.Net.close_quiet(move far)
+        std.sys.Net.send(near, "$line HTTP/1.1\r\nHost: docker\r\n\r\n")?
+        serve(far, mode, false, counts)?
+    }
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(near, mut out, 4096)? > 0 {}
+    out.to_str()?
+}
+
+test "requests change the saved engine only when they must" {
+    provide { std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let text = std.json.encode(sample()?)
+        let kept = "$text\n"
+        std.sys.write_text("engine.json", kept)?
+        let counts = std.sync.Mutex.new(Counts { seen: [], changed: 0 })
+        defer release(move counts)
+        assert send("engine", "GET /v1.52/containers/a1/json", counts)?.starts_with("HTTP/1.1 200 ")
+        assert std.sys.Fs.read_text("engine.json")? == kept
+        std.sys.write_text("rules.json", r#"[{"match":"^DELETE","status":500},{"match":"^DELETE","drop":true}]"#)?
+        assert send("engine", "DELETE /v1.52/containers/a1", counts)?.starts_with("HTTP/1.1 500 ")
+        assert std.sys.Fs.read_text("engine.json")? == kept
+        assert send("engine", "DELETE /v1.52/containers/a1", counts)? == ""
+        assert !std.sys.Fs.read_text("engine.json")?.contains("a1")
+        assert std.sys.Fs.read_text("api.log")? ==
+            "GET /v1.52/containers/a1/json\nDONE GET /v1.52/containers/a1/json\nDELETE /v1.52/containers/a1\nDONE DELETE /v1.52/containers/a1\nDELETE /v1.52/containers/a1\nDONE DELETE /v1.52/containers/a1\n"
+    }
+}
+
+test "a slow answer does its work first" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        std.sys.write_text("engine.json", std.json.encode(sample()?))?
+        std.sys.write_text("rules.json", r#"[{"match":"^DELETE","hang":7,"body":"late"}]"#)?
+        let r = engine_reply("DELETE", "/v1.52/containers/a1", mut Counts { seen: [], changed: 0 })?
+        assert r.slow == 7 && !r.drop && r.body.to_str()? == "late"
+        assert !std.sys.Fs.read_text("engine.json")?.contains("a1")
+    }
+}
+
+test "files answer byte for byte" {
+    provide { std.sys.MemFs, std.sys.Unix.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("engine")?
+        std.sys.write_text("engine/image", "{}  {}")?
+        std.sys.write_text("engine/list", "[]")?
+        std.sys.write_text("engine/volume", "{}")?
+        std.sys.write_text("trouble", "list fails\nvolume gone\n")?
+        let counts = std.sync.Mutex.new(Counts { seen: [], changed: 0 })
+        defer release(move counts)
+        assert send("files", "GET /system/df?type=image", counts)?.ends_with("6\r\n{}  {}\r\n0\r\n\r\n")
+        assert send("files", "GET /containers/json", counts)?.starts_with("HTTP/1.1 500 ")
+        assert send("files", "GET /system/df?type=volume", counts)?.starts_with("HTTP/1.1 404 ")
+        assert send("files", "GET /system/df?type=build-cache", counts)?.starts_with("HTTP/1.1 404 ")
+        assert send("files", "DELETE /containers/json", counts)?.starts_with("HTTP/1.1 501 ")
+        assert std.sys.Fs.read_text("api.log")? == "image\nlist\nvolume\nbuild-cache\n"
+    }
+}

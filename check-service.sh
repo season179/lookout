@@ -1,11 +1,11 @@
 #!/bin/bash
 # Exercise real locking, state replacement and readout with isolated home and probes.
-# Usage: check-service.sh [basics|regressions|cleanup|docker]. Without an argument, all parts run.
+# Usage: check-service.sh [basics|regressions|cleanup|orbstack|docker]. Without an argument, all parts run.
 # The regressions include the Docker part.
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all}
-case $part in all|basics|regressions|cleanup|docker) ;; *) echo 'use basics, regressions, cleanup or docker' >&2; exit 2 ;; esac
+case $part in all|basics|regressions|cleanup|orbstack|docker) ;; *) echo 'use basics, regressions, cleanup, orbstack or docker' >&2; exit 2 ;; esac
 root=$PWD
 realhome=$HOME
 testroot=$(cd "$(mktemp -d)" && pwd -P)
@@ -128,6 +128,17 @@ case $1 in
     if [[ -e "$HOME/cleanup-hangs" ]]; then trap '' TERM; for (( n = 0; n < 20; n++ )); do sleep 1; done; fi
     [[ ! -e "$HOME/cleanup-fails" ]] || exit 1
     cp "$HOME/cleanup" "$HOME/.local/state/lookout/cleanup.json" ;;
+  --orbstack-check)
+    # The scan has finished its own work and released its own lock.
+    [[ -e /dev/fd/9 ]] && fd=open || fd=closed
+    exec 8>>"$HOME/.local/state/lookout/lock"
+    /usr/bin/lockf -s -t 0 8 && lock=free || lock=held
+    echo "$PWD $# $fd $lock $(jq .now "$HOME/.local/state/lookout/latest.json") $(grep -c . "$HOME/cleanup.log" 2>/dev/null)" >> "$HOME/orbstack.log"
+    if [[ -e "$HOME/orbstack-hangs" ]]; then trap '' TERM; for (( n = 0; n < 20; n++ )); do sleep 1; done; fi
+    [[ ! -e "$HOME/orbstack-fails" ]] ;;
+  --orbstack)
+    printf '%s\n' "$PWD" "$@" > "$HOME/orbstack.args"
+    exit 3 ;;
   *) exit 64 ;;
 esac
 SH
@@ -272,6 +283,94 @@ check 'cleanup: a damaged disk report does not hide worktrees' json '.disk==null
 fi
 if [[ $part == cleanup ]]; then
   echo "Cleanup checks: $passed passed, $failed failed"
+  [[ $failed == 0 ]]
+  exit
+fi
+
+# OrbStack cleanup. disk-app/verify.sh tests the app itself. This tests how the command and the scan use it.
+if [[ $part == all || $part == orbstack ]]; then
+case_home orbstack
+calls() { [[ $(cat "$HOME/orbstack.log" 2>/dev/null | wc -l | tr -d ' ') == "$1" ]]; }
+mkdir "$HOME/.clove"
+report='{"now":1,"complete":true,"incidents":[],"visibleCount":0}'
+echo "$report" > "$HOME/cleanup"
+check 'orbstack: a scan without a setting succeeds' lookout scan
+check 'orbstack: without a setting the app is not asked' calls 0
+echo '{}' > "$state/orbstack-policy.json"
+check 'orbstack: a scan with a setting succeeds' lookout scan
+check 'orbstack: the app is asked once, last, from home, without any scan lock' \
+  test "$(cat "$HOME/orbstack.log")" = "$HOME 1 closed free $(jq .now "$file") 2"
+touch "$HOME/orbstack-fails"
+check 'orbstack: a failed check does not fail the scan' lookout scan
+check 'orbstack: the failed check was attempted' calls 2
+rm "$HOME/orbstack-fails"
+touch "$HOME/cleanup-fails"
+check 'orbstack: a failed worktree check does not fail the scan' lookout scan
+check 'orbstack: a failed worktree check does not stop this check' calls 3
+printf 'not json' > "$HOME/sample"
+check 'orbstack: a failed disk scan fails' refused "$HOME/src/lookout" scan
+check 'orbstack: a failed disk scan does not ask the app' calls 3
+sample 400000000000 ok '[]'
+# The time limit is shortened only in this copy.
+sed -i '' 's/timeout -k 1 75 /timeout -k 1 1 /' "$HOME/src/lookout"
+check 'orbstack: the limit was shortened for this test' refused cmp "$root/lookout" "$HOME/src/lookout"
+touch "$HOME/orbstack-hangs"
+SECONDS=0
+check 'orbstack: a hung check does not fail the scan' lookout scan
+check 'orbstack: a hung check is stopped' test "$SECONDS" -lt 8
+rm "$HOME/orbstack-hangs"
+rm "$state/orbstack-policy.json"; ln -s /nowhere "$state/orbstack-policy.json"
+check 'orbstack: a scan with a linked setting succeeds' lookout scan
+check 'orbstack: the app decides about a linked setting' calls 5
+
+code=0; lookout orbstack preview --json 'a b' >/dev/null 2>&1 || code=$?
+check 'orbstack: the exit code of the app is kept' test "$code" = 3
+check 'orbstack: the arguments are kept' test "$(cat "$HOME/orbstack.args")" = "$HOME
+--orbstack
+preview
+--json
+a b"
+code=0; lookout orbstack >/dev/null 2>&1 || code=$?
+check 'orbstack: no argument is no argument' test "$code:$(wc -l < "$HOME/orbstack.args" | tr -d ' ')" = 3:2
+check 'orbstack: another command still takes no argument' refused "$HOME/src/lookout" status --json
+rm "$HOME/orbstack.args"
+mv "$app" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$app"
+check 'orbstack: a linked app is refused' refused "$HOME/src/lookout" orbstack preview
+rm "$app"; mv "$HOME/elsewhere" "$app"
+echo '{}' > "$HOME/policy"; ln -sfn "$HOME/policy" "$state/orbstack-policy.json"
+before=$(cat "$HOME/orbstack.log" | wc -l | tr -d ' ')
+for folder in Contents/MacOS Contents; do
+  mv "$HOME/Applications/Lookout.app/$folder" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/Applications/Lookout.app/$folder"
+  check "orbstack: a linked $folder is refused" refused "$HOME/src/lookout" orbstack preview
+  check "orbstack: a scan with a linked $folder succeeds" lookout scan
+  check "orbstack: a scan does not run a linked $folder" calls "$before"
+  rm "$HOME/Applications/Lookout.app/$folder"; mv "$HOME/elsewhere" "$HOME/Applications/Lookout.app/$folder"
+done
+mv "$HOME/Applications" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/Applications"
+check 'orbstack: a linked Applications folder is refused' refused "$HOME/src/lookout" orbstack preview
+check 'orbstack: a scan with a linked Applications folder succeeds' lookout scan
+check 'orbstack: a scan does not run an app in a linked Applications folder' calls "$before"
+rm "$HOME/Applications"; mv "$HOME/elsewhere" "$HOME/Applications"
+check 'orbstack: a scan with the real app succeeds' lookout scan
+check 'orbstack: the real app runs again' calls $((before + 1))
+rm -f "$HOME/orbstack.args"
+rm "$app"
+check 'orbstack: a missing app is refused' refused "$HOME/src/lookout" orbstack preview
+check 'orbstack: a refused app does not run' absent "$HOME/orbstack.args"
+
+# The command that was installed before this feature.
+case_home orbstack-upgrade
+mkdir -p "$HOME/src/disk-app" "$bin" "$state"
+cp "$root/disk-app/upgrade-command.sh" "$HOME/src/disk-app/"
+git -C "$root" show 70720c4:lookout > "$bin/lookout"
+check 'orbstack: the previous command is replaced' box "$HOME/src/disk-app/upgrade-command.sh"
+check 'orbstack: the new command is installed' cmp "$root/lookout" "$bin/lookout"
+check 'orbstack: the new command is 0700' mode 700 "$bin/lookout"
+echo '# local edit' >> "$bin/lookout"
+check 'orbstack: a changed command is not replaced' refused "$HOME/src/disk-app/upgrade-command.sh"
+fi
+if [[ $part == orbstack ]]; then
+  echo "OrbStack command checks: $passed passed, $failed failed"
   [[ $failed == 0 ]]
   exit
 fi
@@ -540,49 +639,12 @@ fi
 # Docker sizes. A fake API answers on a real socket in the test home. Socket paths must stay short.
 case_home d
 mkdir -p "$HOME/.orbstack/run" "$HOME/engine"
-cat > "$HOME/api.py" <<'PY'
-# Answers each request from one file in engine/. Each line of `trouble` changes one answer: KEY hangs|fails|gone.
-import os, re, socketserver, time
-from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlsplit
-def key(target):
-    url = urlsplit(target)
-    path, query = re.sub(r"^/v1\.\d+(?=/)", "", url.path), parse_qs(url.query)
-    if path == "/containers/json": return "wide" if "size" in query else "list"
-    if path == "/system/df":
-        return query["type"][0] if query.get("type") in (["image"], ["build-cache"], ["volume"]) else "wide"
-    found = re.fullmatch(r"/containers/([0-9a-f]{64})/json", path)
-    return found[1] if found and query.get("size") in (["1"], ["true"]) else "wide"
-class Api(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    def address_string(self): return "test"
-    def log_message(self, *a): pass
-    def do_GET(self):
-        name = key(self.path)
-        with open("api.log", "a") as f: f.write(name + "\n")
-        trouble = dict(line.split() for line in open("trouble"))
-        if trouble.get(name) == "hangs": time.sleep(20)
-        status, body = 200, b'{"message":"secret"}'
-        if trouble.get(name) == "fails": status = 500
-        elif trouble.get(name) == "gone" or not os.path.exists("engine/" + name): status = 404
-        else: body = open("engine/" + name, "rb").read()
-        try:
-            self.send_response(status)
-            self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body))
-        except OSError: pass
-class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
-    request_queue_size = 64
-Server(".orbstack/run/docker.sock", Api).serve_forever()
-PY
+HOME="$realhome" "$root/disk-app/tests/docker/build.sh" "$testroot/docker-api"
 trouble() { # trouble [KEY HOW]... replaces all earlier trouble
   if (( $# )); then printf '%s %s\n' "$@" > "$HOME/trouble"; else : > "$HOME/trouble"; fi
 }
 trouble
-(cd "$HOME" && exec /usr/bin/python3 -I api.py) >/dev/null 2>&1 &
+(cd "$HOME" && exec "$testroot/docker-api" files) >/dev/null 2>&1 &
 server=$!
 for (( n = 0; n < 50; n++ )); do [[ ! -S "$HOME/.orbstack/run/docker.sock" ]] || break; sleep 0.1; done
 check 'docker: the fake API started' test -S "$HOME/.orbstack/run/docker.sock"
