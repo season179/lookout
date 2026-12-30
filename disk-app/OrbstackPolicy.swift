@@ -199,8 +199,15 @@ struct OrbstackInventory {
 
     var now: OrbstackTime
     var root: String  // Docker's data folder.
-    var home = ""     // The home folder on the Mac.
     var rows: [OrbstackRow]
+    /// The home folder on the Mac. OrbStack shows all volumes below it, and Linux also sees the Mac below `/mnt/mac`.
+    var home = "" {
+        didSet {
+            let folder = orbstackPath(home).map { $0.map { $0.lowercased() } + ["orbstack", "docker", "volumes"] }
+            macFolders = folder.map { [$0, ["mnt", "mac"] + $0] } ?? []
+        }
+    }
+    private(set) var macFolders: [[String]] = []
     /// Nil if Docker gave no complete list. The volumes of a run can protect it, so nothing goes without this list.
     var volumes: [OrbstackVolume]? {
         didSet { devices = Dictionary((volumes ?? []).compactMap { volume in volume.Options?["device"].map { (volume.Name, $0) } }, uniquingKeysWith: { a, _ in a }) }
@@ -374,15 +381,9 @@ struct OrbstackInventory {
         return named || showsAll(parts) || [path(name), devices[name] ?? ""].compactMap(orbstackPath).contains { $0.starts(with: parts) || parts.starts(with: $0) }
     }
 
-    /// True for `~/OrbStack`, `~/OrbStack/docker` and `~/OrbStack/docker/volumes`, where OrbStack shows all volumes on the Mac.
-    /// The Mac ignores case, and Linux also sees its files below `/mnt/mac`.
+    /// True for the folder where OrbStack shows all volumes on the Mac, and for each folder above it. The Mac ignores case.
     private func showsAll(_ parts: [Substring]) -> Bool {
-        let end = ["orbstack", "docker", "volumes"]
-        guard let last = parts.last, end.contains(last.lowercased()) else { return false }  // Almost every path stops here.
-        var path = parts.map { $0.lowercased() }
-        if path.starts(with: ["mnt", "mac"]) { path.removeFirst(2) }
-        let homes = [orbstackPath(home)?.map { $0.lowercased() }, path.first == "users" ? Array(path.prefix(2)) : nil]
-        return homes.contains { $0.map { path.count > $0.count && ($0 + end).starts(with: path) } == true }
+        macFolders.contains { folder in parts.count <= folder.count && zip(parts, folder).allSatisfy { $0.lowercased() == $1 } }
     }
 
     private func aliased(_ name: String) -> Bool { devices.contains { $0.key != name && overlaps($0.value, name) } }

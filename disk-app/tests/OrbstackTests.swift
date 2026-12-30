@@ -96,8 +96,8 @@ private struct World {
     /// The path shows files of the volume: its own folder, or the folder that its `device` option names.
     func shows(_ path: String?, _ store: Store) -> Bool {
         guard let path else { return false }
-        // OrbStack shows all volumes here too.
-        if ["", "/docker", "/docker/volumes"].contains(where: { [home + "/OrbStack" + $0, "/mnt/mac" + home + "/OrbStack" + $0, home + "/orbstack" + $0].contains(path) }) { return true }
+        // OrbStack shows all volumes here too, and in each folder above.
+        if ["", "/mnt/mac"].contains(where: { ($0 + home + "/OrbStack/docker/volumes/").lowercased().hasPrefix(path.lowercased() + "/") }) { return true }
         return path.contains("/OrbStack/docker/volumes/\(store.name)/") || [store.path, store.options?["device"]].contains { $0.map { $0.hasPrefix(path) || path.hasPrefix($0) } ?? false }
     }
     /// By name, by a bind mount, or through another volume with the same files.
@@ -470,6 +470,13 @@ struct OrbstackTests {
             ("a kept volume below a bind mount of the Mac OrbStack folder", ["job", "helper", "volume"], { keepOther($0); $0.boxes[0].binds = ["/Users/x/OrbStack"] }),
             ("a held volume below another volume that points to the Mac folder", ["job", "helper", "volume"], { hold($0, .volume, "database"); $0.stores[3].options = ["type": "none", "o": "rbind", "device": "/Users/x/OrbStack/docker"]
                 $0.boxes[0].volumes = ["detached-database"] }),
+            ("a held volume below a bind mount of the home folder", ["job", "helper", "volume"], { hold($0, .volume, "database"); $0.boxes[0].binds = ["/Users/x"] }),
+            ("a held volume below a bind mount of all home folders", ["job", "helper", "volume"], { hold($0, .volume, "database"); $0.boxes[1].binds = ["/Users/y/../../users/"] }),
+            ("a held volume below a bind mount of the home folder through Linux", ["job", "helper", "volume"], { hold($0, .volume, "database"); $0.boxes[0].binds = ["/mnt/mac/Users/x/."] }),
+            ("a held volume below another volume that points to the home folder", ["job", "helper", "volume"], { hold($0, .volume, "database"); $0.stores[3].options = ["type": "none", "o": "rbind", "device": "/Users/x"]
+                $0.boxes[0].volumes = ["detached-database"] }),
+            ("nothing, if a path only looks like the home folder", [], { hold($0, .volume, "database"); $0.stores[3].options = ["device": "/Users/y"]
+                $0.boxes[0].binds = ["/Users/y", "/Users/y/OrbStack", "/Users/y/OrbStack/docker/volumes", "/mnt/mac/Users/y", "/mnt/machine/Users/x", "/Users/x/work", "/Users/xy", "/Users/x-\(runC)", "/backup/Users/x", "/home/x"] }),
             ("another volume that points to the Mac volume folder", ["volume"], { $0.stores[3].options = ["type": "none", "o": "bind", "device": "/Users/x/OrbStack/docker/volumes/"] }),
             ("a bind mount of the Mac folder by a container without labels", ["volume"], { $0.boxes[3].binds = ["/Users/x/OrbStack"] }),
             ("nothing, if a path only looks like the Mac folder", [], { hold($0, .volume, "database"); $0.stores[3].options = ["device": "/Users/x/src/OrbStack"]
@@ -887,6 +894,7 @@ struct OrbstackTests {
             ("a shorter volume list", { engine in edit(engine, "/volumes") { $0 = ["Volumes": [] as [Any], "Warnings": NSNull()] }; engine.check(); engine.trouble = { _, _, _ in nil } }),
         ]
         for (use, stranger) in [("a volume mount", Box(id: id(8), name: "stranger", labels: [:], volumes: [name])), ("a bind mount", Box(id: id(8), name: "stranger", labels: [:], binds: ["/var/lib/docker/tmp/.."])),
+                                ("a bind mount of the home folder", Box(id: id(8), name: "stranger", labels: [:], binds: ["/Users/x"])),
                                 ("a bind mount on the Mac", Box(id: id(8), name: "stranger", labels: [:], binds: ["/Users/x/OrbStack/docker"])),
                                 ("another run", Box(id: id(8), name: "stranger", labels: [mark: "disposable-test", runLabel: runC], state: "created", volumes: [name]))] {
             for (label, change) in paths {
@@ -997,6 +1005,8 @@ struct OrbstackTests {
             ("a bind mount under the Mac path", [:], [], ["/Users/x/OrbStack/docker/volumes/\(name)/logs"]),
             ("a bind mount of the Mac volume folder", [:], [], ["/Users/x/OrbStack/docker/volumes"]), ("a bind mount of the Mac Docker folder", [:], [], ["/Users/x/OrbStack/docker"]),
             ("a bind mount of the Mac OrbStack folder", [:], [], ["/Users/x/OrbStack"]), ("a bind mount of the Mac folder with dots", [:], [], ["/Users/x/src/../OrbStack/docker/"]),
+            ("a bind mount of the home folder", [:], [], ["/Users/x"]), ("a bind mount of all home folders", [:], [], ["/Users"]), ("a bind mount of the whole Mac", [:], [], ["/mnt/mac"]),
+            ("a bind mount of the home folder through Linux", [:], [], ["/mnt/mac/Users/x"]), ("a bind mount above the whole Mac", [:], [], ["/mnt"]),
             ("a bind mount of the Mac folder in small letters", [:], [], ["/Users/x/orbstack/docker"]), ("a bind mount of the Mac folder through Linux", [:], [], ["/mnt/mac/Users/x/OrbStack/docker/volumes"]),
         ] as [(String, [String: String], [String], [String])] {
             for (skew, dies) in [(0.0, false), (30, false), (59, false), (30, true)] {
@@ -1020,7 +1030,7 @@ struct OrbstackTests {
         }
         for listed in [true, false] {
             // The home folder is not always below /Users.
-            let engine = scene(); engine.home = "/Volumes/Data/me"; engine.saved!.volumes = []; engine.boxes = [Box(id: id(8), name: "stranger", labels: [:], binds: ["/Volumes/Data/me/OrbStack"])]
+            let engine = scene(); engine.home = "/Volumes/Data/me"; engine.saved!.volumes = []; engine.boxes = [Box(id: id(8), name: "stranger", labels: [:], binds: ["/Volumes/Data"])]
             if !listed { fail(engine, ["/volumes"]) }
             engine.check(); engine.trouble = { _, _, _ in nil }; engine.boxes = []
             for _ in 0..<5 { engine.pass(day + 60); engine.check() }
@@ -1036,7 +1046,8 @@ struct OrbstackTests {
             check("shared: use through a volume that Docker does not list counts", engine.has(name))
         }
         for (label, times, volumes, binds) in [("a list that fails once", 1, ["database"], ["/var/lib/docker"]), ("a failed list and an unrelated container", Int.max, [],
-            ["/Users/x/work", "/var/lib/docker/volumes2", "/Users/x/src/OrbStack", "/tmp/work-\(runC)/OrbStack/docker/volumes", "/Users/x/OrbStack/docker/containers"])] {
+            ["/Users/x/work", "/var/lib/docker/volumes2", "/Users/x/src/OrbStack", "/tmp/work-\(runC)/OrbStack/docker/volumes", "/Users/x/OrbStack/docker/containers",
+             "/Users/y", "/Users/y/OrbStack/docker/volumes", "/mnt/mac/Users/y", "/Users/xy"])] {
             let engine = scene(); engine.boxes = [Box(id: id(8), name: "server", labels: [:], volumes: volumes, binds: binds)]
             engine.stores.removeFirst(); fail(engine, ["/volumes"], times: times)
             let result = engine.check()
@@ -1182,7 +1193,7 @@ struct OrbstackTests {
                 box.autoRemove = pick(false, [true])
                 box.network = pick("bridge", ["container:" + id(1)]); box.pid = pick("", ["container:c2"]); box.links = pick([], [["/c3:/c\(n)/db"]])
                 box.volumes = pick([], [engine.stores.prefix(1).map(\.name), engine.stores.map(\.name)])
-                box.binds = pick([], [engine.stores.suffix(1).map(\.path), ["/x/y"], ["/x"], ["/Users/x/OrbStack/docker"], ["/Users/x/src/OrbStack"]])
+                box.binds = pick([], [engine.stores.suffix(1).map(\.path), ["/x/y"], ["/x"], ["/Users/x/OrbStack/docker"], ["/Users/x/src/OrbStack"], ["/Users"], ["/Users/y"]])
                 return box
             }
             if pick(false, [true]) { engine.apply([.keepContainer, .keepRun, .keepVolume].randomElement(using: &random)!) }

@@ -254,7 +254,7 @@ After `keep` or `disable` returns, Lookout sends no new removal for what they co
 
 Images pass their labels to every container, and `docker commit` copies container labels to the new image. A label that the image also has therefore marks nothing. Never put these labels in a Dockerfile.
 
-A bind mount of `~/OrbStack`, or of its `docker` or `docker/volumes` folder, counts as use of every volume. A bind mount of your whole home folder does not.
+A bind mount of `~/OrbStack/docker/volumes`, or of any folder above it, counts as use of every volume. That includes your whole home folder: a development container that mounts it protects all volumes that exist at that time for good. Mount only the project folder to avoid this.
 
 Once Lookout has seen another run use a volume, that volume stays for good, also after a disable, a clock change, or a new volume with the same name. Every volume from before a certain moment also stays for good if Lookout then loses its record, if its list of 500 volumes is full of shared ones, or if Docker twice gives no volume list while a container uses a volume or a folder above all volumes. Remove those yourself.
 

@@ -263,7 +263,8 @@ final class OrbstackRunner {
             }
             // The containers come after the volumes, because Docker does not refuse to remove a volume below a bind mount.
             let rows: [OrbstackRow] = try ask("/containers/json?all=1", "the containers", seconds: 10)
-            var found = OrbstackInventory(now: before.now, root: info?.DockerRootDir ?? "", home: host.home, rows: rows)
+            var found = OrbstackInventory(now: before.now, root: info?.DockerRootDir ?? "", rows: rows)
+            found.home = host.home
             var evidence = found
             evidence.volumes = all
             // Shared use counts, even if the rest of this reading fails. A volume that is only new is on the next list.
