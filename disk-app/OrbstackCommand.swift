@@ -115,7 +115,7 @@ private func hold(_ kind: OrbstackHold.Kind, _ value: String) throws {
         throw OrbstackProblem.stop("\(kind == .run ? "A run must be a UUID" : "This is not a valid name or ID").")
     }
     // UUIDs ignore case, so one run has one hold.
-    var id = kind == .run ? value.lowercased() : value, name = id, run: String?
+    var id = kind == .run ? value.lowercased() : value, name = id, run: String?, offline = false
     if kind != .run {
         let runner = OrbstackRunner(.live, engine: nil)
         do {
@@ -126,21 +126,41 @@ private func hold(_ kind: OrbstackHold.Kind, _ value: String) throws {
         } catch OrbstackProblem.unavailable(let why) {
             // A full container ID or a volume name is exact without Docker.
             guard kind == .volume || orbstackIsID(value) else { throw OrbstackProblem.unavailable(why + " Use the full container ID to keep it now.") }
-            print("OrbStack is not available, so Lookout could not read the test run. The rest of the run is protected only while this \(kind.rawValue) exists.")
+            offline = true
         }
     }
+    var runs: [String] = [], reused = false
     try change { settings in
-        settings.keep.removeAll { $0.kind == kind && $0.id == id }
-        guard settings.keep.count < 500 else { throw OrbstackProblem.stop("Lookout can keep 500 holds. End one first.") }
-        settings.keep.append(OrbstackHold(kind: kind, id: id, name: name, run: run, since: Int(Date().timeIntervalSince1970)))
+        // Only `unkeep` ends a protection. A hold keeps the run that it has, and a name that a new run uses gets a second hold.
+        let old = settings.keep.indices.filter { settings.keep[$0].kind == kind && settings.keep[$0].id == id }
+        let same = run == nil ? old.first : old.first { settings.keep[$0].run?.lowercased() == run?.lowercased() } ?? old.first { settings.keep[$0].run == nil }
+        if let same {
+            let hold = settings.keep[same]
+            if offline { name = hold.name }
+            settings.keep[same] = OrbstackHold(kind: kind, id: id, name: name, run: hold.run ?? run, since: hold.since)
+        } else {
+            guard settings.keep.count < 500 else { throw OrbstackProblem.stop("Lookout can keep 500 holds. End one first.") }
+            settings.keep.append(OrbstackHold(kind: kind, id: id, name: name, run: run, since: Int(Date().timeIntervalSince1970)))
+            reused = !old.isEmpty
+        }
+        runs = settings.keep.filter { $0.kind == kind && $0.id == id }.compactMap(\.run)
     }
-    print("Kept: \(kind.rawValue) \(name)\(run == nil ? "" : " and the rest of its test run").")
+    if offline {
+        print(runs.isEmpty ? "OrbStack is not available, so Lookout could not read the test run. The rest of the run is protected only while this \(kind.rawValue) exists."
+            : "OrbStack is not available. Your earlier hold stays as it was.")
+    }
+    if reused { print("An earlier \(kind.rawValue) with this name was in another test run. That run stays protected too.") }
+    print("Kept: \(kind.rawValue) \(name)\(runs.isEmpty ? "" : " and " + runText(runs)).")
     print("End this protection: lookout orbstack unkeep \(kind.rawValue) \(id)")
 }
 
+private func runText(_ runs: [String]) -> String { "test run\(runs.count == 1 ? "" : "s") " + runs.joined(separator: ", ") }
+
 private func release(_ kind: OrbstackHold.Kind, _ value: String) throws {
+    var runs: [String] = []
     try change { settings in
-        let before = settings.keep.count
+        let all = settings.keep, before = all.count
+        defer { runs = all.filter { !settings.keep.contains($0) }.compactMap(\.run) }
         settings.keep.removeAll { $0.kind == kind && ($0.id == value || (kind == .run && $0.id.lowercased() == value.lowercased())) }
         if settings.keep.count == before {
             // Two holds can share a name after a container is created again.
@@ -150,7 +170,7 @@ private func release(_ kind: OrbstackHold.Kind, _ value: String) throws {
             settings.keep.removeAll { $0.kind == kind && $0.name == value }
         }
     }
-    print("The protection of \(kind.rawValue) \(value) has ended.")
+    print("The hold on \(kind.rawValue) \(value) has ended.\(runs.isEmpty ? "" : " It also covered \(runText(runs)).")")
 }
 
 private func jobNote() -> String? {
@@ -379,7 +399,7 @@ struct OrbstackReport: Encodable {
         lines += problems.map { "  Problem: " + $0 }
         if let due { lines.append("Next check: \(running ? "running now" : due <= Int(Date().timeIntervalSince1970) ? "with the next disk scan" : "after " + Self.time(due)).") }
         lines.append("Holds: \(keep.count).")
-        lines += keep.map { "  \($0.kind.rawValue) · \($0.name) · \($0.id)" }
+        lines += keep.map { "  \($0.kind.rawValue) · \($0.name) · \($0.id)" + ($0.run.map { " · run " + $0 } ?? "") }
         guard let last = results.last else { return (lines + ["No check has run yet."]).joined(separator: "\n") }
         let outcome = switch last.outcome {
         case .running: "running"

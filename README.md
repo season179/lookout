@@ -240,7 +240,7 @@ Docker labels cannot change after creation. For something that already exists, u
 lookout orbstack keep container test-NAME   # Also accepts: volume NAME, or run UUID
 ```
 
-A label or a hold on any container or volume protects its whole test run. A kept volume also protects every container that uses it, from any run: by name, through a bind mount of its files, or through another volume that points to them. Holds stay until you run `unkeep`, also while cleanup is off. If OrbStack is not running, Lookout cannot read the run of a container or volume that you hold. The rest of that run is then protected for as long as the held item exists.
+A label or a hold on any container or volume protects its whole test run. A kept volume also protects every container that uses it, from any run: by name, through a bind mount of its files, or through another volume that points to them. Holds stay until you run `unkeep`, also while cleanup is off. If OrbStack is not running when you first hold a container or volume, Lookout cannot read its run. The rest of that run is then protected for as long as the held item exists. Repeat the command when OrbStack runs to add the run. Repeating `keep` never removes a protection: if a new volume with a kept name belongs to another run, Lookout keeps both runs. `unkeep` ends all of it.
 
 After `keep` or `disable` returns, Lookout sends no new removal for what they cover. Docker can still finish a request that it already received, for example from a check that was killed.
 

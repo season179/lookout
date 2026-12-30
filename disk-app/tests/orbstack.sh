@@ -350,6 +350,76 @@ check 'held: a check succeeds' exits 0 daily
 check 'held: the container with the bind mount stays' saved '.results[-1].counts=={"container-held":1,"volume-held":1}'
 check 'held: an unkeep succeeds' exits 0 orb unkeep volume detached-database
 
+# A second keep never weakens a hold, also without the engine or when another run took the name.
+holds() { jq -c '.keep' "$state/orbstack-policy.json"; }
+older() { jq -c '.keep[].since = 1700000000' "$state/orbstack-policy.json" > "$tmp/older"; cp "$tmp/older" "$state/orbstack-policy.json"; }
+offline() { mv "$HOME/.orbstack/run/docker.sock" "$HOME/away"; }
+online() { mv "$HOME/away" "$HOME/.orbstack/run/docker.sock"; }
+cache() { store cache "{\"local.lookout.run\":\"$1\"}" 4000; }
+jobs() { one 1 job "$(marked $run1)" exited 1500; one 2 sibling "$(marked "${1:-$run1}")" exited 1500; }
+actions() { json "[.containers[]|{(.name):.code}]|add==$1"; }
+for kind in container volume; do
+  [[ $kind == container ]] && item=$(id 1) text=job || item=cache text=cache
+  engine "$(jobs)" "$(cache $run1)"; due
+  check "again: a hold on a $kind succeeds" exits 0 orb keep $kind $text
+  older; want="[{\"id\":\"$item\",\"kind\":\"$kind\",\"name\":\"$text\",\"run\":\"$run1\",\"since\":1700000000}]"
+  check "again: the hold on a $kind has the run" test "$(jq -cS '.keep' "$state/orbstack-policy.json")" = "$want"
+  before=$(holds)
+  offline
+  for turn in 1 2; do
+    check "again: the $kind can be kept without the engine ($turn)" exits 0 orb keep $kind "$item"
+    check "again: the hold on a $kind is the same ($turn)" test "$(holds)" = "$before"
+    check "again: the reply names the $kind and its run ($turn)" says "Kept: $kind $text and test run $run1."
+    check "again: the reply has no wrong warning for a $kind ($turn)" none says 'could not read the test run'
+  done
+  check "again: a name that needs the engine changes no hold ($kind)" exits 69 orb keep container job
+  online
+  check "again: the $kind can be kept with the engine" exits 0 orb keep $kind "$text"
+  check "again: the hold on a $kind is still the same" test "$(holds)" = "$before"
+  [[ $kind == container ]] && engine "$(one 2 sibling "$(marked $run1)" exited 1500)" '' || engine "$(jobs)" ''
+  check "again: a $kind that is gone cannot be kept" exits 1 orb keep $kind "$item"
+  check "again: its hold stays ($kind)" test "$(holds)" = "$before"
+  check "again: a preview without the held $kind succeeds" exits 0 orb preview --json
+  check "again: the run of the held $kind stays" json '(.containers|length)>0 and all(.containers[]; .action=="protect" and .code=="held")'
+  : > "$log"
+  check "again: a check without the held $kind succeeds" exits 0 daily
+  check "again: a check without the held $kind removes nothing" asked DELETE 0
+  [[ $kind == volume ]] || check "again: an unkeep of a $kind succeeds" exits 0 orb unkeep $kind "$item"
+done
+# Another run now uses the name of the kept volume.
+engine "$(jobs $run2)" "$(cache $run2)"
+offline
+check 'reused: a keep without the engine succeeds' exits 0 orb keep volume cache
+check 'reused: a keep without the engine changes nothing' test "$(holds)" = "$before"
+online
+check 'reused: a keep succeeds' exits 0 orb keep volume cache
+check 'reused: the reply says that the old run stays' says 'That run stays protected too.'
+check 'reused: the reply names both runs' says "Kept: volume cache and test runs $run1, $run2."
+check 'reused: both runs are on record' test "$(jq -r '[.keep[]|.id,.run]|join(" ")' "$state/orbstack-policy.json")" = "cache $run1 cache $run2"
+before=$(holds)
+check 'reused: a second keep succeeds' exits 0 orb keep volume cache
+engine "$(jobs $run2)" "$(store cache null 9000)"
+check 'reused: a keep of a volume without a run succeeds' exits 0 orb keep volume cache
+offline; check 'reused: a last keep without the engine succeeds' exits 0 orb keep volume cache; online
+check 'reused: the holds are the same' test "$(holds)" = "$before"
+engine "$(jobs $run2)" ''
+check 'reused: a preview without the volume succeeds' exits 0 orb preview --json
+check 'reused: both runs stay' actions '{job:"held",sibling:"held"}'
+check 'reused: status works' exits 0 orb status
+check 'reused: status names the old run' says "volume · cache · cache · run $run1"
+check 'reused: an unkeep succeeds' exits 0 orb unkeep volume cache
+check 'reused: an unkeep names what it ends' says "It also covered test runs $run1, $run2."
+check 'reused: a preview after the unkeep succeeds' exits 0 orb preview --json
+check 'reused: only the holds protected the runs' actions '{job:"eligible",sibling:"eligible"}'
+# The first hold is made without the engine. A later keep adds what was not known.
+offline
+check 'first: a keep without the engine succeeds' exits 0 orb keep container "$(id 1)"
+check 'first: the reply warns about the run' says 'could not read the test run'
+online; older
+check 'first: a keep with the engine succeeds' exits 0 orb keep container job
+check 'first: the hold has the name, the run and its first time' test "$(jq -r '.keep[]|[.name,.run,.since]|join(" ")' "$state/orbstack-policy.json")" = "job $run1 1700000000"
+check 'first: an unkeep succeeds' exits 0 orb unkeep container job
+
 # The other container of the run ends again at the last container list, or a bind mount appears at the last volume list.
 engine "$(one 1 job "$(marked $run1)" exited 1500; one 2 helper "$(marked $run1)" exited 1500)" ''; due
 rules "[{\"match\":\"GET /v1.52/containers/json\",\"skip\":1,\"edit\":{\"$(id 2)\":{\"finished\":\"$(ago 1)\"}}}]"
