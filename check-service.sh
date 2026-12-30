@@ -346,6 +346,11 @@ for folder in Contents/MacOS Contents; do
   check "orbstack: a scan does not run a linked $folder" calls "$before"
   rm "$HOME/Applications/Lookout.app/$folder"; mv "$HOME/elsewhere" "$HOME/Applications/Lookout.app/$folder"
 done
+mv "$HOME/Applications" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/Applications"
+check 'orbstack: a linked Applications folder is refused' refused "$HOME/src/lookout" orbstack preview
+check 'orbstack: a scan with a linked Applications folder succeeds' lookout scan
+check 'orbstack: a scan does not run an app in a linked Applications folder' calls "$before"
+rm "$HOME/Applications"; mv "$HOME/elsewhere" "$HOME/Applications"
 check 'orbstack: a scan with the real app succeeds' lookout scan
 check 'orbstack: the real app runs again' calls $((before + 1))
 rm -f "$HOME/orbstack.args"

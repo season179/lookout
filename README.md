@@ -254,7 +254,7 @@ After `keep` or `disable` returns, Lookout sends no new removal for what they co
 
 Images pass their labels to every container, and `docker commit` copies container labels to the new image. A label that the image also has therefore marks nothing. Never put these labels in a Dockerfile.
 
-Once Lookout has seen another run use a volume, that volume stays for good, also after a disable, a clock change, or a new volume with the same name. If Lookout loses its record, or its list of 500 volumes is full of shared ones, every volume from before that moment stays. Remove those yourself.
+Once Lookout has seen another run use a volume, that volume stays for good, also after a disable, a clock change, or a new volume with the same name. Every volume from before a certain moment also stays for good if Lookout then loses its record, if its list of 500 volumes is full of shared ones, or if Docker twice gives no volume list while a container uses a volume or a folder above all volumes. Remove those yourself.
 
 `preview` also lists stopped containers and unused volumes without any Lookout label. Review those once by hand, one at a time. An unused volume can be the only copy of a database. Lookout never removes them and does not count them as space to recover.
 
@@ -274,7 +274,7 @@ Right before each removal, Lookout reads all containers and volumes again, then 
 
 **What can still go wrong:** Docker cannot remove an item "only if unchanged", so a short gap stays between the last reading and the removal. In that gap, a container can start and exit again, and its new output is lost. Another program can also remove a volume and create a new one with the same name, or bind-mount its files, and Docker does not refuse that. A UUID that you never use again makes this very unlikely.
 
-Results are in `lookout orbstack status`. They include why labeled items stayed. Docker's size estimate and the change in the Mac's free space are separate numbers. OrbStack can return space later, and other programs change free space too. Settings and results are private files, `orbstack-policy.json` and `orbstack-state.json`, in `~/.local/state/lookout/`.
+Results are in `lookout orbstack status`. They include why labeled items stayed. Docker's size estimate and the change in the Mac's free space are separate numbers. OrbStack can return space later, and other programs change free space too. Settings and results are private files, `orbstack-policy.json` and `orbstack-state.json`, in `~/.local/state/lookout/`. Cleanup refuses to run if `~/Applications`, `~/.local`, or a folder below them on the way to the app or these files is a link.
 
 ### Use it from a script
 
@@ -283,7 +283,7 @@ Results are in `lookout orbstack status`. They include why labeled items stayed.
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Done. For a preview, the answer is complete, even if it is empty. |
-| 1 | The command failed, or a saved file is damaged. |
+| 1 | The command failed, or a saved file is damaged or missing. |
 | 3 | The preview is partial, or a check would refuse to remove anything, for example because you turned cleanup on for another OrbStack engine. See `problems`. |
 | 64 | Wrong arguments. |
 | 69 | OrbStack is not available, or the engine at its socket is not a local OrbStack engine. |

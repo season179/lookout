@@ -173,6 +173,8 @@ struct OrbstackSeen: Codable, Equatable {
 func orbstackIsID(_ text: String) -> Bool {
     text.utf8.count == 64 && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
 }
+/// Sizes come from Docker or from a file, so their sum can be too large for a number.
+func orbstackSum(_ sizes: [Int]) -> Int { sizes.reduce(0) { sum, size in sum.addingReportingOverflow(max(size, 0)).overflow ? .max : sum + max(size, 0) } }
 func orbstackIsTime(_ seconds: Int) -> Bool { (0..<253_402_300_800).contains(seconds) }
 
 // MARK: - Decisions
@@ -373,25 +375,39 @@ struct OrbstackInventory {
 
     private func aliased(_ name: String) -> Bool { devices.contains { $0.key != name && overlaps($0.value, name) } }
 
+    /// The volume whose folder this path is in: below Docker's own folder, or below the one that OrbStack shows on the Mac.
+    private func folder(_ source: String?) -> String? {
+        guard let parts = source.flatMap(orbstackPath) else { return nil }
+        let text = "/" + parts.joined(separator: "/")
+        let place = text.range(of: root + "/volumes/", options: .anchored) ?? text.range(of: "/OrbStack/docker/volumes/")
+        return place.map { String(text[$0.upperBound...].prefix { $0 != "/" }) }
+    }
+
+    /// True if a container can use a volume that this reading cannot name. A bind mount above the volume folder reaches all
+    /// volumes, and a volume that Docker did not list can be another name for the files of one that it did not list either.
+    var hidesUse: Bool {
+        let names = volumes.map { Set($0.map(\.Name)) }, all = orbstackPath(root + "/volumes") ?? []
+        return rows.contains { row in
+            row.Mounts.contains { mount in
+                if mount.Type == "volume" { return names?.contains(mount.Name ?? "") != true }
+                return names == nil && mount.Type == "bind" && orbstackPath(mount.Source ?? "").map(all.starts(with:)) == true
+            }
+        }
+    }
+
     /// The next record of each marked volume. Shared use counts in every reading. Only a complete reading can show that a
     /// volume is unused, or that it is gone.
-    func observed(_ old: [OrbstackSeen], at time: Int) -> [OrbstackSeen] {
+    func observed(_ old: [OrbstackSeen], at time: Int, complete: Bool) -> [OrbstackSeen] {
         var next = old
         var listed: [String: OrbstackVolume] = [:]
-        if let volumes {
-            for volume in volumes where volume.labels[OrbstackLabel.volume] != nil && orbstackName(volume.Name) == volume.Name { listed[volume.Name] = volume }
-            next.removeAll { listed[$0.name] == nil }
-        }
-        let known = Set(next.map(\.name))
+        for volume in volumes ?? [] where volume.labels[OrbstackLabel.volume] != nil && orbstackName(volume.Name) == volume.Name { listed[volume.Name] = volume }
+        if complete { next.removeAll { listed[$0.name] == nil } }
+        let known = Set(next.map(\.name)), names = Set((volumes ?? []).map(\.Name))
         var new = Set(listed.keys)
-        // Without a volume list, only a UUID in the name can show that a volume belongs to a run.
-        if volumes == nil {
-            for row in rows {
-                for mount in row.Mounts {
-                    let parts = mount.Type == "volume" ? [mount.Name ?? ""] : (mount.Source ?? "").split(separator: "/").map(String.init)
-                    new.formUnion(parts.filter { orbstackName($0) == $0 && $0.contains(Self.uuid) })
-                }
-            }
+        // A volume that Docker did not list has no labels here, so only a UUID in its name can show that it belongs to a run.
+        for mount in rows.flatMap(\.Mounts) {
+            guard let name = mount.Type == "volume" ? mount.Name : folder(mount.Source), !names.contains(name) else { continue }
+            if orbstackName(name) == name, name.contains(Self.uuid) { new.insert(name) }
         }
         next += new.subtracting(known).sorted().map { OrbstackSeen(name: $0) }
         for index in next.indices {
@@ -406,11 +422,13 @@ struct OrbstackInventory {
             let run = next[index].run
             if users.contains(where: { !sameRun($0.run, run) }) || aliased(name) { next[index].shared = true }
             let created = listed[name]?.CreatedAt ?? next[index].created
-            let since = next[index].created == created ? next[index].unusedSince.flatMap { $0 <= time ? $0 : nil } : nil
-            next[index].created = OrbstackTime(created) == nil ? "" : created
+            // A time from the future, or from before the volume existed, starts again.
+            let first = OrbstackTime(created)?.seconds
+            let since = next[index].created == created ? next[index].unusedSince.flatMap { $0 <= time && $0 >= first ?? 0 ? $0 : nil } : nil
+            next[index].created = first == nil ? "" : created
             if next[index].shared || !users.isEmpty || rows.contains(where: { sameRun($0.run, run) }) {
                 next[index].unusedSince = nil
-            } else if volumes != nil {
+            } else if complete {
                 next[index].unusedSince = unused.contains(name) ? since ?? time : nil
             }
         }
@@ -442,10 +460,10 @@ struct OrbstackInventory {
         }
     }
 
-    /// UUIDs ignore case.
+    /// UUIDs ignore case. Anything else names no run, so two empty labels are not the same run.
     func sameRun(_ a: String?, _ b: String?) -> Bool {
-        guard let a, let b else { return false }
-        return a.lowercased() == b.lowercased()
+        guard let a, let b, a.lowercased() == b.lowercased() else { return false }
+        return UUID(uuidString: a) != nil
     }
 
     private func belongs(_ run: String?, _ name: String) -> Bool {

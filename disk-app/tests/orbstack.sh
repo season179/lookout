@@ -25,7 +25,7 @@ if [[ ${1-} == rules ]]; then
   ORBSTACK_SEED=${ORBSTACK_SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}
   export ORBSTACK_SEED
   jobs=()
-  for parts in orders 'crashes generated' 'times plain ages protections refusals answers replies limits volumes shared late'; do
+  for parts in orders 'crashes generated' 'times plain ages protections refusals answers replies limits volumes late hidden' 'shared cutoffs'; do
     # Word splitting builds the argument list.
     # shellcheck disable=SC2086
     "$tmp/real/tests" $parts & jobs+=($!)
@@ -74,6 +74,12 @@ if [[ ${1-} == rules ]]; then
             // The Mac can sleep' '// The Mac can sleep'
   try old-readings late 1 $R 'if let late {' 'if let late, late.isEmpty {'
   try half-answer late 1 $R 'found.Name == action.id, OrbstackTime(found.CreatedAt) != nil' '!found.CreatedAt.isEmpty'
+  try empty-run hidden 1 $P 'return UUID(uuidString: a) != nil' 'return true'
+  try host-folder cutoffs 1 $P ': folder(mount.Source), !names' ': (mount.Source ?? "").split(separator: "/").map(String.init).first(where: { $0.contains(Self.uuid) }), !names'
+  try no-list hidden 1 $R 'if hidden {' 'if hidden, time < 0 {'
+  try engine-clock cutoffs 1 $R 'time + Self.skew' 'time'
+  try late-cutoff cutoffs 1 $R 'state.trustedFrom != trusted || ' ''
+  try clock-back late 1 $R 'moved ? "The Mac clock' 'moved || settings.since > clock.wall ? "The Mac clock'
   try after-trouble replies 1 $R 'if let stop { throw OrbstackProblem.stop(stop) }' '_ = stop'
   for i in "${!jobs[@]}"; do check "broken copy: ${names[$i]}" wait "${jobs[$i]}"; done
   echo "OrbStack rule checks: $passed passed, $failed failed"
@@ -261,6 +267,8 @@ rules '[{"match":"/volumes$","times":3,"body":"{\"Volumes\":[],\"Warnings\":null
 check 'partial: a short volume list is partial' exits 3 orb preview --json
 check 'partial: a short volume list is not an empty one' json '.status=="partial" and .volumes==null and (.problems|length)>0'
 rules '[{"match":"/volumes$","status":500}]'
+check 'partial: a volume list that fails once is read again' exits 0 orb preview --json
+rules '[{"match":"/volumes$","status":500,"times":9}]'
 check 'partial: a failed volume list is partial' exits 3 orb preview --json
 check 'partial: other lists stay' json '.status=="partial" and .volumes==null and (.containers|length)==5 and all(.containers[]; .action!="remove")'
 rules '[{"match":"type=build-cache","status":500}]'
@@ -519,12 +527,42 @@ for problem in missing damaged future clock; do
     future) jq '.due = now + 9e6 | .due |= floor' "$tmp/due" > "$state/orbstack-state.json" ;;
     clock) jq '.clock.wall -= 90000' "$tmp/due" > "$state/orbstack-state.json" ;;
   esac
+  [[ $problem == clock || $problem == future ]] && word=ok want=0 || word=$problem want=1
+  check "record: status works when it is $problem" exits $want orb status --json
+  check "record: status says $word" json ".state==\"$word\" and (.problems|length)==$want"
   check "record: $problem makes the preview partial" exits 3 orb preview --json
   check "record: $problem leaves nothing ready to remove" json '[.containers[],.volumes[]|select(.action=="remove")]==[] and ([.containers[]|select(.code=="start-over")]|length)==2'
   : > "$log"
   check "record: $problem is reported" exits 1 daily
   check "record: $problem sends no request" test ! -s "$log"
   check "record: $problem waits a day" saved '.results[-1].outcome=="skipped" and .due > now + 86000 and .volumes==[]'
+done
+# The saved parts of a request path, and numbers that are too large.
+fresh; due
+for change in '.results[-1].actions=[{kind:"run",id:"x",name:"x",created:"",status:"unknown",detail:""}]' \
+  '.results[-1].actions=[{kind:"volume",id:"x/../y",name:"x",created:"",status:"unknown",detail:""}]' '.clock.steady=-9223372036854775807'; do
+  jq "$change" "$tmp/due" > "$state/orbstack-state.json"
+  check "record: $change is damage" exits 1 orb status --json
+  check "record: status says so after $change" json '.state=="damaged"'
+done
+jq '.results[-1].actions=[range(2)|{kind:"volume",id:"x",name:"x",created:"",bytes:9223372036854775807,status:"removed",detail:""}]' "$tmp/due" > "$state/orbstack-state.json"
+check 'record: a sum of saved sizes that is too large does not stop status' exits 0 orb status
+cp "$tmp/due" "$state/orbstack-state.json"
+# A link above the private folder can lead to files of somebody else.
+for folder in .local .local/state; do
+  mv "$HOME/$folder" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/$folder"; : > "$log"
+  check "folders: a linked $folder stops the check" exits 1 daily
+  check "folders: a linked $folder sends no request" test ! -s "$log"
+  check "folders: enable refuses a linked $folder" exits 1 orb enable
+  check "folders: enable names the linked $folder" warns "$folder."
+  check "folders: a keep refuses a linked $folder" exits 1 orb keep container job
+  check "folders: status refuses a linked $folder" exits 1 orb status --json
+  mv "$state/orbstack-policy.json" "$tmp/away"
+  check "folders: without a setting, a linked $folder does not matter" exits 0 daily
+  check "folders: a scan with a linked $folder succeeds" exits 0 lookout scan
+  check "folders: a scan with a linked $folder says nothing about OrbStack" none warns OrbStack
+  mv "$tmp/away" "$state/orbstack-policy.json"
+  rm "$HOME/$folder"; mv "$HOME/elsewhere" "$HOME/$folder"
 done
 check 'record: damaged data is kept' test "$(cat "$state"/orbstack-state.json.damaged-*)" = '{'
 cp "$state/orbstack-policy.json" "$tmp/policy"

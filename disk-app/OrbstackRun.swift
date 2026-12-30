@@ -51,6 +51,9 @@ struct OrbstackAction: Codable, Equatable {
     let bytes: Int?  // Docker's estimate before the request.
     var status: Status
     var detail: String
+
+    /// The kind and the ID become a part of a request path.
+    var isValid: Bool { kind == .container ? orbstackIsID(id) : kind == .volume && orbstackName(id) == id }
 }
 
 /// Why an item with a Lookout label stayed.
@@ -73,12 +76,13 @@ struct OrbstackState: Codable {
     /// Finds a changed clock between two checks. The steady time is only comparable within one boot.
     struct Clock: Codable, Equatable { let boot: String, wall: Int, steady: Int }
     static let most = 500  // Volume records.
+    static let skew = 60   // The engine clock can be this many seconds ahead of the Mac clock.
     var version = 1
     var attempted = 0
     var due: Int
     var clock: Clock
     var volumes: [OrbstackSeen] = []
-    /// Lookout can have lost its record of shared use for volumes from before this time. They stay for good.
+    /// Lookout can have lost its record of shared use for volumes from before this time, by the engine clock. They stay for good.
     var trustedFrom = 0
     var results: [OrbstackResult] = []  // The newest is last.
 
@@ -86,14 +90,21 @@ struct OrbstackState: Codable {
     /// `lost`: earlier evidence can be missing. `moved`: the clock changed.
     init(after old: Self? = nil, lost: Bool = false, moved: Bool = false, at clock: Clock) {
         (due, self.clock, results) = (clock.wall, clock, old?.results ?? [])
-        trustedFrom = lost ? clock.wall : old.map { moved && $0.trustedFrom > 0 ? max($0.trustedFrom, clock.wall) : $0.trustedFrom } ?? 0
+        trustedFrom = old?.trustedFrom ?? 0
         volumes = (old?.volumes ?? []).map { OrbstackSeen(name: $0.name, run: $0.run, created: $0.created, shared: $0.shared) }
+        if lost || (moved && trustedFrom > 0) { distrust(at: clock.wall) }
     }
 
+    /// Protects every volume that can exist at this time. It never ends an earlier protection.
+    mutating func distrust(at time: Int) { trustedFrom = max(trustedFrom, time + Self.skew) }
+
     var isValid: Bool {
-        version == 1 && [attempted, due, trustedFrom, clock.wall].allSatisfy(orbstackIsTime) && results.count <= 14
+        version == 1 && [attempted, due, trustedFrom, clock.wall, clock.steady].allSatisfy(orbstackIsTime) && results.count <= 14
             && volumes.count <= Self.most && volumes.allSatisfy(\.isValid) && Set(volumes.map(\.name)).count == volumes.count
-            && results.allSatisfy { orbstackIsTime($0.started) && $0.actions.count <= OrbstackInventory.most }
+            && results.allSatisfy { result in
+                orbstackIsTime(result.started) && result.actions.count <= OrbstackInventory.most && result.actions.allSatisfy(\.isValid)
+                    && result.counts.values.allSatisfy { (0...1_000_000).contains($0) }
+            }
     }
 
     func clockChanged(_ now: Clock) -> Bool {
@@ -106,7 +117,7 @@ struct OrbstackState: Codable {
     /// Shared volumes come first, so a full record never drops one for an ordinary volume.
     mutating func remember(_ seen: [OrbstackSeen], at time: Int) {
         let shared = seen.filter(\.shared)
-        if shared.count > Self.most { trustedFrom = max(trustedFrom, time) }
+        if shared.count > Self.most { distrust(at: time) }
         volumes = Array((shared + seen.filter { !$0.shared }).prefix(Self.most))
     }
 
@@ -134,7 +145,7 @@ struct OrbstackTrust {
         let moved = saved?.clockChanged(clock) ?? false, missing = saved == nil && (settings.enabled || settings.since > 0)
         self.damaged = damaged
         doubt = damaged ? "The record of earlier checks is damaged." : !settings.enabled ? nil
-            : missing ? "The record of earlier checks is missing." : moved || settings.since > clock.wall ? "The Mac clock changed." : nil
+            : missing ? "The record of earlier checks is missing." : moved ? "The Mac clock changed." : nil
         if let saved, settings.enabled, doubt == nil { state = saved } else {
             state = OrbstackState(after: saved, lost: damaged || missing, moved: moved, at: clock)
         }
@@ -227,7 +238,7 @@ final class OrbstackRunner {
         info = found
         guard !clockMoved else { throw OrbstackProblem.stop("The Mac clock changed during the check.") }
         let wall = time
-        guard let time = OrbstackTime(found.SystemTime), abs(Double(time.seconds) - wall) <= 60 else {
+        guard let time = OrbstackTime(found.SystemTime), abs(Double(time.seconds) - wall) <= Double(OrbstackState.skew) else {
             throw OrbstackProblem.unavailable("The OrbStack clock and the Mac clock do not agree.")
         }
         let mac = OrbstackTime(seconds: Int(wall), nanos: Int((wall - wall.rounded(.down)) * 1e9))
@@ -237,18 +248,25 @@ final class OrbstackRunner {
     /// All volumes and all containers, without details. Docker has no single answer with both, so the parts must agree:
     /// the engine's own container count before and after, and a listed volume for each mount and for each unused volume.
     private func snapshot() throws -> OrbstackInventory {
-        for _ in 0..<3 {
+        for turn in 1...3 {
             let before = try identify()
-            var volumes: [OrbstackVolume]?, unused: [OrbstackVolume] = []
-            do {
-                let all = try self.volumes()
-                unused = try self.volumes("?filters=" + filter(["dangling": ["true"]]))
-                volumes = all
-            } catch OrbstackProblem.incomplete(let why) { note(why) }
+            // `all` is evidence as soon as Docker gives it. Decisions also need the list of unused volumes.
+            var all: [OrbstackVolume]?, volumes: [OrbstackVolume]?, unused: [OrbstackVolume] = []
+            // Without this list, all volumes of today can stay for good. So Lookout asks twice, before it reads the containers.
+            for last in [false, true] where volumes == nil {
+                do {
+                    all = try self.volumes()
+                    unused = try self.volumes("?filters=" + filter(["dangling": ["true"]]))
+                    volumes = all
+                } catch OrbstackProblem.incomplete(let why) { if last { note(why) } }
+            }
             // The containers come after the volumes, because Docker does not refuse to remove a volume below a bind mount.
             let rows: [OrbstackRow] = try ask("/containers/json?all=1", "the containers", seconds: 10)
             var found = OrbstackInventory(now: before.now, root: info?.DockerRootDir ?? "", rows: rows)
-            try learn(found)  // Shared use counts, even if the rest of this reading fails.
+            var evidence = found
+            evidence.volumes = all
+            // Shared use counts, even if the rest of this reading fails. A volume that is only new is on the next list.
+            try learn(evidence, complete: false, hidden: evidence.hidesUse && (volumes == nil || turn == 3))
             let after = try identify()
             let valid = Set(rows.map(\.Id)).count == rows.count && rows.allSatisfy { orbstackIsID($0.Id) && $0.Mounts.allSatisfy(\.isClear) }
             var fits = valid && before.count == rows.count && after.count == rows.count
@@ -259,17 +277,19 @@ final class OrbstackRunner {
             guard valid else { throw OrbstackProblem.incomplete("Docker's container list is not valid.") }
             guard fits else { continue }
             (found.volumes, found.unused) = (volumes, Set(unused.map(\.Name)))
-            try learn(found)
+            if volumes != nil { try learn(found, complete: true) }
             return found
         }
         throw OrbstackProblem.incomplete("Docker's lists of containers and volumes are not complete, or they changed during three readings.")
     }
 
     /// Saves new evidence of shared use at once, so an interrupted check does not lose it.
-    private func learn(_ found: OrbstackInventory) throws {
-        let time = Int(self.time), known = Set(state.volumes.filter(\.shared).map(\.name))
-        state.remember(found.observed(state.volumes, at: time), at: time)
-        if checking, !Set(state.volumes.filter(\.shared).map(\.name)).isSubset(of: known) { try save() }
+    /// `hidden`: a container can use a volume that nobody can name, so all volumes of this moment must stay.
+    private func learn(_ found: OrbstackInventory, complete: Bool, hidden: Bool = false) throws {
+        let time = Int(self.time), known = Set(state.volumes.filter(\.shared).map(\.name)), trusted = state.trustedFrom
+        state.remember(found.observed(state.volumes, at: time, complete: complete), at: time)
+        if hidden { state.distrust(at: time) }
+        if checking, state.trustedFrom != trusted || !Set(state.volumes.filter(\.shared).map(\.name)).isSubset(of: known) { try save() }
     }
 
     private func volumes(_ query: String = "") throws -> [OrbstackVolume] {
@@ -311,8 +331,8 @@ final class OrbstackRunner {
 
     private func details(_ found: inout OrbstackInventory) throws {
         let marked = found.rows.filter { $0.State == "exited" && $0.labels[OrbstackLabel.container] != nil }.sorted { ($0.Created, $0.Id) < ($1.Created, $1.Id) }
-        if marked.count > 300 { note("Only the 300 oldest marked containers were checked.") }
-        if found.volumes != nil { try inspect(marked.prefix(300), &found) }
+        if marked.count > 500 { note("Only the 500 oldest marked containers were checked.") }
+        if found.volumes != nil { try inspect(marked.prefix(500), &found) }
         // Only a possible removal needs the details of all other containers.
         if found.rows.contains(where: { found.verdict(container: $0).code == "unchecked" }) { try inspectOthers(&found) }
     }
@@ -392,7 +412,7 @@ final class OrbstackRunner {
         guard items.count == answer.BuildCacheUsage.TotalCount ?? 0, items.allSatisfy({ (0...(1 << 50)).contains($0.Size) }) else {
             throw OrbstackProblem.incomplete("Docker's build cache list is not complete.")
         }
-        func sum(_ keep: (Answer.Record) -> Bool) -> Int { items.filter(keep).map(\.Size).reduce(0, +) }
+        func sum(_ keep: (Answer.Record) -> Bool) -> Int { orbstackSum(items.filter(keep).map(\.Size)) }
         let unshared = sum { !$0.Shared }
         return Builder(unsharedBytes: unshared, sharedBytes: sum(\.Shared), inUseBytes: sum(\.InUse), records: items.count,
                        targetBytes: target, overTarget: unshared > target)

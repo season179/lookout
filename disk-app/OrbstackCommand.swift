@@ -298,7 +298,7 @@ struct OrbstackPreview: Encodable {
             let go = pick(.remove), known = go.compactMap(\.bytes)
             lines += ["", "\(many.capitalized): \(items.count) in total."]
             lines.append("  Ready to remove: \(go.count)." + (go.isEmpty ? "" : known.isEmpty ? " Size unknown."
-                : " Docker's estimate: \(orbstackSize(known.reduce(0, +)))" + (known.count < go.count ? ", without \(go.count - known.count) of unknown size." : ".")))
+                : " Docker's estimate: \(orbstackSize(orbstackSum(known)))" + (known.count < go.count ? ", without \(go.count - known.count) of unknown size." : ".")))
             lines += Self.list(go) { "\($0.name) · \($0.id)" }
             if !go.isEmpty {
                 lines.append(enabled ? "  The next check removes \(go.count == 1 ? "this" : "these") if nothing changes. To keep one: lookout orbstack keep \(one) NAME"
@@ -359,7 +359,7 @@ func orbstackSize(_ bytes: Int) -> String {
 struct OrbstackReport: Encodable {
     var version = 1
     var enabled = false
-    var settings = "none", state = "none"  // none, ok, damaged or unreadable
+    var settings = "none", state = "none"  // none, ok, damaged or unreadable. The state can also be missing.
     var running = false
     var engine: String?
     var keep: [OrbstackHold] = []
@@ -385,6 +385,9 @@ struct OrbstackReport: Encodable {
                 for index in report.results.indices where report.results[index].outcome == .running && !(report.running && index == report.results.count - 1) {
                     report.results[index].outcome = .interrupted
                 }
+            } else if report.enabled {
+                report.state = "missing"
+                report.problems.append("The record of earlier checks is missing. The next check removes nothing and waits a day.")
             }
         } catch {
             report.state = word(error)
@@ -413,7 +416,7 @@ struct OrbstackReport: Encodable {
         lines += last.problems.map { "  Problem: " + $0 }
         let removed = last.actions.filter { $0.status == .removed }, known = removed.compactMap(\.bytes)
         lines.append("  Removed: \(removed.count)." + (removed.isEmpty ? "" : known.isEmpty ? " Size unknown."
-            : " Docker's estimate before removal: \(orbstackSize(known.reduce(0, +)))" + (known.count < removed.count ? ", without \(removed.count - known.count) of unknown size." : ".")))
+            : " Docker's estimate before removal: \(orbstackSize(orbstackSum(known)))" + (known.count < removed.count ? ", without \(removed.count - known.count) of unknown size." : ".")))
         lines += last.actions.map { "    \($0.kind.rawValue) · \($0.name) · \($0.status.rawValue) · \($0.detail)" }
         for kind in ["container", "volume"] {
             let counts = last.counts.filter { $0.key.hasPrefix(kind + "-") && $0.key != kind + "-eligible" }

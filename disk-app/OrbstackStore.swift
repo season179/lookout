@@ -36,27 +36,31 @@ enum OrbstackStore {
 
     /// Creates the private folder that `lookout scan` also uses.
     static func prepare() throws {
+        try checkDirectory(new: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try checkDirectory()
         guard chmod(directory.path, 0o700) == 0 else { throw Failure.unsafe(directory.path) }
     }
 
-    private static func checkDirectory() throws {
-        var info = stat()
-        guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else {
-            throw Failure.unsafe(directory.path)
+    /// Each folder below the home folder must be real and belong to this user, so nobody can lead Lookout to other files.
+    /// `new`: a folder can still be missing.
+    private static func checkDirectory(new: Bool = false) throws {
+        for folder in [".local", ".local/state", ".local/state/lookout"].map({ CleanupStore.home.appendingPathComponent($0).path }) {
+            var info = stat()
+            if lstat(folder, &info) != 0, errno == ENOENT, new { return }
+            guard lstat(folder, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { throw Failure.unsafe(folder) }
         }
     }
 
     /// Nil when there is no file. It never follows a link.
     private static func read<T: Decodable>(_ name: String) throws -> T? {
         var info = stat()
-        if lstat(directory.path, &info) != 0, errno == ENOENT { return nil }
-        try checkDirectory()
         let fd = open(path(name), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        // Without a file, cleanup is off, and then the folders do not matter.
         if fd < 0, errno == ENOENT { return nil }
         guard fd >= 0 else { throw Failure.unsafe(name) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try checkDirectory()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(), info.st_nlink == 1 else {
             throw Failure.unsafe(name)
         }

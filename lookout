@@ -20,7 +20,7 @@ workers="$HOME/.local/state/t3-worker-monitor/latest.json"
 # The OrbStack cleanup can remove things, so it only runs from a real app bundle, never through a link.
 real_app() {
   local folder
-  for folder in "$HOME/Applications/Lookout.app"{,/Contents,/Contents/MacOS}; do
+  for folder in "$HOME/Applications"{,/Lookout.app{,/Contents,/Contents/MacOS}}; do
     [[ -d "$folder" && ! -L "$folder" ]] || return 1
   done
   [[ -f "$app" && ! -L "$app" && -x "$app" ]]
@@ -290,7 +290,7 @@ summary() {
 case ${1:-status} in
   scan) sample ;;
   orbstack)
-    real_app || { echo 'Lookout.app is missing or is a link. Run disk-app/install.sh first.' >&2; exit 1; }
+    real_app || { echo 'Lookout.app is missing, or a folder on its path is a link. Run disk-app/install.sh first.' >&2; exit 1; }
     cd "$HOME"
     exec "$app" --orbstack "${@:2}" </dev/null ;;
   --json) summary ;;
