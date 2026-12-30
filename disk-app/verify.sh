@@ -1,10 +1,10 @@
 #!/bin/bash
 # Test the disk report app without the real HOME, jobs, notifications or the network.
-# Usage: verify.sh [report|recent|cleanup|bundle]. Without an argument, all parts run.
+# Usage: verify.sh [report|recent|cleanup|orbstack|bundle]. Without an argument, all parts run.
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all}
-case $part in all|report|recent|cleanup|bundle) ;; *) echo 'use report, recent, cleanup or bundle' >&2; exit 2 ;; esac
+case $part in all|report|recent|cleanup|orbstack|bundle) ;; *) echo 'use report, recent, cleanup, orbstack or bundle' >&2; exit 2 ;; esac
 realhome=$HOME
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 server=
@@ -85,9 +85,16 @@ if [[ $part == all || $part == cleanup ]]; then
     tests/CleanupProbeTests.swift -o "$tmp/cleanup-probe"
   "$tmp/cleanup-probe"
 fi
+app="$tmp/Lookout.app"
+if [[ $part == all || $part == orbstack ]]; then
+  ./tests/orbstack.sh rules & rules=$!
+  code=0
+  ./build.sh "$app" && ./tests/orbstack.sh app "$app" || code=$?
+  wait "$rules" || code=$?
+  [[ $code == 0 ]] || exit "$code"
+fi
 [[ $part == all || $part == bundle ]] || exit 0
 
-app="$tmp/Lookout.app"
 binary="$app/Contents/MacOS/Lookout"
 export HOME="$tmp/home"
 mkdir -p "$HOME"
@@ -112,7 +119,7 @@ declined() { local code=0; "$@" || code=$?; (( code > 0 && code < 124 )); }
 run() { (cd "$HOME" && timeout -k 1 15 /usr/bin/sandbox-exec -f "$tmp/${profile:-profile}" "$binary" "$@"); }
 plist() { plutil -extract "$1" raw -o - "$app/Contents/Info.plist"; }
 
-./build.sh "$app"
+[[ -d "$app" ]] || ./build.sh "$app"
 check 'build: the signature is valid' codesign --verify --strict "$app"
 check 'build: the bundle identifier is the one that the menu opens' test "$(plist CFBundleIdentifier)" = local.lookout.diskreport
 check 'build: the signed identifier matches' grep -qx 'Identifier=local.lookout.diskreport' <(codesign -dv "$app" 2>&1)
@@ -128,7 +135,7 @@ search() { profile=read-only run --recent $((now - 300)) "$now" > "$tmp/groups";
 check 'recent: a read-only search succeeds' search
 check 'recent: the output has the shape that lookout accepts' jq -se 'length == 1 and (.[0] |
   (.partial|type=="boolean") and (.groups|type=="array") and all(.groups[]; (.name|type=="string") and (.bytes|type=="number")))' "$tmp/groups"
-for args in '--recent' '--recent x y' "--recent $now" '--notify' '--cleanup-scan extra' '--unknown'; do
+for args in '--recent' '--recent x y' "--recent $now" '--notify' '--cleanup-scan extra' '--orbstack-check extra' '--unknown'; do
   # Word splitting builds the argument list.
   # shellcheck disable=SC2086
   check "arguments: '$args' is refused" declined run $args

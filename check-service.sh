@@ -1,11 +1,11 @@
 #!/bin/bash
 # Exercise real locking, state replacement and readout with isolated home and probes.
-# Usage: check-service.sh [basics|regressions|cleanup|docker]. Without an argument, all parts run.
+# Usage: check-service.sh [basics|regressions|cleanup|orbstack|docker]. Without an argument, all parts run.
 # The regressions include the Docker part.
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all}
-case $part in all|basics|regressions|cleanup|docker) ;; *) echo 'use basics, regressions, cleanup or docker' >&2; exit 2 ;; esac
+case $part in all|basics|regressions|cleanup|orbstack|docker) ;; *) echo 'use basics, regressions, cleanup, orbstack or docker' >&2; exit 2 ;; esac
 root=$PWD
 realhome=$HOME
 testroot=$(cd "$(mktemp -d)" && pwd -P)
@@ -128,6 +128,17 @@ case $1 in
     if [[ -e "$HOME/cleanup-hangs" ]]; then trap '' TERM; for (( n = 0; n < 20; n++ )); do sleep 1; done; fi
     [[ ! -e "$HOME/cleanup-fails" ]] || exit 1
     cp "$HOME/cleanup" "$HOME/.local/state/lookout/cleanup.json" ;;
+  --orbstack-check)
+    # The scan has finished its own work and released its own lock.
+    [[ -e /dev/fd/9 ]] && fd=open || fd=closed
+    exec 8>>"$HOME/.local/state/lookout/lock"
+    /usr/bin/lockf -s -t 0 8 && lock=free || lock=held
+    echo "$PWD $# $fd $lock $(jq .now "$HOME/.local/state/lookout/latest.json") $(grep -c . "$HOME/cleanup.log" 2>/dev/null)" >> "$HOME/orbstack.log"
+    if [[ -e "$HOME/orbstack-hangs" ]]; then trap '' TERM; for (( n = 0; n < 20; n++ )); do sleep 1; done; fi
+    [[ ! -e "$HOME/orbstack-fails" ]] ;;
+  --orbstack)
+    printf '%s\n' "$PWD" "$@" > "$HOME/orbstack.args"
+    exit 3 ;;
   *) exit 64 ;;
 esac
 SH
@@ -272,6 +283,76 @@ check 'cleanup: a damaged disk report does not hide worktrees' json '.disk==null
 fi
 if [[ $part == cleanup ]]; then
   echo "Cleanup checks: $passed passed, $failed failed"
+  [[ $failed == 0 ]]
+  exit
+fi
+
+# OrbStack cleanup. disk-app/verify.sh tests the app itself. This tests how the command and the scan use it.
+if [[ $part == all || $part == orbstack ]]; then
+case_home orbstack
+calls() { [[ $(cat "$HOME/orbstack.log" 2>/dev/null | wc -l | tr -d ' ') == "$1" ]]; }
+mkdir "$HOME/.clove"
+report='{"now":1,"complete":true,"incidents":[],"visibleCount":0}'
+echo "$report" > "$HOME/cleanup"
+check 'orbstack: a scan without a setting succeeds' lookout scan
+check 'orbstack: without a setting the app is not asked' calls 0
+echo '{}' > "$state/orbstack-policy.json"
+check 'orbstack: a scan with a setting succeeds' lookout scan
+check 'orbstack: the app is asked once, last, from home, without any scan lock' \
+  test "$(cat "$HOME/orbstack.log")" = "$HOME 1 closed free $(jq .now "$file") 2"
+touch "$HOME/orbstack-fails"
+check 'orbstack: a failed check does not fail the scan' lookout scan
+check 'orbstack: the failed check was attempted' calls 2
+rm "$HOME/orbstack-fails"
+touch "$HOME/cleanup-fails"
+check 'orbstack: a failed worktree check does not fail the scan' lookout scan
+check 'orbstack: a failed worktree check does not stop this check' calls 3
+printf 'not json' > "$HOME/sample"
+check 'orbstack: a failed disk scan fails' refused "$HOME/src/lookout" scan
+check 'orbstack: a failed disk scan does not ask the app' calls 3
+sample 400000000000 ok '[]'
+# The time limit is shortened only in this copy.
+sed -i '' 's/timeout -k 1 75 /timeout -k 1 1 /' "$HOME/src/lookout"
+check 'orbstack: the limit was shortened for this test' refused cmp "$root/lookout" "$HOME/src/lookout"
+touch "$HOME/orbstack-hangs"
+SECONDS=0
+check 'orbstack: a hung check does not fail the scan' lookout scan
+check 'orbstack: a hung check is stopped' test "$SECONDS" -lt 8
+rm "$HOME/orbstack-hangs"
+rm "$state/orbstack-policy.json"; ln -s /nowhere "$state/orbstack-policy.json"
+check 'orbstack: a scan with a linked setting succeeds' lookout scan
+check 'orbstack: the app decides about a linked setting' calls 5
+
+code=0; lookout orbstack preview --json 'a b' >/dev/null 2>&1 || code=$?
+check 'orbstack: the exit code of the app is kept' test "$code" = 3
+check 'orbstack: the arguments are kept' test "$(cat "$HOME/orbstack.args")" = "$HOME
+--orbstack
+preview
+--json
+a b"
+code=0; lookout orbstack >/dev/null 2>&1 || code=$?
+check 'orbstack: no argument is no argument' test "$code:$(wc -l < "$HOME/orbstack.args" | tr -d ' ')" = 3:2
+check 'orbstack: another command still takes no argument' refused "$HOME/src/lookout" status --json
+rm "$HOME/orbstack.args"
+mv "$app" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$app"
+check 'orbstack: a linked app is refused' refused "$HOME/src/lookout" orbstack preview
+rm "$app"
+check 'orbstack: a missing app is refused' refused "$HOME/src/lookout" orbstack preview
+check 'orbstack: a refused app does not run' absent "$HOME/orbstack.args"
+
+# The command that was installed before this feature.
+case_home orbstack-upgrade
+mkdir -p "$HOME/src/disk-app" "$bin" "$state"
+cp "$root/disk-app/upgrade-command.sh" "$HOME/src/disk-app/"
+git -C "$root" show 70720c4:lookout > "$bin/lookout"
+check 'orbstack: the previous command is replaced' box "$HOME/src/disk-app/upgrade-command.sh"
+check 'orbstack: the new command is installed' cmp "$root/lookout" "$bin/lookout"
+check 'orbstack: the new command is 0700' mode 700 "$bin/lookout"
+echo '# local edit' >> "$bin/lookout"
+check 'orbstack: a changed command is not replaced' refused "$HOME/src/disk-app/upgrade-command.sh"
+fi
+if [[ $part == orbstack ]]; then
+  echo "OrbStack command checks: $passed passed, $failed failed"
   [[ $failed == 0 ]]
   exit
 fi

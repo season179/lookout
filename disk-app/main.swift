@@ -220,6 +220,11 @@ case "--cleanup-scan":
         exit(0)
     }
     dispatchMain()
+case "--orbstack":
+    exit(runOrbstack(Array(arguments.dropFirst())))
+case "--orbstack-check":
+    guard arguments.count == 1 else { fail("Usage: --orbstack-check", 64) }
+    exit(runOrbstackCheck())
 case "--setup" where arguments.count == 1:
     MainActor.assumeIsolated { runApp(setup: true) }
 case let option? where option.hasPrefix("--"):
