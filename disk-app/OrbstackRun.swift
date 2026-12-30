@@ -169,6 +169,7 @@ final class OrbstackRunner {
 
     private var state: OrbstackState
     private var checking = false
+    private var missing: String?  // A listed container for which the last reading got no details.
     private var needs: [String: [String]] = [:], labels: [String: [String: String]] = [:]  // These never change for an ID.
 
     /// `engine` is the engine that the user agreed to. A preview accepts any local OrbStack engine.
@@ -291,14 +292,29 @@ final class OrbstackRunner {
 
     /// One reading with everything that the decisions need. The preview and the daily check both use it.
     func read(holds: [OrbstackHold]) throws -> OrbstackInventory {
-        var found = try snapshot()
-        (found.holds, found.seen, found.trustedFrom) = (holds, state.volumes, state.trustedFrom)
+        try steadily(holds) { [self] found in try details(&found) }
+    }
+
+    /// A container can end between the list and its details, but a 404 alone does not prove that. Only a new list can, so
+    /// this makes the whole reading again. A container that stays listed without details stays unknown, and protects.
+    private func steadily(_ holds: [OrbstackHold], _ more: (inout OrbstackInventory) throws -> Void) throws -> OrbstackInventory {
+        var turn = 0
+        while true {
+            (turn, missing) = (turn + 1, nil)
+            var found = try snapshot()
+            (found.holds, found.seen, found.trustedFrom) = (holds, state.volumes, state.trustedFrom)
+            try more(&found)
+            guard let name = missing else { return found }
+            if turn == 3 { note("Docker listed container \(name) but gave no details about it."); return found }
+        }
+    }
+
+    private func details(_ found: inout OrbstackInventory) throws {
         let marked = found.rows.filter { $0.State == "exited" && $0.labels[OrbstackLabel.container] != nil }.sorted { ($0.Created, $0.Id) < ($1.Created, $1.Id) }
         if marked.count > 300 { note("Only the 300 oldest marked containers were checked.") }
         if found.volumes != nil { try inspect(marked.prefix(300), &found) }
         // Only a possible removal needs the details of all other containers.
         if found.rows.contains(where: { found.verdict(container: $0).code == "unchecked" }) { try inspectOthers(&found) }
-        return found
     }
 
     private func inspect(_ rows: some Sequence<OrbstackRow>, _ found: inout OrbstackInventory) throws {
@@ -308,10 +324,7 @@ final class OrbstackRunner {
                 guard detail.Id == row.Id else { throw OrbstackProblem.incomplete("Docker's answer about container \(row.name) is not valid.") }
                 (found.details[row.Id], needs[row.Id]) = (detail, detail.needs)
                 if row.labels[OrbstackLabel.container] != nil, labels[detail.Image] == nil { labels[detail.Image] = try imageLabels(detail.Image) }
-            } catch OrbstackProblem.absent {
-                // It is gone, so it needs nothing. The policy protects a container without details.
-                if needs[row.Id] == nil { needs[row.Id] = [] }
-            } catch OrbstackProblem.incomplete(let why) { note(why) }
+            } catch OrbstackProblem.absent { missing = row.name } catch OrbstackProblem.incomplete(let why) { note(why) }
         }
         (found.needs, found.imageLabels) = (needs, labels)
     }
@@ -463,18 +476,19 @@ final class OrbstackRunner {
             for row in jobs {
                 try remove(OrbstackAction(kind: .container, id: row.Id, name: row.name, created: plan.details[row.Id]?.Created ?? "",
                                           bytes: size(of: row.Id), status: .requested, detail: "")) { [self] fresh in
-                    guard fresh.rows.contains(where: { $0.Id == row.Id }) else { return .protect("changed", "It was gone before Lookout asked to remove it.") }
+                    guard fresh.rows.contains(where: { $0.Id == row.Id }) else { return }
                     try inspectOthers(&fresh)
                     // A member of the run can start and stop again without a visible change in the list. The item itself is last.
                     let members = fresh.rows.filter { $0.Id != row.Id && $0.State == "exited" && fresh.sameRun($0.run, row.run) }
                     try inspect(members + fresh.rows.filter { $0.Id == row.Id }, &fresh)
-                    return fresh.rows.first { $0.Id == row.Id }.map(fresh.verdict(container:)) ?? .protect("changed", "It changed.")
+                } decide: { fresh in
+                    fresh.rows.first { $0.Id == row.Id }.map(fresh.verdict(container:)) ?? .protect("changed", "It was gone before Lookout asked to remove it.")
                 }
             }
             let sizes = scratch.isEmpty ? [:] : sizes()
             for volume in scratch {
                 try remove(OrbstackAction(kind: .volume, id: volume.Name, name: volume.Name, created: volume.CreatedAt ?? "",
-                                          bytes: sizes[volume.Name], status: .requested, detail: "")) { [self] fresh in
+                                          bytes: sizes[volume.Name], status: .requested, detail: "")) { _ in } decide: { [self] fresh in
                     let verdict = fresh.verdict(volume: volume)
                     guard verdict == .remove else { return verdict }
                     // The last read is of the volume itself, because another one can take its name.
@@ -523,18 +537,16 @@ final class OrbstackRunner {
             .map { OrbstackStay(kind: $0.0, name: $0.1, code: $0.3.code, reason: $0.3.text) }
     }
 
-    /// Checks everything again, saves the intention, then sends one request. `last` does the final reads.
-    private func remove(_ planned: OrbstackAction, last: (inout OrbstackInventory) throws -> OrbstackVerdict) throws {
+    /// Checks everything again, saves the intention, then sends one request. `more` reads what the lists do not say.
+    private func remove(_ planned: OrbstackAction, more: (inout OrbstackInventory) throws -> Void,
+                        decide: (OrbstackInventory) throws -> OrbstackVerdict) throws {
         var action = planned
         var stop: String?
         // A hold or a disable that has finished always wins. One that starts now waits for this request.
         try host.exclusive { [self] in
             lockedSince = host.steady()
             defer { lockedSince = nil }
-            let settings = try consent()
-            var fresh = try snapshot()
-            (fresh.holds, fresh.seen, fresh.trustedFrom) = (settings.keep, state.volumes, state.trustedFrom)
-            let verdict = try last(&fresh)
+            let verdict = try decide(steadily(try consent().keep, more))
             guard verdict == .remove else {
                 (action.status, action.detail) = (.kept, verdict.text)
                 return result.actions.append(action)

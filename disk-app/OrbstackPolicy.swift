@@ -199,7 +199,10 @@ struct OrbstackInventory {
     var root: String  // Docker's data folder.
     var rows: [OrbstackRow]
     /// Nil if Docker gave no complete list. The volumes of a run can protect it, so nothing goes without this list.
-    var volumes: [OrbstackVolume]?
+    var volumes: [OrbstackVolume]? {
+        didSet { devices = Dictionary((volumes ?? []).compactMap { volume in volume.Options?["device"].map { (volume.Name, $0) } }, uniquingKeysWith: { a, _ in a }) }
+    }
+    private(set) var devices: [String: String] = [:]  // By volume name: where a local volume really keeps its files.
     var unused: Set<String> = []  // Volumes for which Docker counts no user.
     var details: [String: OrbstackContainer] = [:]
     var imageLabels: [String: [String: String]] = [:]  // By image ID. A missing image has no entry.
@@ -273,11 +276,12 @@ struct OrbstackInventory {
         guard let volumes else {
             return .protect("unclear", "Docker gave no complete volume list, so Lookout cannot see whether its test run must stay.")
         }
-        for mount in row.Mounts where mount.Type == "volume" {
-            guard let volume = volumes.first(where: { $0.Name == mount.Name }) else {
-                return .protect("unclear", "Docker did not list one of its volumes.")
-            }
-            if let reason = veto(volume) { return .protect(reason.code, "It uses a volume that must stay: \(volume.Name). \(reason.text)") }
+        guard row.Mounts.allSatisfy({ mount in mount.Type != "volume" || volumes.contains { $0.Name == mount.Name } }) else {
+            return .protect("unclear", "Docker did not list one of its volumes.")
+        }
+        for volume in volumes {
+            // Few volumes must stay, so this looks at the paths last.
+            if let reason = veto(volume), uses(row, volume.Name) { return .protect(reason.code, "It uses a volume that must stay: \(orbstackName(volume.Name)). \(reason.text)") }
         }
         guard let detail = details[row.Id], detail.Id == row.Id, detail.Image == row.ImageID, detail.Config.Labels ?? [:] == labels else {
             return .protect("unclear", "Docker did not give full and matching details for it.")
@@ -350,23 +354,24 @@ struct OrbstackInventory {
 
     private func path(_ name: String) -> String { root + "/volumes/" + name + "/_data" }
 
-    /// Mounts of stopped containers count too. A bind mount can reach the same files by path, and Docker does not count it.
+    /// Mounts of stopped containers count too. A bind mount, or another volume with a `device` option, can reach the same
+    /// files by path, and Docker does not count that.
     private func uses(_ row: OrbstackRow, _ name: String) -> Bool {
         row.Mounts.contains { mount in
-            if mount.Type == "volume" { return mount.Name == name }
-            return mount.Type == "bind" && overlaps(mount.Source ?? "", name)
+            guard mount.Type == "volume", let other = mount.Name else { return mount.Type == "bind" && overlaps(mount.Source ?? "", name) }
+            return other == name || devices[other].map { overlaps($0, name) } == true || (devices[name] != nil && overlaps(path(other), name))
         }
     }
 
+    /// True if a path contains files of the volume, or is inside it. OrbStack also shows volumes in a Mac folder with another
+    /// path. A long name is enough to know the volume there. A short one, such as `data`, must be the name of a volume folder.
     private func overlaps(_ source: String, _ name: String) -> Bool {
-        guard let parts = orbstackPath(source), let own = orbstackPath(path(name)) else { return false }
-        return source.contains(name) || own.starts(with: parts)
+        guard let parts = orbstackPath(source) else { return false }
+        let named = name.utf8.count >= 36 ? source.contains(name) : zip(parts, parts.dropFirst()).contains { $0 == "volumes" && $1 == name }
+        return named || [path(name), devices[name] ?? ""].compactMap(orbstackPath).contains { $0.starts(with: parts) || parts.starts(with: $0) }
     }
 
-    /// A local volume with a `device` option can be another name for the same files.
-    private func aliased(_ name: String) -> Bool {
-        (volumes ?? []).contains { $0.Name != name && overlaps($0.Options?["device"] ?? "", name) }
-    }
+    private func aliased(_ name: String) -> Bool { devices.contains { $0.key != name && overlaps($0.value, name) } }
 
     /// The next record of each marked volume. Shared use counts in every reading. Only a complete reading can show that a
     /// volume is unused, or that it is gone.

@@ -91,18 +91,22 @@ private func enable() throws {
 }
 
 private func disable() throws {
-    guard try OrbstackStore.settings()?.enabled == true else { return print("Automatic cleanup is already off.") }
-    try change { $0.enabled = false }
-    print("Automatic cleanup is off. Your holds stay.")
+    var wasOn = false, info = stat()
+    // Without the folder there is no setting. Otherwise wait for a command or a removal that is under way, then look.
+    if lstat(OrbstackStore.directory.path, &info) == 0 || errno != ENOENT {
+        try change { (wasOn, $0.enabled) = ($0.enabled, false) }
+    }
+    print(wasOn ? "Automatic cleanup is off. Your holds stay." : "Automatic cleanup is already off.")
 }
 
 /// Waits for a removal that is under way, so the change is complete when the command returns.
 private func change(_ body: (inout OrbstackSettings) throws -> Void) throws {
     try OrbstackStore.prepare()
     try OrbstackStore.locked(OrbstackStore.settingsLock, wait: lockWait) {
-        var settings = try OrbstackStore.settings() ?? OrbstackSettings()
+        let old = try OrbstackStore.settings() ?? OrbstackSettings()
+        var settings = old
         try body(&settings)
-        try OrbstackStore.save(settings, OrbstackStore.settingsFile)
+        if settings != old { try OrbstackStore.save(settings, OrbstackStore.settingsFile) }
     }
 }
 

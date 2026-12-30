@@ -92,22 +92,31 @@ private struct World {
     func mustStay(_ store: Store) -> Bool {
         held(.volume, store.name, store.labels?[runLabel]) || (store.labels ?? [:]).keys.contains { $0.hasPrefix("local.lookout.") && ![scratch, runLabel].contains($0) }
     }
+    /// The path shows files of the volume: its own folder, or the folder that its `device` option names.
+    func shows(_ path: String?, _ store: Store) -> Bool {
+        path.map { path in [store.path, store.options?["device"]].contains { $0.map { $0.hasPrefix(path) || path.hasPrefix($0) } ?? false } } ?? false
+    }
+    /// By name, by a bind mount, or through another volume with the same files.
+    func touches(_ box: Box, _ store: Store) -> Bool {
+        box.volumes.contains(store.name) || box.binds.contains { shows($0, store) }
+            || stores.contains { box.volumes.contains($0.name) && (shows($0.path, store) || shows($0.options?["device"], store)) }
+    }
     /// No volume of the run, and no volume that the container uses, must stay.
-    func noVeto(_ run: String, _ used: [String]) -> Bool {
-        !stores.contains { ($0.labels?[runLabel]?.lowercased() == run || $0.name.lowercased().contains(run) || used.contains($0.name)) && mustStay($0) }
+    func noVeto(_ run: String, _ box: Box?) -> Bool {
+        !stores.contains { store in
+            (store.labels?[runLabel]?.lowercased() == run || store.name.lowercased().contains(run) || box.map { touches($0, store) } == true) && mustStay(store)
+        }
     }
-    func mayGo(_ box: Box) -> Bool { allowed && members(box).allSatisfy { own($0) && free($0) && noVeto($0.run!, $0.volumes) } }
+    func mayGo(_ box: Box) -> Bool { allowed && members(box).allSatisfy { own($0) && free($0) && noVeto($0.run!, $0) } }
 
-    func users(_ store: Store) -> [Box] {
-        boxes.filter { $0.volumes.contains(store.name) || $0.binds.contains { store.path.hasPrefix($0) || $0.hasPrefix(store.path) } }
-    }
+    func users(_ store: Store) -> [Box] { boxes.filter { touches($0, store) } }
     func strangers(_ store: Store) -> [Box] { users(store).filter { $0.run == nil || $0.run != store.run } }
     /// A volume by itself.
     func own(_ store: Store) -> Bool {
         guard store.labels?.count == 2, store.labels?[scratch] == "single-use-scratch", let run = store.labels?[runLabel], UUID(uuidString: run) != nil else { return false }
-        return store.name.contains(run) && store.driver == "local" && (store.options ?? [:]).isEmpty && wall - store.created >= day && noVeto(run.lowercased(), [])
+        return store.name.contains(run) && store.driver == "local" && (store.options ?? [:]).isEmpty && wall - store.created >= day && noVeto(run.lowercased(), nil)
     }
-    func unused(_ store: Store) -> Bool { users(store).isEmpty && !boxes.contains { $0.run != nil && $0.run == store.run } }
+    func unused(_ store: Store) -> Bool { users(store).isEmpty && !stores.contains { $0.name != store.name && shows($0.options?["device"], store) } && !boxes.contains { $0.run != nil && $0.run == store.run } }
     func mayGo(_ store: Store, _ seen: [OrbstackSeen]) -> Bool {
         allowed && own(store) && unused(store) && seen.contains {
             $0.name == store.name && $0.created == stamp(store.created, 0) && !$0.shared && ($0.unusedSince.map { wall - Double($0) >= day && Double($0) >= store.created.rounded(.down) } ?? false)
@@ -198,12 +207,12 @@ private final class Engine {
     private var agreed: Bool { now.settings?.enabled == true && seen("/info")?.identity == now.settings?.engine }
     private func wasRight(_ box: Box) -> Bool {
         guard let list = seen("/containers/json?all=1"), let volumes = seen("/volumes"), let run = box.run, list.boxes.contains(where: { $0.id == box.id }) else { return false }
-        return agreed && volumes.noVeto(run, box.volumes) && list.members(box).allSatisfy { member in
+        return agreed && volumes.noVeto(run, box) && list.members(box).allSatisfy { member in
             guard let look = seen("/containers/\(member.id)/json"), var same = look.boxes.first(where: { $0.id == member.id }) else { return false }
             if now.images.isEmpty { same.image = digest(1) }  // Labels of an image never change, so a later loss of the image means nothing.
             var known = look
             if known.images.isEmpty { known.images = World().images }
-            return known.own(same) && list.free(member) && !now.held(.container, member.id, member.run) && volumes.noVeto(run, member.volumes)
+            return known.own(same) && list.free(member) && !now.held(.container, member.id, member.run) && volumes.noVeto(run, member)
         }
     }
     private func wasRight(_ store: Store) -> Bool {
@@ -408,6 +417,9 @@ struct OrbstackTests {
 
     static func protections() {
         // Each protection, alone. The unchanged scene removes all three.
+        let other = "/var/lib/docker/volumes/scratch-\(runC)/_data"
+        func keepOther(_ engine: Engine) { engine.stores.append(Store(name: "scratch-" + runC, labels: [scratch: "single-use-scratch", runLabel: runC, "local.lookout.keep": "1"])) }
+        func hold(_ engine: Engine, _ kind: OrbstackHold.Kind, _ id: String) { engine.settings!.keep = [OrbstackHold(kind: kind, id: id, name: "x", run: nil, since: 1)] }
         let protections: [(String, Set<String>, (Engine) -> Void)] = [
             ("a running container protects its run", ["job", "helper"], { $0.boxes[0].state = "running" }),
             ("a created container protects its run", ["job", "helper"], { $0.boxes[1].state = "created" }),
@@ -437,6 +449,19 @@ struct OrbstackTests {
             ("a stop before the start", ["job", "helper"], { $0.boxes[0].started = origin - 29 * hour }),
             ("a kept volume that it uses", ["job", "helper"], { $0.stores[2].labels = ["local.lookout.keep": "1"] }),
             ("a held volume that it uses", ["job", "helper"], { $0.settings!.keep = [OrbstackHold(kind: .volume, id: "anonymous", name: "x", run: nil, since: 1)] }),
+            ("a bind mount of a kept volume of another run", ["job", "helper"], { keepOther($0); $0.boxes[0].binds = [other] }),
+            ("a bind mount below a kept volume, with dots in its path", ["job", "helper"], { keepOther($0); $0.boxes[1].binds = ["/var/lib/docker/tmp/../volumes/./scratch-\(runC)/_data/logs"] }),
+            ("a bind mount above a kept volume", ["job", "helper", "volume"], { keepOther($0); $0.boxes[0].binds = ["/var/lib/docker/volumes"] }),
+            ("another volume that points to a kept volume", ["job", "helper"], { keepOther($0); $0.stores[3].options = ["type": "none", "o": "bind", "device": other]; $0.boxes[0].volumes = ["detached-database"] }),
+            ("a bind mount of the folder of a kept volume", ["job", "helper"], { $0.stores[3].options = ["type": "none", "o": "bind", "device": "/data/x"]; $0.stores[3].labels = ["local.lookout.keep": "1"]
+                $0.boxes[0].binds = ["/data/x/logs"] }),
+            ("a volume to which a kept volume points", ["job", "helper"], { $0.stores[3].options = ["type": "none", "o": "bind", "device": $0.stores[2].path]; $0.stores[3].labels = ["local.lookout.keep": "1"] }),
+            ("a bind mount of a held volume", ["job", "helper"], { hold($0, .volume, "database"); $0.boxes[0].binds = ["/var/lib/docker/volumes/database/_data"] }),
+            ("a bind mount of a held volume under its Mac path", ["job", "helper"], { hold($0, .volume, "database"); $0.boxes[0].binds = ["/Users/x/OrbStack/docker/volumes/database/logs"] }),
+            ("another volume that points to a held volume", ["job", "helper"], { hold($0, .volume, "database"); $0.stores[3].options = ["device": "/var/lib/docker/volumes/database/_data"]; $0.boxes[1].volumes = ["detached-database"] }),
+            ("a bind mount of a volume of a held run", ["job", "helper"], { hold($0, .run, runC); $0.stores.append(Store(name: "scratch-" + runC, labels: [runLabel: runC])); $0.boxes[0].binds = [other] }),
+            ("a bind mount of a volume with an unknown label", ["job", "helper"], { $0.stores[3].labels = ["local.lookout.typo": "1"]; $0.boxes[0].binds = ["/var/lib/docker/volumes/detached-database/_data"] }),
+            ("nothing, if a path only looks like a held volume", [], { hold($0, .volume, "database"); $0.boxes[0].binds = ["/Users/x/database", "/var/lib/docker/volumes/database2/_data"] }),
             ("a debug volume of its run", ["job", "helper"], { $0.stores.append(Store(name: "x", labels: [runLabel: runA.lowercased(), "local.lookout.debug": "0"])) }),
             ("a kept volume with its run only in the name", ["job", "helper"], { $0.apply(.keepBeside) }),
             ("a held volume of its run", ["job", "helper"], { $0.stores.append(Store(name: "x", labels: [runLabel: runA]))
@@ -537,12 +562,51 @@ struct OrbstackTests {
                     return reply
                 }
                 let result = engine.check()
-                // A container that is gone needs nothing, so 404 is a full answer about another container.
-                let harmless = place.contains(id(3)) && { if case .answer(404, _) = reply { true } else { false } }()
-                check("answer: \(place) \(reply) removes nothing that needs it", engine.deleted == (harmless ? [id(1), id(2)] + volume : gone) && engine.violations.isEmpty, engine.deleted)
-                let quiet = harmless || { if case .answer(404, _) = reply { place.contains("/containers/0") || place == "/images/" } else { false } }()
+                check("answer: \(place) \(reply) removes nothing that needs it", engine.deleted == gone && engine.violations.isEmpty, engine.deleted)
+                // Docker can remove an image of a container. The container then stays, and nothing went wrong.
+                let quiet = { if case .answer(404, _) = reply { place == "/images/" } else { false } }()
                 check("answer: \(place) \(reply) is reported", quiet || result?.outcome != .complete && result?.problems.isEmpty == false, result as Any)
             }
+        }
+        // A 404 about a container that Docker still lists proves nothing, so what that container needs stays.
+        func hide(_ engine: Engine, _ box: String, from first: Int, times: Int) {
+            var turn = 0
+            engine.trouble = { _, method, path in
+                guard method == "GET", path == "/containers/\(box)/json" else { return nil }
+                turn += 1
+                return (first..<first + times).contains(turn) ? .answer(404, Data()) : nil
+            }
+        }
+        for state in ["created", "exited", "running"] {
+            for (first, times) in [(1, 1), (1, 2), (1, 99), (2, 1), (2, 99)] {
+                let engine = scene(), label = "a \(state) container that needs another, 404 from \(first) for \(times)"
+                engine.boxes.append(Box(id: id(5), name: "dependent", labels: [:], state: state, pid: "container:" + id(1)))
+                hide(engine, id(5), from: first, times: times)
+                let result = engine.check(), known = times < 99 || first > 1
+                check("answer: \(label)", engine.deleted == volume && engine.violations.isEmpty, engine.deleted)
+                check("answer: \(label) is reported", known ? result?.outcome == .complete && result?.counts["container-referenced"] == 2
+                    : result?.outcome == .partial && result?.problems.isEmpty == false && result?.counts["container-unchecked"] == 2, result as Any)
+                engine.trouble = { _, _, _ in nil }; engine.boxes.removeAll { $0.id == id(5) }
+                engine.pass(day + 60); engine.check()
+                check("answer: \(label) is gone a day later", engine.deleted == [id(1), id(2)] && engine.violations.isEmpty, engine.deleted)
+            }
+        }
+        for at in 1...requests {
+            // It appears during the check, and Docker never gives its details.
+            let engine = scene(); engine.events = [(at, .join)]; hide(engine, id(93), from: 1, times: 99)
+            engine.check()
+            check("answer: a container that joins at request \(at) without details", engine.violations.isEmpty, engine.violations)
+        }
+        for box in [id(2), id(3), id(4)] {
+            // It really ends between the list and its details. The next list shows that.
+            let engine = scene()
+            engine.trouble = { engine, _, path in
+                guard path == "/containers/\(box)/json", engine.boxes.contains(where: { $0.id == box }) else { return nil }
+                engine.boxes.removeAll { $0.id == box }
+                return .answer(404, Data())
+            }
+            let result = engine.check()
+            check("answer: \(box.suffix(1)) ends during a reading", engine.deleted == [id(1), id(2)].filter { $0 != box } + volume && result?.outcome == .complete && engine.violations.isEmpty, result as Any)
         }
         // Lists that are valid JSON but not complete, or not possible.
         typealias List = [[String: Any]]
@@ -924,7 +988,7 @@ struct OrbstackTests {
                 let run = runs.randomElement(using: &random)!
                 var store = Store(name: "s\(n)-" + pick(run, runs), labels: pick([scratch: "single-use-scratch", runLabel: run], [nil, [scratch: "x", runLabel: run], [runLabel: run]]))
                 store.created = origin - pick(60, [1, 23.9, 24.1]) * hour
-                store.options = pick(nil, [["device": "/x"]])
+                store.options = pick(nil, [["device": "/x"], ["device": "/var/lib/docker/volumes/s\(Int.random(in: 0...3, using: &random))-\(run)/_data"]])
                 if Int.random(in: 0..<16, using: &random) == 0 { store.labels = [runLabel: run, "local.lookout.keep": "1"] }
                 return store
             }
@@ -941,6 +1005,7 @@ struct OrbstackTests {
                 box.autoRemove = pick(false, [true])
                 box.network = pick("bridge", ["container:" + id(1)]); box.pid = pick("", ["container:c2"]); box.links = pick([], [["/c3:/c\(n)/db"]])
                 box.volumes = pick([], [engine.stores.prefix(1).map(\.name), engine.stores.map(\.name)])
+                box.binds = pick([], [engine.stores.suffix(1).map(\.path), ["/x/y"], ["/x"]])
                 return box
             }
             if pick(false, [true]) { engine.apply([.keepContainer, .keepRun, .keepVolume].randomElement(using: &random)!) }
