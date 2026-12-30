@@ -74,6 +74,8 @@ if [[ ${1-} == rules ]]; then
             // The Mac can sleep' '// The Mac can sleep'
   try old-readings late 1 $R 'if let late {' 'if let late, late.isEmpty {'
   try half-answer late 1 $R 'found.Name == action.id, OrbstackTime(found.CreatedAt) != nil' '!found.CreatedAt.isEmpty'
+  try mac-folder protections 1 $P 'named || showsAll(parts)' 'named'
+  try mac-no-list hidden 1 $P 'all.starts(with: $0) || showsAll($0)' 'all.starts(with: $0)'
   try empty-run hidden 1 $P 'return UUID(uuidString: a) != nil' 'return true'
   try host-folder cutoffs 1 $P ': folder(mount.Source), !names' ': (mount.Source ?? "").split(separator: "/").map(String.init).first(where: { $0.contains(Self.uuid) }), !names'
   try no-list hidden 1 $R 'if hidden {' 'if hidden, time < 0 {'
@@ -248,6 +250,13 @@ keptelsewhere() { store "scratch-$run2" "{\"local.lookout.run\":\"$run2\",\"loca
 engine "$(binder "scratch-$run2")" "$(keptelsewhere)"; rules
 check 'veto: a preview with a bind mount succeeds' exits 0 orb preview --json
 check 'veto: a bind mount of a kept volume protects' json '[.containers[0],.volumes[0]|[.action,.code]]==[["protect","keep-label"],["protect","keep-label"]]'
+# The fixture has no such folder. Only the path matters.
+for folder in OrbStack OrbStack/docker OrbStack/docker/volumes src/OrbStack; do
+  [[ $folder == src* ]] && want=remove || want=protect
+  engine "$(binder x | jq -c --arg path "$HOME/$folder" '.binds=[$path]')" "$(keptelsewhere)"
+  check "veto: a preview with a bind mount of ~/$folder succeeds" exits 0 orb preview --json
+  check "veto: a bind mount of ~/$folder gives $want" json ".containers[0].action==\"$want\""
+done
 fresh; rules '[{"match":"type=volume","status":500}]'
 check 'sizes: a preview without volume sizes is partial' exits 3 orb preview --json
 check 'sizes: an unknown size is left out' json '(.volumes|map(has("bytes")))==[false,false] and [.volumes[].code]==["referenced","unmarked"]'

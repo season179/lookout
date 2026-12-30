@@ -183,6 +183,7 @@ extension OrbstackHost {
                 guard statfs(CleanupStore.home.path, &info) == 0 else { return nil }
                 return Int(info.f_bavail) * Int(info.f_bsize)
             },
+            home: CleanupStore.home.path,
             clock: orbstackClock,
             settings: { try OrbstackStore.settings() },
             state: {

@@ -199,6 +199,7 @@ struct OrbstackInventory {
 
     var now: OrbstackTime
     var root: String  // Docker's data folder.
+    var home = ""     // The home folder on the Mac.
     var rows: [OrbstackRow]
     /// Nil if Docker gave no complete list. The volumes of a run can protect it, so nothing goes without this list.
     var volumes: [OrbstackVolume]? {
@@ -370,7 +371,18 @@ struct OrbstackInventory {
     private func overlaps(_ source: String, _ name: String) -> Bool {
         guard let parts = orbstackPath(source) else { return false }
         let named = name.utf8.count >= 36 ? source.contains(name) : zip(parts, parts.dropFirst()).contains { $0 == "volumes" && $1 == name }
-        return named || [path(name), devices[name] ?? ""].compactMap(orbstackPath).contains { $0.starts(with: parts) || parts.starts(with: $0) }
+        return named || showsAll(parts) || [path(name), devices[name] ?? ""].compactMap(orbstackPath).contains { $0.starts(with: parts) || parts.starts(with: $0) }
+    }
+
+    /// True for `~/OrbStack`, `~/OrbStack/docker` and `~/OrbStack/docker/volumes`, where OrbStack shows all volumes on the Mac.
+    /// The Mac ignores case, and Linux also sees its files below `/mnt/mac`.
+    private func showsAll(_ parts: [Substring]) -> Bool {
+        let end = ["orbstack", "docker", "volumes"]
+        guard let last = parts.last, end.contains(last.lowercased()) else { return false }  // Almost every path stops here.
+        var path = parts.map { $0.lowercased() }
+        if path.starts(with: ["mnt", "mac"]) { path.removeFirst(2) }
+        let homes = [orbstackPath(home)?.map { $0.lowercased() }, path.first == "users" ? Array(path.prefix(2)) : nil]
+        return homes.contains { $0.map { path.count > $0.count && ($0 + end).starts(with: path) } == true }
     }
 
     private func aliased(_ name: String) -> Bool { devices.contains { $0.key != name && overlaps($0.value, name) } }
@@ -390,7 +402,7 @@ struct OrbstackInventory {
         return rows.contains { row in
             row.Mounts.contains { mount in
                 if mount.Type == "volume" { return names?.contains(mount.Name ?? "") != true }
-                return names == nil && mount.Type == "bind" && orbstackPath(mount.Source ?? "").map(all.starts(with:)) == true
+                return names == nil && mount.Type == "bind" && orbstackPath(mount.Source ?? "").map { all.starts(with: $0) || showsAll($0) } == true
             }
         }
     }
