@@ -125,7 +125,9 @@ private struct World {
     /// A volume by itself.
     func own(_ store: Store) -> Bool {
         guard store.labels?.count == 2, store.labels?[scratch] == "single-use-scratch", let run = store.labels?[runLabel], UUID(uuidString: run) != nil else { return false }
-        return store.name.contains(run) && store.driver == "local" && (store.options ?? [:]).isEmpty && wall - store.created >= day && noVeto(run.lowercased(), nil)
+        // Every place where a UUID can start.
+        let shape = String(store.name.map { $0.isHexDigit ? "h" : $0 }), ids = shape.indices.filter { shape[$0...].hasPrefix("hhhhhhhh-hhhh-hhhh-hhhh-hhhhhhhhhhhh") }.count
+        return store.name.contains(run) && ids == 1 && store.driver == "local" && (store.options ?? [:]).isEmpty && wall - store.created >= day && noVeto(run.lowercased(), nil)
     }
     func unused(_ store: Store) -> Bool { users(store).isEmpty && !stores.contains { $0.name != store.name && shows($0.options?["device"], store) } && !boxes.contains { $0.run != nil && $0.run == store.run } }
     func mayGo(_ store: Store, _ seen: [OrbstackSeen]) -> Bool {
@@ -139,6 +141,7 @@ private struct World {
 private final class Engine {
     var now = World()
     subscript<T>(dynamicMember path: WritableKeyPath<World, T>) -> T { get { now[keyPath: path] } set { now[keyPath: path] = newValue } }
+    var root: String? = "/var/lib/docker"
     var engineName = "orbstack", system = "OrbStack", swarm = "inactive"
     var steady = 1000.0, skew = 0.0, boot = "b"
     var saved: OrbstackState?, damaged = false, setAside = 0
@@ -260,8 +263,8 @@ private final class Engine {
         }
         switch (names.first, names.count, query) {
         case ("info", 1, ""):
-            return json(["ID": now.identity, "Name": engineName, "OperatingSystem": system, "SystemTime": stamp(now.wall + skew), "ServerVersion": "29.0",
-                         "Containers": now.boxes.count, "Swarm": ["LocalNodeState": swarm], "DockerRootDir": "/var/lib/docker"])
+            return json((root.map { ["DockerRootDir": $0] } ?? [:]).merging(["ID": now.identity, "Name": engineName, "OperatingSystem": system, "SystemTime": stamp(now.wall + skew), "ServerVersion": "29.0",
+                         "Containers": now.boxes.count, "Swarm": ["LocalNodeState": swarm]] as [String: Any]) { $1 })
         case ("containers", 2, "all=1"):
             shared.formUnion(now.stores.filter { !now.strangers($0).isEmpty }.map(\.name))
             return json(now.boxes.map { box in
@@ -372,7 +375,7 @@ struct OrbstackTests {
 
     static func main() {
         let parts = ["times": times, "plain": plain, "ages": ages, "protections": protections, "refusals": refusals, "answers": answers,
-                     "replies": replies, "limits": limits, "volumes": volumes, "shared": shared, "hidden": hidden, "cutoffs": cutoffs, "late": late, "orders": orders, "crashes": crashes, "generated": generated]
+                     "replies": replies, "limits": limits, "volumes": volumes, "shared": shared, "names": names, "hidden": hidden, "cutoffs": cutoffs, "late": late, "orders": orders, "crashes": crashes, "generated": generated]
         let chosen = CommandLine.arguments.dropFirst()
         for name in chosen.isEmpty ? parts.keys.sorted() : Array(chosen) {
             guard let part = parts[name] else { print("Unknown part \(name)"); exit(2) }
@@ -554,7 +557,16 @@ struct OrbstackTests {
             ("a swarm", .unavailable, { $0.swarm = "active" }), ("an engine clock that is behind", .unavailable, { $0.skew = -90 }),
             ("an engine clock that is ahead", .unavailable, { $0.skew = 90 }), ("no connection", .unavailable, { $0.trouble = { _, _, _ in .unsent("x") } }),
         ]
-        for (label, outcome, change) in refusals {
+        // A job uses a held volume by its path. Without the right data folder, Lookout cannot see that.
+        let roots: [(String?, OrbstackResult.Outcome)] = [(nil, .unavailable), ("", .unavailable), ("var/lib/docker", .unavailable), ("./var/lib/docker", .unavailable), ("/", .unavailable), ("/var/lib/docker/", .unavailable),
+                                                          ("//var/lib/docker", .unavailable), ("/var/lib/../lib/docker", .unavailable), ("/srv/docker", .partial), ("/VAR/lib/docker", .partial)]
+        let badRoots = roots.map { root, outcome in
+            ("the data folder \(root ?? "missing")", outcome, { (engine: Engine) in
+                engine.root = root; engine.boxes[0].binds = ["/var/lib/docker/volumes/database/_data"]
+                engine.settings!.keep = [OrbstackHold(kind: .volume, id: "database", name: "database", run: nil, since: 1)]
+            })
+        }
+        for (label, outcome, change) in refusals + badRoots {
             let engine = scene()
             change(engine)
             let result = engine.check()
@@ -960,19 +972,6 @@ struct OrbstackTests {
             for _ in 0..<4 { engine.pass(day + 60); engine.check() }
             check("shared: use through another volume counts", engine.has(name))
         }
-        for listed in [true, false] {
-            // A name with two UUIDs. The label says whose volume it is, not the name.
-            for (label, user, stays, byPath) in [("its own run", runB, false, false), ("the other run in its name", runA, true, false), ("its own run by path", runB, false, true), ("the other run by path", runA, true, true)] {
-                let engine = scene(), two = "scratch-\(runA)-\(runB)"
-                engine.stores = [Store(name: two, labels: [scratch: "single-use-scratch", runLabel: runB])]; engine.saved!.volumes = []
-                engine.boxes = [Box(id: id(1), name: "job", labels: [mark: "disposable-test", runLabel: user], volumes: byPath ? [] : [two], binds: byPath ? ["/var/lib/docker/volumes/\(two)/_data"] : [])]
-                if !listed { engine.trouble = { _, _, path in path.hasPrefix("/volumes") ? .answer(500, Data()) : nil } }
-                engine.check(); engine.trouble = { _, _, _ in nil }; engine.boxes = []
-                for _ in 0..<4 { engine.pass(day + 60); engine.check() }
-                // Without a list, any mounted volume can be another name for the files of a volume that nobody can name.
-                check("shared: a volume with two UUIDs in its name, used by \(label), listed \(listed)", engine.has(two) == (stays || !listed && !byPath) && engine.violations.isEmpty, engine.violations)
-            }
-        }
         for event in [Event.attach, .bind] {
             // The stranger appears at each request of the check, and is gone the next day. A check that dies then must remember it too.
             for at in 1...requests {
@@ -1014,6 +1013,44 @@ struct OrbstackTests {
             let engine = scene(); engine.damaged = true
             let result = engine.check()
             check("shared: a damaged record removes nothing and is kept", result?.outcome == .skipped && engine.log.isEmpty && engine.setAside == 1 && engine.saved!.due > Int(engine.wall + day - 60))
+        }
+    }
+
+    static func names() {
+        let name = "scratch-" + runB
+        // With two UUIDs in its name, also if they overlap, nobody can always tell whose volume it is, so it stays. With one,
+        // only use by another run counts.
+        for (name, other) in [(name, runA), ("scratch-\(runA)-\(runB)", runA), ("scratch-\(runB)-\(runA)", runA), ("scratch-\(runB)\(runC.dropFirst(8))", String(runB.suffix(8) + runC.dropFirst(8)))] {
+            for user in [runB, other] {
+                for (way, volumes, binds) in [("a volume mount", [name], []), ("its path", [], ["/var/lib/docker/volumes/\(name)/_data"]), ("a Mac path in small letters", [], ["/users/x/orbstack/docker/volumes/\(name.lowercased())"])] as [(String, [String], [String])] {
+                    for (listed, dies, full) in [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (false, false, true)] where !full || user == runA && volumes.isEmpty {
+                        let engine = scene()
+                        let crowd = (0..<(full ? 500 : 0)).map { n in Store(name: String(format: "a%03d-", n) + runC, labels: [scratch: "other", runLabel: runC]) }
+                        engine.stores = crowd + [Store(name: name, labels: [scratch: "single-use-scratch", runLabel: runB])]
+                        engine.saved!.volumes = crowd.map { OrbstackSeen(name: $0.name, run: runC, created: stamp($0.created, 0), shared: true) }
+                        engine.boxes = [Box(id: id(1), name: "job", labels: [mark: "disposable-test", runLabel: user], volumes: volumes, binds: binds)]
+                        engine.trouble = { engine, _, path in
+                            if dies, engine.log.contains("GET /containers/json?all=1"), path != "/containers/json?all=1" { engine.dead = true; return .lost("dead") }
+                            return !listed && path.hasPrefix("/volumes") ? .answer(500, Data()) : nil
+                        }
+                        engine.check(); engine.dead = false; engine.trouble = { _, _, _ in nil }; engine.boxes = []
+                        if full { engine.stores.removeFirst(10) }  // The record has free places again.
+                        for _ in 0..<5 { engine.pass(day + 60); engine.check() }
+                        let single = name == "scratch-" + runB, label = "\(name) used by \(user) through \(way), listed \(listed), dies \(dies), full \(full)"
+                        // Without a list, any mounted volume can be another name for the files of a volume that nobody can name.
+                        check("shared: \(label)", engine.has(name) == (!single || user != runB || !listed && !volumes.isEmpty) && engine.violations.isEmpty, engine.violations)
+                        check("shared: the reason for \(label)", single || engine.saved!.results.last!.stayed.contains { $0.name == name && $0.reason.contains("more than one UUID") } || full, engine.saved!.results.last!.stayed)
+                    }
+                }
+            }
+        }
+        for later in [runB, runC] {
+            // A volume that another run used is gone, and a new one has its name.
+            let engine = scene(); engine.saved!.volumes = []; engine.stores = [Store(name: name, labels: [scratch: "single-use-scratch", runLabel: later])]
+            engine.boxes = [Box(id: id(1), name: "job", labels: [mark: "disposable-test", runLabel: later], volumes: [name])]
+            engine.check(); engine.boxes = []; engine.stores[0].labels![runLabel] = runB; engine.apply(.recreate)
+            for _ in 0..<5 { engine.pass(day + 60); engine.check() }
+            check("shared: a new volume with the name of a volume of \(later)", engine.has(name) == (later == runC) && engine.violations.isEmpty, engine.violations)
         }
     }
 
@@ -1079,6 +1116,60 @@ struct OrbstackTests {
             engine.check(); engine.trouble = { _, _, _ in nil }; engine.boxes = []; engine.stores.removeLast()
             for _ in 0..<5 { engine.pass(day + 60); engine.check() }
             check("shared: use through a volume that Docker does not list counts", engine.has(name))
+        }
+        for count in [0, 1, 499, 500] {
+            // Each list is good. A Mac path with other letters leads to a listed volume, or to one that is gone.
+            for (use, path) in [("an unmarked volume", "db-" + runC), ("a volume with a record", "a000-" + runC), ("a volume that is gone", "gone-" + runC)] where use != "a volume with a record" || count > 0 {
+                if use == "a volume that is gone", count > 1 { continue }  // It takes one place in the record.
+                let engine = scene(), marked = (0..<count).map { n in Store(name: String(format: "a%03d-", n) + runC, labels: [scratch: "single-use-scratch", runLabel: runC]) }
+                engine.stores = marked + [engine.stores[0], Store(name: "db-" + runC)]
+                engine.boxes = [Box(id: id(8), name: "server", labels: [:], binds: ["/Users/x/orbStack/docker/volumes/" + path.uppercased(), "/mnt/mac/users/x/OrbStack/docker/volumes/\(path.lowercased())/logs"])]
+                engine.saved!.volumes = marked.map { OrbstackSeen(name: $0.name, run: runC, created: stamp($0.created, 0), shared: true) } + (count < 500 ? engine.saved!.volumes : [])
+                let before = Set(engine.saved!.volumes.map(\.name))
+                engine.check()
+                let after = Set(engine.saved!.volumes.map(\.name))
+                check("shared: a Mac path of \(use) adds no record, \(count) shared", use == "a volume that is gone" || after.isSubset(of: before), after.subtracting(before))
+                check("shared: a Mac path of \(use) keeps no other volume, \(count) shared", engine.saved!.trustedFrom == 0 && engine.has(name) == (count == 500) && engine.violations.isEmpty, engine.violations)
+            }
+        }
+        for places in [[], ["/volumes", dangling]] {
+            // Linux keeps `A` and `a` apart. A Mac path does not, so it can mean each volume with the same letters.
+            for (use, path, stays) in [("a Linux path with other letters", "/var/lib/docker/volumes/\(name.uppercased())/_data", false), ("a Mac path", "/Users/x/OrbStack/docker/volumes/" + name, true),
+                                       ("a Mac path with other letters", "/Users/x/OrbStack/docker/volumes/" + name.uppercased(), true)] {
+                let engine = scene(), twin = "Scratch-" + runB
+                engine.stores = [engine.stores[0], Store(name: twin, labels: engine.stores[0].labels)]; engine.saved!.volumes = []
+                engine.boxes = [Box(id: id(8), name: "stranger", labels: [:], binds: [path])]
+                fail(engine, places); engine.check(); engine.trouble = { _, _, _ in nil }; engine.boxes = []
+                for _ in 0..<5 { engine.pass(day + 60); engine.check() }
+                check("shared: \(use) and two volumes with the same letters, \(places.count) lists fail", engine.has(name) == stays && engine.has(twin) == stays && engine.violations.isEmpty, engine.violations)
+            }
+        }
+        for dies in [false, true] {
+            // One of the two was shared before, so only the meaning of the Mac path is new.
+            let engine = scene(), twin = "Scratch-" + runB
+            engine.stores = [engine.stores[0], Store(name: twin, labels: engine.stores[0].labels)]; engine.saved!.volumes[0].shared = true; engine.saved!.volumes[0].unusedSince = nil
+            engine.boxes = [Box(id: id(8), name: "stranger", labels: [:], binds: ["/Users/x/OrbStack/docker/volumes/" + name])]
+            engine.trouble = { engine, _, path in
+                if dies, engine.log.contains("GET /containers/json?all=1"), path != "/containers/json?all=1" { engine.dead = true; return .lost("dead") }
+                return path.hasPrefix("/volumes") ? .answer(500, Data()) : nil
+            }
+            engine.check(); engine.dead = false; engine.trouble = { _, _, _ in nil }; engine.boxes = []
+            for _ in 0..<5 { engine.pass(day + 60); engine.check() }
+            check("shared: a Mac path of a volume that was shared before also protects its twin, dies \(dies)", engine.has(name) && engine.has(twin) && engine.violations.isEmpty, engine.violations)
+        }
+        for dies in [false, true] {
+            // The volume is newer than both lists, so only the container shows it. The path has other letters.
+            let engine = scene(); engine.saved!.volumes = []; engine.stores[0].created = origin - 1
+            engine.boxes = [Box(id: id(8), name: "stranger", labels: [:], binds: ["/users/x/orbstack/docker/volumes/" + name.uppercased()])]
+            engine.trouble = { engine, method, path in
+                if dies, engine.log.contains("GET /containers/json?all=1"), path != "/containers/json?all=1" { engine.dead = true; return .lost("dead") }
+                guard path.hasPrefix("/volumes") else { return nil }
+                let other = Engine(); other.now = engine.now; other.stores.removeFirst()
+                return other.request(method, path)
+            }
+            engine.check(); engine.dead = false; engine.trouble = { _, _, _ in nil }; engine.boxes = []
+            for _ in 0..<5 { engine.pass(day + 60); engine.check() }
+            check("shared: a Mac path of a volume that is newer than the lists, dies \(dies)", engine.has(name) && engine.saved!.trustedFrom == 0 && engine.violations.isEmpty, engine.violations)
         }
         for (label, times, volumes, binds) in [("a list that fails once", 1, ["database"], ["/var/lib/docker"]), ("a failed list and an unrelated container", Int.max, [],
             ["/Users/x/work", "/var/lib/docker/volumes2", "/Users/x/src/OrbStack", "/tmp/work-\(runC)/OrbStack/docker/volumes", "/Users/x/OrbStack/docker/containers",
@@ -1211,7 +1302,7 @@ struct OrbstackTests {
             let runs = [runA, runB, runC]
             engine.stores = (0..<Int.random(in: 0...4, using: &random)).map { n in
                 let run = runs.randomElement(using: &random)!
-                var store = Store(name: "s\(n)-" + pick(run, runs), labels: pick([scratch: "single-use-scratch", runLabel: run], [nil, [scratch: "x", runLabel: run], [runLabel: run]]))
+                var store = Store(name: "s\(n)-" + pick(run, runs + [runA + "-" + runB, runB + "_" + runC]), labels: pick([scratch: "single-use-scratch", runLabel: run], [nil, [scratch: "x", runLabel: run], [runLabel: run]]))
                 store.created = origin - pick(60, [1, 23.9, 24.1]) * hour
                 store.options = pick(nil, [["device": "/x"], ["device": "/var/lib/docker/volumes/s\(Int.random(in: 0...3, using: &random))-\(run)/_data"]])
                 if Int.random(in: 0..<16, using: &random) == 0 { store.labels = [runLabel: run, "local.lookout.keep": "1"] }

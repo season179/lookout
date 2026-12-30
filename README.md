@@ -249,12 +249,14 @@ After `keep` or `disable` returns, Lookout sends no new removal for what they co
 | Item | Removed only when |
 | --- | --- |
 | Container | It has both labels, with a UUID as the run. It stopped at least 24 hours ago by Docker's own finish time. It has no restart policy. No other container uses its network, process, or IPC namespace, its volumes through `--volumes-from`, or a link to it. It uses no kept volume. Its image is still there and has no Lookout container, run, keep, or debug label. Every other container of the run also qualifies, and no volume of the run is kept. |
-| Volume | It has exactly the two labels, and its name contains the run UUID. It is plain local storage of the engine, at least 24 hours old. No container uses it, including stopped and never-started ones and bind mounts of its files, and no container of its run remains. The daily checks saw this same volume unused for at least 24 hours, and never saw a container of another run use it. |
+| Volume | It has exactly the two labels, and its name contains the run UUID and no other UUID. It is plain local storage of the engine, at least 24 hours old. No container uses it, including stopped and never-started ones and bind mounts of its files, and no container of its run remains. The daily checks saw this same volume unused for at least 24 hours, and never saw a container of another run use it. |
 | Image | Never. Docker does not record when an image was last used, so Lookout cannot prove that it is idle. `preview` lists images labeled `local.lookout.image=disposable-test` as skipped. Creation dates, tag dates, and Docker's short event history are not proof. |
 
 Images pass their labels to every container, and `docker commit` copies container labels to the new image. A label that the image also has therefore marks nothing. Never put these labels in a Dockerfile.
 
 A bind mount of `~/OrbStack/docker/volumes`, or of any folder above it, counts as use of every volume. That includes your whole home folder: a development container that mounts it protects all volumes that exist at that time for good. Mount only the project folder to avoid this.
+
+Lookout keeps every volume with two or more UUIDs in its name, such as `scratch-RUN1-RUN2`. If Docker gives no volume list, only the name shows whose volume a container uses, and such a name does not tell that.
 
 Once Lookout has seen another run use a volume, that volume stays for good, also after a disable, a clock change, or a new volume with the same name. Every volume from before a certain moment also stays for good if Lookout then loses its record, if its list of 500 volumes is full of shared ones, or if Docker twice gives no volume list while a container uses a volume or a folder above all volumes. Remove those yourself.
 

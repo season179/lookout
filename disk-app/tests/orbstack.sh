@@ -25,7 +25,7 @@ if [[ ${1-} == rules ]]; then
   ORBSTACK_SEED=${ORBSTACK_SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}
   export ORBSTACK_SEED
   jobs=()
-  for parts in orders 'crashes generated' 'times plain ages protections refusals answers replies limits volumes late hidden' 'shared cutoffs'; do
+  for parts in orders 'crashes generated' 'times plain ages protections refusals answers replies limits volumes late hidden names' 'shared cutoffs'; do
     # Word splitting builds the argument list.
     # shellcheck disable=SC2086
     "$tmp/real/tests" $parts & jobs+=($!)
@@ -60,8 +60,16 @@ if [[ ${1-} == rules ]]; then
   try gone-needs answers 1 $R '{ missing = row.name }' '{ needs[row.Id] = [] }'
   try bind-mounts protections 1 $P 'return mount.Type == "bind" &&' 'return mount.Type == "none" &&'
   try needs protections 1 $P 'if needs.contains(where: {' 'if rows.isEmpty, needs.contains(where: {'
-  try stranger shared 1 $P '{ next[index].shared = true }' '{ next[index].unusedSince = nil }'
-  try new-start shared 1 $R 'shared: $0.shared)' 'shared: false)'
+  try stranger names 1 $P 'users.contains(where: { !sameRun($0.run, run) }) || ' ''
+  try new-label names 1 $P '!sameRun(next[index].run, run) { next[index].shared = true }' '!sameRun(next[index].run, run) { next[index].unusedSince = nil }'
+  try two-ids names 1 $P 'guard Self.hasOneID(name) else {' 'guard Self.hasOneID(name) || true else {'
+  try overlap names 1 $P 'name.indices.filter { UUID(uuidString: String(name[$0...].prefix(36))) != nil }.count == 1' 'name.matches(of: #/[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}/#).count == 1'
+  try mac-record hidden 1 $P 'folds ? !macNames.contains(name.lowercased()) : !names' '!names'
+  try late-case hidden 1 $R '$0.anyCase == true ? $0.name + " in any case" : $0.name' '$0.name'
+  try linux-case hidden 1 $P '$0.shared && $0.anyCase == true' '$0.shared'
+  try relative-root refusals 1 $R 'guard found.hasClearRoot else' 'guard true else'
+  try other-root refusals 1 $R '$0.Driver != "local" || $0.Mountpoint' 'true || $0.Mountpoint'
+  try new-start shared 1 $R 'shared: $0.shared, anyCase' 'shared: false, anyCase'
   try alias protections 1 $P '{ $0.key != name && overlaps(' '{ $0.key == "" && overlaps('
   try dots protections 1 $P 'if part == ".." { _ = parts.popLast() }' 'if part == ".." { _ = parts.last }'
   try full-record shared 1 $R 'Array((shared + seen.filter { !$0.shared }).prefix' 'Array(seen.prefix'
@@ -77,7 +85,7 @@ if [[ ${1-} == rules ]]; then
   try mac-folder protections 1 $P ' || folder?.starts(with: mac) == true' ''
   try no-list-parent hidden 1 $P 'place(mount.Source ?? "")?.below?.isEmpty == true' 'mount.Source == nil'
   try mac-case hidden 1 $P 'var path = parts.map { $0.lowercased() }' 'var path = parts.map { $0 == "OrbStack" ? "orbstack" : $0 }'
-  try name-case hidden 1 $P ' || moved.contains(name.lowercased())' ''
+  try name-case hidden 1 $P ' || sharedOnMac.contains(name.lowercased())' ''
   try bad-name late 1 $P 'func orbstackIsName(_ text: String) -> Bool {' 'func orbstackIsName(_ text: String) -> Bool { if text == "(name not shown)" { return true }'
   try empty-run hidden 1 $P 'return UUID(uuidString: a) != nil' 'return true'
   try host-folder cutoffs 1 $P 'let mac = Self.mac(parts), folder' 'let any = Self.mac(parts), mac = any.firstIndex(of: "orbstack").map { ["users", "x"] + any[$0...] } ?? any, folder'
@@ -170,10 +178,10 @@ check 'preview: an empty engine has empty lists' json '.status=="complete" and .
 # Off by default.
 fresh; : > "$log"
 check 'off: a scan succeeds' lookout scan
-check 'off: a scan sends no cleanup request' none grep -q /v1.52 "$log"
+check 'off: a scan sends no cleanup request' asked '[A-Z]* /v1.52' 0
 check 'off: a scan saves no cleanup state' test -z "$(find "$state" -name 'orbstack*')"
 check 'off: the check itself does nothing' exits 0 daily
-check 'off: the check sends no request' none grep -q /v1.52 "$log"
+check 'off: the check sends no request' asked '[A-Z]* /v1.52' 0
 check 'off: status works' exits 0 orb status --json
 check 'off: status says so' json '.enabled==false and .settings=="none" and .results==[]'
 
@@ -239,6 +247,14 @@ check 'socket: a refused socket gets no request' test ! -s "$log"
 jq '.info={Name:"docker-desktop"}' "$HOME/engine.json" > "$HOME/engine.new"; mv "$HOME/engine.new" "$HOME/engine.json"
 check 'engine: another engine is refused' exits 69 orb preview
 check 'engine: another engine cannot be enabled' exits 69 orb enable
+for root in null '""' '"var/lib/docker"' '"/"' '"/var/lib/docker/"'; do
+  jq --argjson root "$root" '.info={DockerRootDir:$root}' "$HOME/engine.json" > "$HOME/engine.new"; mv "$HOME/engine.new" "$HOME/engine.json"
+  check "engine: the data folder $root is refused" exits 69 orb preview
+done
+twoids() { store "scratch-$run1-$run2" "{\"local.lookout.volume\":\"single-use-scratch\",\"local.lookout.run\":\"$run2\"}" 4000; }
+engine '' "$(twoids)"
+check 'names: a volume with two UUIDs in its name can be previewed' exits 0 orb preview
+check 'names: the preview says why it stays' says 'more than one UUID'
 fresh
 
 # A member that must stay protects its whole run, also when only a volume says so.
@@ -327,7 +343,7 @@ check 'check: the text names a marked item' says 'container · second · You tol
 check 'agree: the check decided the same as the preview' test "$(jq -cS '.results[-1].counts' "$state/orbstack-state.json")" = "$(jq -cS . "$tmp/planned")"
 : > "$log"
 check 'check: a second scan is not due' exits 0 lookout scan
-check 'check: a scan that is not due sends no cleanup request' none grep -q /v1.52 "$log"
+check 'check: a scan that is not due sends no cleanup request' asked '[A-Z]* /v1.52' 0
 due
 check 'keep: a check with a hold succeeds' exits 0 daily
 check 'keep: the held container stays' asked DELETE 0
@@ -484,7 +500,7 @@ check 'reply: a hung engine is given up' test "$SECONDS" -lt 8
 check 'reply: a hung engine is not asked again at once' saved '.results[-1].outcome=="unavailable" and .due > now + 3000'
 : > "$log"
 check 'reply: the next scan does not ask again' exits 0 lookout scan
-check 'reply: the next scan sends no cleanup request' none grep -q /v1.52 "$log"
+check 'reply: the next scan sends no cleanup request' asked '[A-Z]* /v1.52' 0
 
 # A disable waits for the request in progress. After it returns, no request follows.
 fresh; due; rules '[{"match":"^DELETE","hang":2}]'
@@ -504,7 +520,7 @@ check 'disable: a second time says so' says 'already off'
 check 'disable: a second time writes nothing' test "$(stat -f '%i %Fm' "$state/orbstack-policy.json")" = "$before"
 : > "$log"
 check 'disable: a scan succeeds' exits 0 lookout scan
-check 'disable: a scan sends no cleanup request' none grep -q /v1.52 "$log"
+check 'disable: a scan sends no cleanup request' asked '[A-Z]* /v1.52' 0
 
 # The setting goes off during a request. A disable then still waits for that request before it says that cleanup is off.
 fresh; check 'disable: cleanup is on again' exits 0 orb enable
@@ -532,7 +548,7 @@ for (( n = 0; n < 100; n++ )); do ! grep -q '^DONE DELETE' "$log" || break; slee
 check 'crash: the engine finished the request' asked 'DONE DELETE' 1
 : > "$log"
 check 'crash: the next scan succeeds' exits 0 lookout scan
-check 'crash: the next scan does not start again' none grep -q /v1.52 "$log"
+check 'crash: the next scan does not start again' asked '[A-Z]* /v1.52' 0
 due; rules
 check 'crash: the next day succeeds' exits 0 daily
 check 'crash: the old request is settled and not repeated' saved '.results[-2].outcome=="interrupted" and .results[-2].actions[0].status=="gone" and
@@ -596,7 +612,7 @@ for problem in damaged link; do
   esac
   check "settings: $problem stops the check" exits 1 daily
   check "settings: $problem does not fail the scan" exits 0 lookout scan
-  check "settings: $problem sends no cleanup request" none grep -q /v1.52 "$log"
+  check "settings: $problem sends no cleanup request" asked '[A-Z]* /v1.52' 0
   check "settings: $problem is not replaced" exits 1 orb enable
   check "settings: status reports $problem" exits 1 orb status --json
   check "settings: status names $problem" json ".settings==\"$word\""

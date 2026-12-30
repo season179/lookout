@@ -57,6 +57,9 @@ struct OrbstackInfo: Decodable {
     let Containers: Int
     let DockerRootDir: String
     let Swarm: Cluster
+
+    /// All rules about paths start at this folder. With another kind of text, a bind mount of a kept volume would not count.
+    var hasClearRoot: Bool { orbstackPath(DockerRootDir).map { !$0.isEmpty && "/" + $0.joined(separator: "/") == DockerRootDir } ?? false }
 }
 
 struct OrbstackRow: Decodable, Equatable {
@@ -166,6 +169,8 @@ struct OrbstackSeen: Codable, Equatable {
     var unusedSince: Int?
     /// A container of another run used it, so it is not private. This stays for as long as a volume has this name.
     var shared = false
+    /// The name comes from a Mac path, which ignores case. The record then counts for each volume with the same letters.
+    var anyCase: Bool?
 
     var isValid: Bool {
         orbstackIsName(name) && (created.isEmpty || OrbstackTime(created) != nil) && (unusedSince.map(orbstackIsTime) ?? true)
@@ -198,7 +203,6 @@ struct OrbstackVerdict: Equatable {
 struct OrbstackInventory {
     static let day = 86400
     static let most = 50  // Removals in one check.
-    nonisolated(unsafe) private static let uuid = #/[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}/#
 
     var now: OrbstackTime
     let root: String  // Docker's data folder.
@@ -336,6 +340,9 @@ struct OrbstackInventory {
         guard let run = volume.run, UUID(uuidString: run) != nil, orbstackIsName(name), name.contains(run) else {
             return .protect("unclear", "Its name must contain the UUID from its \(OrbstackLabel.run) label.")
         }
+        guard Self.hasOneID(name) else {
+            return .protect("unclear", "Its name contains more than one UUID, so Lookout cannot always tell which test run it belongs to.")
+        }
         guard volume.Driver == "local", volume.Scope == "local", (volume.Options ?? [:]).isEmpty, volume.ClusterVolume == nil,
               volume.Mountpoint == path(name) else {
             return .protect("not-plain", "It is not plain local storage. It can point to other data.")
@@ -358,7 +365,12 @@ struct OrbstackInventory {
         return block ?? .remove
     }
 
-    private func path(_ name: String) -> String { root + "/volumes/" + name + "/_data" }
+    /// Without a volume list, only the name tells whose volume a container uses. Two UUIDs, also if they overlap, name no single run.
+    private static func hasOneID(_ name: String) -> Bool {
+        name.indices.filter { UUID(uuidString: String(name[$0...].prefix(36))) != nil }.count == 1
+    }
+
+    func path(_ name: String) -> String { root + "/volumes/" + name + "/_data" }
 
     /// Mounts of stopped containers count too. A bind mount, or another volume with a `device` option, can reach the same
     /// files by path, and Docker does not count that.
@@ -424,9 +436,6 @@ struct OrbstackInventory {
 
     private func aliased(_ name: String) -> Bool { devices.contains { $0.key != name && overlaps($0.value, name) } }
 
-    /// The volume whose folder this path is in.
-    private func folder(_ source: String?) -> String? { source.flatMap(place)?.below?.first }
-
     /// True if a container can use a volume that this reading cannot name. A bind mount above the volume folder reaches all
     /// volumes, and a volume that Docker did not list can be another name for the files of one that it did not list either.
     var hidesUse: Bool {
@@ -445,28 +454,31 @@ struct OrbstackInventory {
         var next = old
         var listed: [String: OrbstackVolume] = [:]
         for volume in volumes ?? [] where volume.labels[OrbstackLabel.volume] != nil && orbstackIsName(volume.Name) { listed[volume.Name] = volume }
-        // A Mac path can give a volume name in the wrong case. The evidence then belongs to the volume with the right one.
-        let moved = Set(old.filter { $0.shared && listed[$0.name] == nil }.map { $0.name.lowercased() })
+        let sharedOnMac = Set(old.filter { $0.shared && $0.anyCase == true }.map { $0.name.lowercased() })
         if complete { next.removeAll { listed[$0.name] == nil } }
-        let known = Set(next.map(\.name)), names = Set((volumes ?? []).map(\.Name))
-        var new = Set(listed.keys)
-        // A volume that Docker did not list has no labels here, so only a UUID in its name can show that it belongs to a run.
+        let known = Set(next.map(\.name)), names = Set((volumes ?? []).map(\.Name)), macNames = Set(names.map { $0.lowercased() })
+        var new = Set(listed.keys), fromMac: Set<String> = []
+        // A volume that Docker did not list has no labels here. Its name must have the one UUID that every removal needs.
         for mount in rows.flatMap(\.Mounts) {
-            guard let name = mount.Type == "volume" ? mount.Name : folder(mount.Source), !names.contains(name) else { continue }
-            if orbstackIsName(name), name.contains(Self.uuid) { new.insert(name) }
+            let source = mount.Type == "volume" ? nil : mount.Source.flatMap(place), folds = source?.folds == true
+            guard let name = mount.Type == "volume" ? mount.Name : source?.below?.first,
+                  folds ? !macNames.contains(name.lowercased()) : !names.contains(name), orbstackIsName(name), Self.hasOneID(name) else { continue }
+            new.insert(name)
+            if folds { fromMac.insert(name) }
         }
         next += new.subtracting(known).sorted().map { OrbstackSeen(name: $0) }
         for index in next.indices {
             let name = next[index].name, users = rows.filter { uses($0, name) }
+            if fromMac.contains(name) { next[index].anyCase = true }
             if let run = listed[name]?.run, UUID(uuidString: run) != nil {
-                // The label decides whose volume it is. A name can contain more than one UUID.
+                // The label decides whose volume it is. A new volume with this name can belong to another run.
                 if !next[index].run.isEmpty, !sameRun(next[index].run, run) { next[index].shared = true }
                 next[index].run = run
             } else if next[index].run.isEmpty {
                 next[index].run = users.lazy.compactMap(\.run).first { belongs($0, name) } ?? ""
             }
             let run = next[index].run
-            if users.contains(where: { !sameRun($0.run, run) }) || aliased(name) || moved.contains(name.lowercased()) { next[index].shared = true }
+            if users.contains(where: { !sameRun($0.run, run) }) || aliased(name) || sharedOnMac.contains(name.lowercased()) { next[index].shared = true }
             let created = listed[name]?.CreatedAt ?? next[index].created
             // A time from the future, or from before the volume existed, starts again.
             let first = OrbstackTime(created)?.seconds

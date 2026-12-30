@@ -92,7 +92,7 @@ struct OrbstackState: Codable {
     init(after old: Self? = nil, lost: Bool = false, moved: Bool = false, at clock: Clock) {
         (due, self.clock, results) = (clock.wall, clock, old?.results ?? [])
         trustedFrom = old?.trustedFrom ?? 0
-        volumes = (old?.volumes ?? []).map { OrbstackSeen(name: $0.name, run: $0.run, created: $0.created, shared: $0.shared) }
+        volumes = (old?.volumes ?? []).map { OrbstackSeen(name: $0.name, run: $0.run, created: $0.created, shared: $0.shared, anyCase: $0.anyCase) }
         if lost || (moved && trustedFrom > 0) { distrust(at: clock.wall) }
     }
 
@@ -230,6 +230,7 @@ final class OrbstackRunner {
         guard found.Name == "orbstack", found.OperatingSystem == "OrbStack", UUID(uuidString: found.ID) != nil else {
             throw OrbstackProblem.unavailable("The engine is not OrbStack.")
         }
+        guard found.hasClearRoot else { throw OrbstackProblem.unavailable("OrbStack did not give a usable path for its data folder.") }
         guard ["", "inactive"].contains(found.Swarm.LocalNodeState) else {
             throw OrbstackProblem.unavailable("The engine is part of a Docker swarm.")
         }
@@ -276,6 +277,9 @@ final class OrbstackRunner {
                 fits = fits && unused.allSatisfy(volumes.contains) && rows.allSatisfy { $0.Mounts.allSatisfy { $0.Type != "volume" || names.contains($0.Name ?? "") } }
             }
             guard valid else { throw OrbstackProblem.incomplete("Docker's container list is not valid.") }
+            guard (volumes ?? []).allSatisfy({ $0.Driver != "local" || $0.Mountpoint == found.path($0.Name) }) else {
+                throw OrbstackProblem.incomplete("Docker's volumes are not in its data folder.")
+            }
             guard fits else { continue }
             (found.volumes, found.unused) = (volumes, Set(unused.map(\.Name)))
             if volumes != nil { try learn(found, complete: true) }
@@ -287,10 +291,11 @@ final class OrbstackRunner {
     /// Saves new evidence of shared use at once, so an interrupted check does not lose it.
     /// `hidden`: a container can use a volume that nobody can name, so all volumes of this moment must stay.
     private func learn(_ found: OrbstackInventory, complete: Bool, hidden: Bool = false) throws {
-        let time = Int(self.time), known = Set(state.volumes.filter(\.shared).map(\.name)), trusted = state.trustedFrom
+        func evidence() -> Set<String> { Set(state.volumes.filter(\.shared).map { $0.anyCase == true ? $0.name + " in any case" : $0.name }) }
+        let time = Int(self.time), known = evidence(), trusted = state.trustedFrom
         state.remember(found.observed(state.volumes, at: time, complete: complete), at: time)
         if hidden { state.distrust(at: time) }
-        if checking, state.trustedFrom != trusted || !Set(state.volumes.filter(\.shared).map(\.name)).isSubset(of: known) { try save() }
+        if checking, state.trustedFrom != trusted || !evidence().isSubset(of: known) { try save() }
     }
 
     private func volumes(_ query: String = "") throws -> [OrbstackVolume] {
