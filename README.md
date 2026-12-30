@@ -276,6 +276,8 @@ Right before each removal, Lookout reads all containers and volumes again, then 
 
 **What can still go wrong:** Docker cannot remove an item "only if unchanged", so a short gap stays between the last reading and the removal. In that gap, a container can start and exit again, and its new output is lost. Another program can also remove a volume and create a new one with the same name, or bind-mount its files, and Docker does not refuse that. A UUID that you never use again makes this very unlikely.
 
+Lookout compares bind mounts by their paths only. It ignores letter case in Mac paths, and it knows that `/mnt/mac` and `/System/Volumes/Data` lead to the same Mac files. It cannot see a symbolic link, on the Mac or inside OrbStack, that leads to a volume. Do not mount a volume's files through such a link.
+
 Results are in `lookout orbstack status`. They include why labeled items stayed. Docker's size estimate and the change in the Mac's free space are separate numbers. OrbStack can return space later, and other programs change free space too. Settings and results are private files, `orbstack-policy.json` and `orbstack-state.json`, in `~/.local/state/lookout/`. Cleanup refuses to run if `~/Applications`, `~/.local`, or a folder below them on the way to the app or these files is a link.
 
 ### Use it from a script
@@ -309,7 +311,7 @@ Naming both the context and the builder matters. Without them, Docker uses the c
     "gc": {
       "enabled": true,
       "policy": [
-        { "filter": ["until=720h"] },
+        { "all": true, "filter": ["until=720h"] },
         { "all": true, "maxUsedSpace": "15000000000" }
       ]
     }
@@ -317,7 +319,7 @@ Naming both the context and the builder matters. Without them, Docker uses the c
 }
 ```
 
-- A `policy` list replaces all existing rules. Keep any age rule you still want as its own entry, such as the 30-day rule above.
+- A `policy` list replaces all existing rules. Keep any age rule you still want as its own entry, such as the 30-day rule above. With `"all": true`, a rule also covers Docker's internal and frontend images.
 - Write bytes for a decimal limit. Docker reads `15GB` as 15 GiB, which is about 16.1 GB.
 - `maxUsedSpace` is a target, not a hard cap. A running build and shared data can exceed it. `reservedSpace` is the opposite, an amount that Docker always keeps.
 - A smaller cache frees space but makes some builds slower, because they start again from the source.

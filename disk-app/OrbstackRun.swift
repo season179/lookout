@@ -54,7 +54,7 @@ struct OrbstackAction: Codable, Equatable {
     var detail: String
 
     /// The kind and the ID become a part of a request path.
-    var isValid: Bool { kind == .container ? orbstackIsID(id) : kind == .volume && orbstackName(id) == id }
+    var isValid: Bool { orbstackIsName(name) && (kind == .container ? orbstackIsID(id) : kind == .volume && orbstackIsName(id)) }
 }
 
 /// Why an item with a Lookout label stayed.
@@ -263,8 +263,7 @@ final class OrbstackRunner {
             }
             // The containers come after the volumes, because Docker does not refuse to remove a volume below a bind mount.
             let rows: [OrbstackRow] = try ask("/containers/json?all=1", "the containers", seconds: 10)
-            var found = OrbstackInventory(now: before.now, root: info?.DockerRootDir ?? "", rows: rows)
-            found.home = host.home
+            var found = OrbstackInventory(now: before.now, root: info?.DockerRootDir ?? "", home: host.home, rows: rows)
             var evidence = found
             evidence.volumes = all
             // Shared use counts, even if the rest of this reading fails. A volume that is only new is on the next list.
@@ -434,12 +433,12 @@ final class OrbstackRunner {
         let id: String, name: String, labels: [String: String]?
         if kind == .container {
             let found: Container = try ask("/containers/\(value)/json", "this container", absent: true)
-            (id, name, labels) = (found.Id, orbstackName(String(found.Name.drop { $0 == "/" })), found.Config.Labels)
+            (id, name, labels) = (found.Id, String(found.Name.drop { $0 == "/" }), found.Config.Labels)
         } else {
             let found: Volume = try ask("/volumes/\(value)", "this volume", absent: true)
             (id, name, labels) = (found.Name, found.Name, found.Labels)
         }
-        guard kind == .container ? orbstackIsID(id) : id == value else { throw OrbstackProblem.incomplete("Docker's answer is not valid.") }
+        guard orbstackIsName(name), kind == .container ? orbstackIsID(id) : id == value else { throw OrbstackProblem.incomplete("Docker's answer is not valid.") }
         return (id, name, labels?[OrbstackLabel.run].flatMap { UUID(uuidString: $0) == nil ? nil : $0 })
     }
 

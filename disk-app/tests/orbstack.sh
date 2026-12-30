@@ -74,10 +74,13 @@ if [[ ${1-} == rules ]]; then
             // The Mac can sleep' '// The Mac can sleep'
   try old-readings late 1 $R 'if let late {' 'if let late, late.isEmpty {'
   try half-answer late 1 $R 'found.Name == action.id, OrbstackTime(found.CreatedAt) != nil' '!found.CreatedAt.isEmpty'
-  try mac-folder protections 1 $P 'named || showsAll(parts)' 'named'
-  try mac-no-list hidden 1 $P 'all.starts(with: $0) || showsAll($0)' 'all.starts(with: $0)'
+  try mac-folder protections 1 $P ' || folder?.starts(with: mac) == true' ''
+  try no-list-parent hidden 1 $P 'place(mount.Source ?? "")?.below?.isEmpty == true' 'mount.Source == nil'
+  try mac-case hidden 1 $P 'var path = parts.map { $0.lowercased() }' 'var path = parts.map { $0 == "OrbStack" ? "orbstack" : $0 }'
+  try name-case hidden 1 $P ' || moved.contains(name.lowercased())' ''
+  try bad-name late 1 $P 'func orbstackIsName(_ text: String) -> Bool {' 'func orbstackIsName(_ text: String) -> Bool { if text == "(name not shown)" { return true }'
   try empty-run hidden 1 $P 'return UUID(uuidString: a) != nil' 'return true'
-  try host-folder cutoffs 1 $P ': folder(mount.Source), !names' ': (mount.Source ?? "").split(separator: "/").map(String.init).first(where: { $0.contains(Self.uuid) }), !names'
+  try host-folder cutoffs 1 $P 'let mac = Self.mac(parts), folder' 'let any = Self.mac(parts), mac = any.firstIndex(of: "orbstack").map { ["users", "x"] + any[$0...] } ?? any, folder'
   try no-list hidden 1 $R 'if hidden {' 'if hidden, time < 0 {'
   try engine-clock cutoffs 1 $R 'time + Self.skew' 'time'
   try late-cutoff cutoffs 1 $R 'state.trustedFrom != trusted || ' ''
@@ -212,6 +215,12 @@ done
 for args in 'preview --host x' 'preview x' 'status --json x' 'enable now' 'keep' 'keep image x' 'keep container' 'check' 'preview --json --json'; do
   # shellcheck disable=SC2086
   check "arguments: '$args' is refused" exits 64 orb $args
+done
+for value in '(name not shown)' 'a b' '../x' ''; do
+  for kind in container volume run; do
+    check "arguments: keep $kind '$value' is refused" exits 1 orb keep $kind "$value"
+    check "arguments: unkeep $kind '$value' is refused" exits 1 orb unkeep $kind "$value"
+  done
 done
 check 'arguments: other commands still take one' exits 2 lookout status extra
 check 'arguments: help works' exits 0 orb
@@ -390,6 +399,8 @@ for kind in container volume; do
     check "again: the reply has no wrong warning for a $kind ($turn)" none says 'could not read the test run'
   done
   check "again: a name that needs the engine changes no hold ($kind)" exits 69 orb keep container job
+  check "again: the words for a bad name are refused without the engine ($kind)" exits 1 orb keep volume '(name not shown)'
+  check "again: a bad name changes no hold ($kind)" test "$(holds)" = "$before"
   online
   check "again: the $kind can be kept with the engine" exits 0 orb keep $kind "$text"
   check "again: the hold on a $kind is still the same" test "$(holds)" = "$before"
@@ -549,7 +560,8 @@ done
 # The saved parts of a request path, and numbers that are too large.
 fresh; due
 for change in '.results[-1].actions=[{kind:"run",id:"x",name:"x",created:"",status:"unknown",detail:""}]' \
-  '.results[-1].actions=[{kind:"volume",id:"x/../y",name:"x",created:"",status:"unknown",detail:""}]' '.clock.steady=-9223372036854775807'; do
+  '.results[-1].actions=[{kind:"volume",id:"x/../y",name:"x",created:"",status:"unknown",detail:""}]' \
+  '.results[-1].actions=[{kind:"volume",id:"(name not shown)",name:"x",created:"",status:"unknown",detail:""}]' '.volumes=[{name:"(name not shown)",run:"",created:"",shared:false}]' '.clock.steady=-9223372036854775807'; do
   jq "$change" "$tmp/due" > "$state/orbstack-state.json"
   check "record: $change is damage" exits 1 orb status --json
   check "record: status says so after $change" json '.state=="damaged"'

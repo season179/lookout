@@ -65,7 +65,7 @@ struct OrbstackRow: Decodable, Equatable {
         /// A mount that does not say what it uses can use anything.
         var isClear: Bool {
             switch `Type` {
-            case "volume": Name.map { orbstackName($0) == $0 } ?? false
+            case "volume": Name.map(orbstackIsName) ?? false
             case "bind": Source?.hasPrefix("/") ?? false
             default: ["tmpfs", "image", "npipe", "cluster"].contains(`Type`)
             }
@@ -77,7 +77,9 @@ struct OrbstackRow: Decodable, Equatable {
 
     var labels: [String: String] { Labels ?? [:] }
     var run: String? { labels[OrbstackLabel.run] }
-    var name: String { orbstackName(Names?.first.map { String($0.drop { $0 == "/" }) } ?? "") }
+    /// A link adds names with two parts, such as `/web/db`.
+    var ownName: String? { (Names ?? []).lazy.map { String($0.drop { $0 == "/" }) }.first(where: orbstackIsName) }
+    var name: String { orbstackName(ownName ?? "") }
 }
 
 struct OrbstackContainer: Decodable, Equatable {
@@ -117,12 +119,13 @@ struct OrbstackVolume: Decodable, Equatable {
 }
 
 /// Docker's own rule for names. Anything else could control a terminal or change a request path.
-func orbstackName(_ text: String) -> String {
+func orbstackIsName(_ text: String) -> Bool {
     func plain(_ byte: UInt8) -> Bool { (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) }
     let bytes = text.utf8
-    let valid = bytes.count <= 255 && bytes.first.map(plain) == true && bytes.allSatisfy { plain($0) || [45, 46, 95].contains($0) }
-    return valid ? text : "(name not shown)"
+    return bytes.count <= 255 && bytes.first.map(plain) == true && bytes.allSatisfy { plain($0) || [45, 46, 95].contains($0) }
 }
+/// For display only. The words for a bad name are not a name themselves.
+func orbstackName(_ text: String) -> String { orbstackIsName(text) ? text : "(name not shown)" }
 
 /// The parts of an absolute path. Docker can keep `.` and `..` as somebody wrote them.
 func orbstackPath(_ text: String) -> [Substring]? {
@@ -148,10 +151,10 @@ struct OrbstackHold: Codable, Equatable {
     var isValid: Bool {
         let valid = switch kind {
         case .container: orbstackIsID(id)
-        case .volume: orbstackName(id) == id
+        case .volume: orbstackIsName(id)
         case .run: UUID(uuidString: id) != nil
         }
-        return valid && orbstackIsTime(since) && (run == nil || UUID(uuidString: run!) != nil)
+        return valid && orbstackIsName(name) && orbstackIsTime(since) && (run == nil || UUID(uuidString: run!) != nil)
     }
 }
 
@@ -165,7 +168,7 @@ struct OrbstackSeen: Codable, Equatable {
     var shared = false
 
     var isValid: Bool {
-        orbstackName(name) == name && (created.isEmpty || OrbstackTime(created) != nil) && (unusedSince.map(orbstackIsTime) ?? true)
+        orbstackIsName(name) && (created.isEmpty || OrbstackTime(created) != nil) && (unusedSince.map(orbstackIsTime) ?? true)
             && (run.isEmpty || UUID(uuidString: run) != nil)
     }
 }
@@ -198,16 +201,9 @@ struct OrbstackInventory {
     nonisolated(unsafe) private static let uuid = #/[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}/#
 
     var now: OrbstackTime
-    var root: String  // Docker's data folder.
+    let root: String  // Docker's data folder.
+    let home: String  // The home folder on the Mac.
     var rows: [OrbstackRow]
-    /// The home folder on the Mac. OrbStack shows all volumes below it, and Linux also sees the Mac below `/mnt/mac`.
-    var home = "" {
-        didSet {
-            let folder = orbstackPath(home).map { $0.map { $0.lowercased() } + ["orbstack", "docker", "volumes"] }
-            macFolders = folder.map { [$0, ["mnt", "mac"] + $0] } ?? []
-        }
-    }
-    private(set) var macFolders: [[String]] = []
     /// Nil if Docker gave no complete list. The volumes of a run can protect it, so nothing goes without this list.
     var volumes: [OrbstackVolume]? {
         didSet { devices = Dictionary((volumes ?? []).compactMap { volume in volume.Options?["device"].map { (volume.Name, $0) } }, uniquingKeysWith: { a, _ in a }) }
@@ -282,7 +278,7 @@ struct OrbstackInventory {
         guard let run = row.run, UUID(uuidString: run) != nil else {
             return .protect("unclear", "Its \(OrbstackLabel.run) label is not a UUID.")
         }
-        guard !(row.Names ?? []).isEmpty else { return .protect("unclear", "Docker did not give its name.") }
+        guard row.ownName != nil else { return .protect("unclear", "Docker did not give its name.") }
         guard let volumes else {
             return .protect("unclear", "Docker gave no complete volume list, so Lookout cannot see whether its test run must stay.")
         }
@@ -337,7 +333,7 @@ struct OrbstackInventory {
         guard Set(labels.keys) == [OrbstackLabel.volume, OrbstackLabel.run], labels[OrbstackLabel.volume] == "single-use-scratch" else {
             return .protect("unclear", "Its labels do not mark it only as single-use scratch storage.")
         }
-        guard let run = volume.run, UUID(uuidString: run) != nil, orbstackName(name) == name, name.contains(run) else {
+        guard let run = volume.run, UUID(uuidString: run) != nil, orbstackIsName(name), name.contains(run) else {
             return .protect("unclear", "Its name must contain the UUID from its \(OrbstackLabel.run) label.")
         }
         guard volume.Driver == "local", volume.Scope == "local", (volume.Options ?? [:]).isEmpty, volume.ClusterVolume == nil,
@@ -373,37 +369,72 @@ struct OrbstackInventory {
         }
     }
 
-    /// True if a path contains files of the volume, or is inside it. OrbStack also shows volumes in a Mac folder with another
-    /// path. A long name is enough to know the volume there. A short one, such as `data`, must be the name of a volume folder.
-    private func overlaps(_ source: String, _ name: String) -> Bool {
-        guard let parts = orbstackPath(source) else { return false }
-        let named = name.utf8.count >= 36 ? source.contains(name) : zip(parts, parts.dropFirst()).contains { $0 == "volumes" && $1 == name }
-        return named || showsAll(parts) || [path(name), devices[name] ?? ""].compactMap(orbstackPath).contains { $0.starts(with: parts) || parts.starts(with: $0) }
+    /// Where a path leads. All ways to write one path give the same place.
+    private struct Place {
+        /// The parts below the folder with all volumes, starting with a volume name. Empty: that folder, or one above it.
+        var below: [String]?
+        var onMac: [String]?  // The parts of any other path.
+        var folds = false     // Written as a Mac path, so the case of a volume name can be wrong.
+
+        /// True if one place contains the other.
+        func meets(_ other: Self) -> Bool {
+            if let below, let theirs = other.below {
+                let folds = folds || other.folds
+                if zip(below, theirs).allSatisfy({ $0 == $1 || (folds && $0.lowercased() == $1.lowercased()) }) { return true }
+            }
+            guard let onMac, let theirs = other.onMac else { return false }
+            return zip(onMac, theirs).allSatisfy(==)
+        }
+    }
+    private final class Places { var known: [String: Place] = [:] }
+    private let places = Places()  // Containers and volumes repeat the same paths many times.
+
+    /// The Mac ignores case. Linux sees its files below `/mnt/mac`, and macOS also shows them below `/System/Volumes/Data`.
+    private static func mac(_ parts: [String]) -> [String] {
+        var path = parts.map { $0.lowercased() }
+        for front in [["mnt", "mac"], ["system", "volumes", "data"]] {
+            if path.starts(with: front) { path.removeFirst(front.count) } else if front.starts(with: path) { return [] }
+        }
+        return path
     }
 
-    /// True for the folder where OrbStack shows all volumes on the Mac, and for each folder above it. The Mac ignores case.
-    private func showsAll(_ parts: [Substring]) -> Bool {
-        macFolders.contains { folder in parts.count <= folder.count && zip(parts, folder).allSatisfy { $0.lowercased() == $1 } }
+    /// Docker's own folder must match exactly. OrbStack shows the files of each volume in `~/OrbStack/docker/volumes/NAME`.
+    private func place(_ source: String) -> Place? {
+        if let known = places.known[source] { return known }
+        guard let parts = orbstackPath(source)?.map(String.init), let all = orbstackPath(root + "/volumes")?.map(String.init) else { return nil }
+        let mac = Self.mac(parts), folder = orbstackPath(home).map { Self.mac($0.map(String.init)) + ["orbstack", "docker", "volumes"] }
+        var place = Place(onMac: mac)
+        if parts.starts(with: all) {
+            place = Place(below: Array(parts.dropFirst(all.count)))
+        } else if let folder, mac.starts(with: folder) {
+            let rest = Array(parts.suffix(mac.count - folder.count))
+            place = Place(below: rest.isEmpty ? [] : [rest[0], "_data"] + rest.dropFirst(), folds: true)
+        } else if all.starts(with: parts) || folder?.starts(with: mac) == true {
+            place.below = []
+        }
+        places.known[source] = place
+        return place
+    }
+
+    /// True if a path contains files of the volume, or is inside it.
+    private func overlaps(_ source: String, _ name: String) -> Bool {
+        guard let place = place(source) else { return false }
+        return place.meets(Place(below: [name])) || devices[name].flatMap(self.place)?.meets(place) == true
     }
 
     private func aliased(_ name: String) -> Bool { devices.contains { $0.key != name && overlaps($0.value, name) } }
 
-    /// The volume whose folder this path is in: below Docker's own folder, or below the one that OrbStack shows on the Mac.
-    private func folder(_ source: String?) -> String? {
-        guard let parts = source.flatMap(orbstackPath) else { return nil }
-        let text = "/" + parts.joined(separator: "/")
-        let place = text.range(of: root + "/volumes/", options: .anchored) ?? text.range(of: "/OrbStack/docker/volumes/")
-        return place.map { String(text[$0.upperBound...].prefix { $0 != "/" }) }
-    }
+    /// The volume whose folder this path is in.
+    private func folder(_ source: String?) -> String? { source.flatMap(place)?.below?.first }
 
     /// True if a container can use a volume that this reading cannot name. A bind mount above the volume folder reaches all
     /// volumes, and a volume that Docker did not list can be another name for the files of one that it did not list either.
     var hidesUse: Bool {
-        let names = volumes.map { Set($0.map(\.Name)) }, all = orbstackPath(root + "/volumes") ?? []
+        let names = volumes.map { Set($0.map(\.Name)) }
         return rows.contains { row in
             row.Mounts.contains { mount in
                 if mount.Type == "volume" { return names?.contains(mount.Name ?? "") != true }
-                return names == nil && mount.Type == "bind" && orbstackPath(mount.Source ?? "").map { all.starts(with: $0) || showsAll($0) } == true
+                return names == nil && mount.Type == "bind" && place(mount.Source ?? "")?.below?.isEmpty == true
             }
         }
     }
@@ -413,14 +444,16 @@ struct OrbstackInventory {
     func observed(_ old: [OrbstackSeen], at time: Int, complete: Bool) -> [OrbstackSeen] {
         var next = old
         var listed: [String: OrbstackVolume] = [:]
-        for volume in volumes ?? [] where volume.labels[OrbstackLabel.volume] != nil && orbstackName(volume.Name) == volume.Name { listed[volume.Name] = volume }
+        for volume in volumes ?? [] where volume.labels[OrbstackLabel.volume] != nil && orbstackIsName(volume.Name) { listed[volume.Name] = volume }
+        // A Mac path can give a volume name in the wrong case. The evidence then belongs to the volume with the right one.
+        let moved = Set(old.filter { $0.shared && listed[$0.name] == nil }.map { $0.name.lowercased() })
         if complete { next.removeAll { listed[$0.name] == nil } }
         let known = Set(next.map(\.name)), names = Set((volumes ?? []).map(\.Name))
         var new = Set(listed.keys)
         // A volume that Docker did not list has no labels here, so only a UUID in its name can show that it belongs to a run.
         for mount in rows.flatMap(\.Mounts) {
             guard let name = mount.Type == "volume" ? mount.Name : folder(mount.Source), !names.contains(name) else { continue }
-            if orbstackName(name) == name, name.contains(Self.uuid) { new.insert(name) }
+            if orbstackIsName(name), name.contains(Self.uuid) { new.insert(name) }
         }
         next += new.subtracting(known).sorted().map { OrbstackSeen(name: $0) }
         for index in next.indices {
@@ -433,7 +466,7 @@ struct OrbstackInventory {
                 next[index].run = users.lazy.compactMap(\.run).first { belongs($0, name) } ?? ""
             }
             let run = next[index].run
-            if users.contains(where: { !sameRun($0.run, run) }) || aliased(name) { next[index].shared = true }
+            if users.contains(where: { !sameRun($0.run, run) }) || aliased(name) || moved.contains(name.lowercased()) { next[index].shared = true }
             let created = listed[name]?.CreatedAt ?? next[index].created
             // A time from the future, or from before the volume existed, starts again.
             let first = OrbstackTime(created)?.seconds

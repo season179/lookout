@@ -111,7 +111,7 @@ private func change(_ body: (inout OrbstackSettings) throws -> Void) throws {
 }
 
 private func hold(_ kind: OrbstackHold.Kind, _ value: String) throws {
-    guard orbstackName(value) == value, kind != .run || UUID(uuidString: value) != nil else {
+    guard orbstackIsName(value), kind != .run || UUID(uuidString: value) != nil else {
         throw OrbstackProblem.stop("\(kind == .run ? "A run must be a UUID" : "This is not a valid name or ID").")
     }
     // UUIDs ignore case, so one run has one hold.
@@ -157,6 +157,7 @@ private func hold(_ kind: OrbstackHold.Kind, _ value: String) throws {
 private func runText(_ runs: [String]) -> String { "test run\(runs.count == 1 ? "" : "s") " + runs.joined(separator: ", ") }
 
 private func release(_ kind: OrbstackHold.Kind, _ value: String) throws {
+    guard orbstackIsName(value) else { throw OrbstackProblem.stop("This is not a valid name or ID.") }
     var runs: [String] = []
     try change { settings in
         let all = settings.keep, before = all.count
