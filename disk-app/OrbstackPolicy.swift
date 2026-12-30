@@ -52,19 +52,28 @@ struct OrbstackTime: Comparable {
 
 /// The names are Docker's. A missing or null required field makes the whole answer unusable.
 struct OrbstackInfo: Decodable {
-    struct Cluster: Decodable { let LocalNodeState: String? }
+    struct Cluster: Decodable { let LocalNodeState: String }
     let ID: String, Name: String, OperatingSystem: String, SystemTime: String, ServerVersion: String
     let Containers: Int
-    let Swarm: Cluster?
+    let DockerRootDir: String
+    let Swarm: Cluster
 }
 
 struct OrbstackRow: Decodable, Equatable {
-    struct Mount: Decodable, Equatable { let `Type`: String, Name: String?, Source: String? }
-    struct Host: Decodable, Equatable { let NetworkMode: String? }
+    struct Mount: Decodable, Equatable {
+        let `Type`: String, Name: String?, Source: String?
+        /// A mount that does not say what it uses can use anything.
+        var isClear: Bool {
+            switch `Type` {
+            case "volume": Name.map { orbstackName($0) == $0 } ?? false
+            case "bind": Source?.hasPrefix("/") ?? false
+            default: ["tmpfs", "image", "npipe", "cluster"].contains(`Type`)
+            }
+        }
+    }
     let Id: String, Names: [String]?, ImageID: String, State: String, Created: Int
     let Labels: [String: String]?
     let Mounts: [Mount]
-    let HostConfig: Host?
 
     var labels: [String: String] { Labels ?? [:] }
     var run: String? { labels[OrbstackLabel.run] }
@@ -78,29 +87,33 @@ struct OrbstackContainer: Decodable, Equatable {
     }
     struct Settings: Decodable, Equatable { let Labels: [String: String]? }
     struct Restart: Decodable, Equatable { let Name: String }
-    struct Host: Decodable, Equatable { let AutoRemove: Bool, RestartPolicy: Restart }
+    struct Host: Decodable, Equatable {
+        let AutoRemove: Bool, RestartPolicy: Restart
+        let NetworkMode: String, PidMode: String, IpcMode: String
+        let VolumesFrom: [String]?, Links: [String]?
+    }
     let Id: String, Created: String, Image: String
     let State: Status, Config: Settings, HostConfig: Host
+    let ExecIDs: [String]?
+
+    /// The IDs or names of the containers that this one needs. Docker never changes these after creation.
+    var needs: [String] {
+        let shared = [HostConfig.NetworkMode, HostConfig.PidMode, HostConfig.IpcMode].filter { $0.hasPrefix("container:") }.map { $0.dropFirst(10) }
+        // These are `NAME:ro` and `/NAME:/OTHER/ALIAS`.
+        let listed = ((HostConfig.VolumesFrom ?? []) + (HostConfig.Links ?? [])).map { $0.prefix { $0 != ":" } }
+        return (shared + listed).map { String($0.drop { $0 == "/" }) }
+    }
 }
 
 struct OrbstackVolume: Decodable, Equatable {
-    struct Usage: Decodable, Equatable { let Size: Int, RefCount: Int }
     struct Present: Decodable, Equatable { init(from decoder: Decoder) throws {} }
     let Name: String, Driver: String, Scope: String, Mountpoint: String
     let CreatedAt: String?
     let Labels: [String: String]?, Options: [String: String]?
     let ClusterVolume: Present?
-    var UsageData: Usage?
 
     var labels: [String: String] { Labels ?? [:] }
     var run: String? { labels[OrbstackLabel.run] }
-
-    /// False for a volume that was removed and created again under the same name.
-    func isSame(as other: Self) -> Bool {
-        var a = self, b = other
-        (a.UsageData, b.UsageData) = (nil, nil)
-        return a == b
-    }
 }
 
 /// Docker's own rule for names. Anything else could control a terminal or change a request path.
@@ -109,6 +122,16 @@ func orbstackName(_ text: String) -> String {
     let bytes = text.utf8
     let valid = bytes.count <= 255 && bytes.first.map(plain) == true && bytes.allSatisfy { plain($0) || [45, 46, 95].contains($0) }
     return valid ? text : "(name not shown)"
+}
+
+/// The parts of an absolute path. Docker can keep `.` and `..` as somebody wrote them.
+func orbstackPath(_ text: String) -> [Substring]? {
+    guard text.hasPrefix("/") else { return nil }
+    var parts: [Substring] = []
+    for part in text.split(separator: "/") where part != "." {
+        if part == ".." { _ = parts.popLast() } else { parts.append(part) }
+    }
+    return parts
 }
 
 // MARK: - What Lookout remembers
@@ -132,11 +155,19 @@ struct OrbstackHold: Codable, Equatable {
     }
 }
 
-/// Docker has no last-use time for a volume. This is when Lookout first saw this exact volume without any user.
+/// Docker has no last-use time for a volume, so Lookout keeps its own record. The name contains the UUID of the run.
 struct OrbstackSeen: Codable, Equatable {
-    let name: String, created: String, run: String
+    let name: String
+    var run = ""      // From the volume's label. Until Docker listed the volume, the run of the first container that used it.
+    var created = ""  // Empty until Docker listed the volume.
     var unusedSince: Int?
-    var shared = false  // A container outside its run mounted it, so it is not private. This never clears.
+    /// A container of another run used it, so it is not private. This stays for as long as a volume has this name.
+    var shared = false
+
+    var isValid: Bool {
+        orbstackName(name) == name && (created.isEmpty || OrbstackTime(created) != nil) && (unusedSince.map(orbstackIsTime) ?? true)
+            && (run.isEmpty || UUID(uuidString: run) != nil)
+    }
 }
 
 func orbstackIsID(_ text: String) -> Bool {
@@ -158,29 +189,61 @@ struct OrbstackVerdict: Equatable {
     static func review(_ text: String) -> Self { Self(action: .review, code: "unmarked", text: text) }
 }
 
-/// One complete reading. `now` is the earlier of the Mac and engine clocks at the start of the reading.
+/// One reading. `now` is the earlier of the Mac and engine clocks at the start of the reading.
 struct OrbstackInventory {
     static let day = 86400
+    static let most = 50  // Removals in one check.
+    nonisolated(unsafe) private static let uuid = #/[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}/#
 
     var now: OrbstackTime
+    var root: String  // Docker's data folder.
     var rows: [OrbstackRow]
+    /// Nil if Docker gave no complete list. The volumes of a run can protect it, so nothing goes without this list.
+    var volumes: [OrbstackVolume]?
+    var unused: Set<String> = []  // Volumes for which Docker counts no user.
     var details: [String: OrbstackContainer] = [:]
     var imageLabels: [String: [String: String]] = [:]  // By image ID. A missing image has no entry.
-    var volumes: [OrbstackVolume] = []
+    var needs: [String: [String]] = [:]  // By container ID. A container that was not checked has no entry.
     var seen: [OrbstackSeen] = []
+    var trustedFrom = 0  // The record can miss what happened to volumes from before this time.
     var holds: [OrbstackHold] = []
+    /// A reason that applies to all removals, such as consent for another engine.
+    var block: OrbstackVerdict?
+
+    /// The decision for each item, in the order of the lists. A check removes containers first, up to its limit.
+    func decisions() -> (containers: [OrbstackVerdict], volumes: [OrbstackVerdict]) {
+        var left = Self.most
+        func limited(_ verdict: OrbstackVerdict) -> OrbstackVerdict {
+            guard verdict == .remove else { return verdict }
+            left -= 1
+            return left >= 0 ? verdict : .wait("next-check", "It is ready, but one check removes at most \(Self.most) items.")
+        }
+        return (rows.map { limited(verdict(container: $0)) }, (volumes ?? []).map { limited(verdict(volume: $0)) })
+    }
 
     // MARK: Containers
 
-    /// A run ends as a whole. One active, held, recent or unclear container protects the others.
+    /// A run ends as a whole. One active, held, recent or unclear member protects the others.
     func verdict(container row: OrbstackRow) -> OrbstackVerdict {
         if let reason = reasonToKeep(row) { return reason }
-        for other in rows where other.Id != row.Id && sameRun(other.run, row.run) {
+        let members = rows.filter { $0.Id == row.Id || sameRun($0.run, row.run) }
+        for other in members where other.Id != row.Id {
             guard let reason = reasonToKeep(other) else { continue }
             let text = "Another container of the same test run must stay: \(other.name). \(reason.text)"
             return reason.action == .wait ? .wait("run-recent", text) : .protect("run-protected", text)
         }
-        return .remove
+        if let reason = veto(run: row.run) { return reason }
+        for member in members {
+            for other in rows where other.Id != member.Id {
+                guard let needs = needs[other.Id] else {
+                    return .protect("unchecked", "Lookout could not check whether another container needs it.")
+                }
+                if needs.contains(where: { member.Id.hasPrefix($0) || (member.Names ?? []).contains("/" + $0) }) {
+                    return .protect("referenced", "Another container needs \(member.Id == row.Id ? "it" : "a container of its test run"): \(other.name).")
+                }
+            }
+        }
+        return block ?? .remove
     }
 
     private func reasonToKeep(_ row: OrbstackRow) -> OrbstackVerdict? {
@@ -206,11 +269,22 @@ struct OrbstackInventory {
         guard let run = row.run, UUID(uuidString: run) != nil else {
             return .protect("unclear", "Its \(OrbstackLabel.run) label is not a UUID.")
         }
-        guard let detail = details[row.Id], detail.Id == row.Id, detail.Config.Labels ?? [:] == labels else {
-            return .protect("unclear", "Docker did not give full details for it.")
+        guard !(row.Names ?? []).isEmpty else { return .protect("unclear", "Docker did not give its name.") }
+        guard let volumes else {
+            return .protect("unclear", "Docker gave no complete volume list, so Lookout cannot see whether its test run must stay.")
+        }
+        for mount in row.Mounts where mount.Type == "volume" {
+            guard let volume = volumes.first(where: { $0.Name == mount.Name }) else {
+                return .protect("unclear", "Docker did not list one of its volumes.")
+            }
+            if let reason = veto(volume) { return .protect(reason.code, "It uses a volume that must stay: \(volume.Name). \(reason.text)") }
+        }
+        guard let detail = details[row.Id], detail.Id == row.Id, detail.Image == row.ImageID, detail.Config.Labels ?? [:] == labels else {
+            return .protect("unclear", "Docker did not give full and matching details for it.")
         }
         let state = detail.State
-        guard state.Status == "exited", !state.Running, !state.Paused, !state.Restarting, !state.Dead, state.Pid == 0 else {
+        guard state.Status == "exited", !state.Running, !state.Paused, !state.Restarting, !state.Dead, state.Pid == 0,
+              (detail.ExecIDs ?? []).isEmpty else {
             return .protect("active", "It is no longer simply stopped.")
         }
         guard ["", "no"].contains(detail.HostConfig.RestartPolicy.Name) else {
@@ -224,92 +298,137 @@ struct OrbstackInventory {
         guard OrbstackLabel.own(image).subtracting([OrbstackLabel.image]).isEmpty else {
             return .protect("inherited", "Its image has Lookout labels too, so nobody marked this container itself.")
         }
-        if rows.contains(where: { usesNetwork(of: row, $0) }) {
-            return .protect("referenced", "Another container uses its network.")
-        }
         // Docker writes year 1 for a container that never ran or never finished.
-        guard let started = OrbstackTime(state.StartedAt), let finished = OrbstackTime(state.FinishedAt),
-              started.seconds > 0, finished >= started, finished <= now else {
-            return .protect("unclear", "Its start and stop times do not make sense.")
+        guard let created = OrbstackTime(detail.Created), created.seconds > 0, created.seconds == row.Created,
+              let started = OrbstackTime(state.StartedAt), let finished = OrbstackTime(state.FinishedAt),
+              created <= started, started <= finished, finished <= now else {
+            return .protect("unclear", "Its creation, start and stop times do not make sense.")
         }
         guard finished.adding(Self.day) <= now else { return .wait("recent", "It stopped less than 24 hours ago.") }
         return nil
     }
 
-    private func usesNetwork(of row: OrbstackRow, _ other: OrbstackRow) -> Bool {
-        guard other.Id != row.Id, let mode = other.HostConfig?.NetworkMode, mode.hasPrefix("container:") else { return false }
-        let target = String(mode.dropFirst("container:".count))
-        return target.isEmpty || row.Id.hasPrefix(target) || (row.Names ?? []).contains("/" + target)
-    }
-
     // MARK: Volumes
 
     func verdict(volume: OrbstackVolume) -> OrbstackVerdict {
-        let labels = volume.labels, own = OrbstackLabel.own(labels)
-        if held(.volume, volume.Name, run: volume.run) { return .protect("held", "You told Lookout to keep it.") }
-        if own.contains(OrbstackLabel.keep) || own.contains(OrbstackLabel.debug) {
-            return .protect("keep-label", "It has a keep or debug label.")
-        }
-        let users = users(of: volume)
-        guard users.isEmpty else {
-            return .protect("referenced", "\(users.count == 1 ? "1 container uses" : "\(users.count) containers use") it. Stopped containers count.")
-        }
-        guard let references = volume.UsageData?.RefCount, references >= 0 else {
-            return .protect("unclear", "Docker did not say whether something uses it.")
-        }
-        guard references == 0 else { return .protect("referenced", "Docker says that something uses it.") }
+        let labels = volume.labels, own = OrbstackLabel.own(labels), name = volume.Name
+        if let reason = veto(volume) { return reason }
+        let users = rows.filter { uses($0, name) }.count
+        guard users == 0 else { return .protect("referenced", "\(users == 1 ? "1 container uses" : "\(users) containers use") it. Stopped containers count.") }
+        guard !aliased(name) else { return .protect("referenced", "Another volume points to its files.") }
+        guard unused.contains(name) else { return .protect("referenced", "Docker does not list it as unused.") }
         guard !own.isEmpty else {
             return .review("No container uses it and it has no Lookout label. It can hold a database. Lookout never removes it.")
         }
         guard Set(labels.keys) == [OrbstackLabel.volume, OrbstackLabel.run], labels[OrbstackLabel.volume] == "single-use-scratch" else {
             return .protect("unclear", "Its labels do not mark it only as single-use scratch storage.")
         }
-        guard let run = volume.run, UUID(uuidString: run) != nil, orbstackName(volume.Name) == volume.Name, volume.Name.contains(run) else {
+        guard let run = volume.run, UUID(uuidString: run) != nil, orbstackName(name) == name, name.contains(run) else {
             return .protect("unclear", "Its name must contain the UUID from its \(OrbstackLabel.run) label.")
         }
         guard volume.Driver == "local", volume.Scope == "local", (volume.Options ?? [:]).isEmpty, volume.ClusterVolume == nil,
-              volume.Mountpoint.hasSuffix("/volumes/\(volume.Name)/_data") else {
+              volume.Mountpoint == path(name) else {
             return .protect("not-plain", "It is not plain local storage. It can point to other data.")
         }
-        guard !rows.contains(where: { sameRun($0.run, run) }) else {
-            return .wait("run-exists", "Containers of its test run still exist.")
-        }
+        if let reason = veto(run: run) { return reason }
+        guard !rows.contains(where: { sameRun($0.run, run) }) else { return .wait("run-exists", "Containers of its test run still exist.") }
         guard let text = volume.CreatedAt, let created = OrbstackTime(text), created.seconds > 0, created <= now else {
             return .protect("unclear", "Its creation time does not make sense.")
         }
-        guard created.adding(Self.day) <= now else { return .wait("recent", "It is less than 24 hours old.") }
-        let record = seen.first { $0.name == volume.Name && $0.created == text && $0.run == run }
+        let record = seen.first { $0.name == name }
         guard record?.shared != true else { return .protect("shared", "A container outside its test run used it.") }
-        guard let since = record?.unusedSince, OrbstackTime(seconds: since).adding(Self.day) <= now else {
+        guard created.seconds > trustedFrom else {
+            return .protect("history", "Lookout lost its earlier record, so it cannot know whether another run used it.")
+        }
+        guard created.adding(Self.day) <= now else { return .wait("recent", "It is less than 24 hours old.") }
+        guard let record, record.created == text, let since = record.unusedSince, since >= created.seconds,
+              OrbstackTime(seconds: since).adding(Self.day) <= now else {
             return .wait("watching", "The daily check must see it unused for 24 hours first.")
         }
-        return .remove
+        return block ?? .remove
     }
 
-    /// Reads mounts of stopped containers too. A bind mount can reach the same files by path.
-    private func users(of volume: OrbstackVolume) -> [OrbstackRow] {
-        let path = volume.Mountpoint.split(separator: "/")
-        return rows.filter { row in
-            row.Mounts.contains { mount in
-                if mount.Type == "volume" { return mount.Name == volume.Name }
-                guard let source = mount.Source?.split(separator: "/") else { return false }
-                return mount.Type == "bind" && (path.starts(with: source) || source.starts(with: path))
+    private func path(_ name: String) -> String { root + "/volumes/" + name + "/_data" }
+
+    /// Mounts of stopped containers count too. A bind mount can reach the same files by path, and Docker does not count it.
+    private func uses(_ row: OrbstackRow, _ name: String) -> Bool {
+        row.Mounts.contains { mount in
+            if mount.Type == "volume" { return mount.Name == name }
+            return mount.Type == "bind" && overlaps(mount.Source ?? "", name)
+        }
+    }
+
+    private func overlaps(_ source: String, _ name: String) -> Bool {
+        guard let parts = orbstackPath(source), let own = orbstackPath(path(name)) else { return false }
+        return source.contains(name) || own.starts(with: parts)
+    }
+
+    /// A local volume with a `device` option can be another name for the same files.
+    private func aliased(_ name: String) -> Bool {
+        (volumes ?? []).contains { $0.Name != name && overlaps($0.Options?["device"] ?? "", name) }
+    }
+
+    /// The next record of each marked volume. Shared use counts in every reading. Only a complete reading can show that a
+    /// volume is unused, or that it is gone.
+    func observed(_ old: [OrbstackSeen], at time: Int) -> [OrbstackSeen] {
+        var next = old
+        var listed: [String: OrbstackVolume] = [:]
+        if let volumes {
+            for volume in volumes where volume.labels[OrbstackLabel.volume] != nil && orbstackName(volume.Name) == volume.Name { listed[volume.Name] = volume }
+            next.removeAll { listed[$0.name] == nil }
+        }
+        let known = Set(next.map(\.name))
+        var new = Set(listed.keys)
+        // Without a volume list, only a UUID in the name can show that a volume belongs to a run.
+        if volumes == nil {
+            for row in rows {
+                for mount in row.Mounts {
+                    let parts = mount.Type == "volume" ? [mount.Name ?? ""] : (mount.Source ?? "").split(separator: "/").map(String.init)
+                    new.formUnion(parts.filter { orbstackName($0) == $0 && $0.contains(Self.uuid) })
+                }
             }
         }
+        next += new.subtracting(known).sorted().map { OrbstackSeen(name: $0) }
+        for index in next.indices {
+            let name = next[index].name, users = rows.filter { uses($0, name) }
+            if let run = listed[name]?.run, UUID(uuidString: run) != nil {
+                // The label decides whose volume it is. A name can contain more than one UUID.
+                if !next[index].run.isEmpty, !sameRun(next[index].run, run) { next[index].shared = true }
+                next[index].run = run
+            } else if next[index].run.isEmpty {
+                next[index].run = users.lazy.compactMap(\.run).first { belongs($0, name) } ?? ""
+            }
+            let run = next[index].run
+            if users.contains(where: { !sameRun($0.run, run) }) || aliased(name) { next[index].shared = true }
+            let created = listed[name]?.CreatedAt ?? next[index].created
+            let since = next[index].created == created ? next[index].unusedSince.flatMap { $0 <= time ? $0 : nil } : nil
+            next[index].created = OrbstackTime(created) == nil ? "" : created
+            if next[index].shared || !users.isEmpty || rows.contains(where: { sameRun($0.run, run) }) {
+                next[index].unusedSince = nil
+            } else if volumes != nil {
+                next[index].unusedSince = unused.contains(name) ? since ?? time : nil
+            }
+        }
+        return next
     }
 
-    /// The next record of each marked volume. A reading that shows a user starts the 24 hours again.
-    func observed(at time: Int) -> [OrbstackSeen] {
-        volumes.filter { $0.labels[OrbstackLabel.volume] != nil }.prefix(500).compactMap { volume in
-            guard let run = volume.run, let created = volume.CreatedAt else { return nil }
-            let old = seen.first { $0.name == volume.Name && $0.created == created && $0.run == run }
-            var next = old ?? OrbstackSeen(name: volume.Name, created: created, run: run)
-            let users = users(of: volume)
-            if users.contains(where: { !sameRun($0.run, run) }) { next.shared = true }
-            let unused = users.isEmpty && volume.UsageData?.RefCount == 0 && !rows.contains { sameRun($0.run, run) }
-            next.unusedSince = !unused ? nil : old?.unusedSince.flatMap { $0 <= time ? $0 : nil } ?? time
-            return next
+    // MARK: Runs
+
+    /// A reason that also protects every container that uses the volume, and the rest of its run.
+    private func veto(_ volume: OrbstackVolume) -> OrbstackVerdict? {
+        let own = OrbstackLabel.own(volume.labels)
+        if held(.volume, volume.Name, run: volume.run) { return .protect("held", "You told Lookout to keep it.") }
+        if own.contains(OrbstackLabel.keep) || own.contains(OrbstackLabel.debug) { return .protect("keep-label", "It has a keep or debug label.") }
+        guard own.isSubset(of: [OrbstackLabel.volume, OrbstackLabel.run]) else { return .protect("unclear", "It has an unknown Lookout label.") }
+        return nil
+    }
+
+    private func veto(run: String?) -> OrbstackVerdict? {
+        for volume in volumes ?? [] {
+            guard let reason = veto(volume), sameRun(volume.run, run) || belongs(run, volume.Name) else { continue }
+            return .protect("run-protected", "A volume of the same test run must stay: \(orbstackName(volume.Name)). \(reason.text)")
         }
+        return nil
     }
 
     private func held(_ kind: OrbstackHold.Kind, _ id: String, run: String?) -> Bool {
@@ -319,8 +438,13 @@ struct OrbstackInventory {
     }
 
     /// UUIDs ignore case.
-    private func sameRun(_ a: String?, _ b: String?) -> Bool {
+    func sameRun(_ a: String?, _ b: String?) -> Bool {
         guard let a, let b else { return false }
         return a.lowercased() == b.lowercased()
+    }
+
+    private func belongs(_ run: String?, _ name: String) -> Bool {
+        guard let run, UUID(uuidString: run) != nil else { return false }
+        return name.lowercased().contains(run.lowercased())
     }
 }

@@ -92,6 +92,14 @@ enum OrbstackStore {
         }
     }
 
+    /// Only looks, so it never creates the lock file.
+    static func isLocked(_ name: String) -> Bool {
+        let fd = open(path(name), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        return flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK
+    }
+
     static func locked<T>(_ name: String, wait seconds: Double, _ body: () throws -> T) throws -> T {
         try checkDirectory()
         let fd = open(path(name), O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
@@ -128,7 +136,8 @@ final class OrbstackSocket {
         return Identity(device: info.st_dev, inode: info.st_ino, changed: info.st_ctimespec.tv_sec)
     }
 
-    func request(_ method: String, _ resource: String, _ seconds: Double) -> OrbstackReply {
+    func request(_ method: String, _ resource: String, _ limit: Double) -> OrbstackReply {
+        let seconds = max(limit, 0.1)  // For curl, 0.0 means no limit.
         guard let before = identity() else { return .unsent("OrbStack is not running, or its socket is not safe to use.") }
         guard before == first ?? before else { return .unsent("OrbStack started again during the check.") }
         first = before
@@ -170,8 +179,17 @@ extension OrbstackHost {
                 guard statfs(CleanupStore.home.path, &info) == 0 else { return nil }
                 return Int(info.f_bavail) * Int(info.f_bsize)
             },
+            clock: orbstackClock,
             settings: { try OrbstackStore.settings() },
-            exclusive: { body in try OrbstackStore.locked(OrbstackStore.settingsLock, wait: 2, body) },
+            state: {
+                do { return try OrbstackStore.state() } catch OrbstackStore.Failure.damaged { throw OrbstackProblem.damaged("The record of earlier checks is damaged.") }
+            },
+            setAside: { try OrbstackStore.setAside(OrbstackStore.stateFile) },
+            exclusive: { body in
+                // Without this gap, a check with many removals could keep a waiting disable or keep command out.
+                usleep(100_000)
+                try OrbstackStore.locked(OrbstackStore.settingsLock, wait: 2, body)
+            },
             save: { try OrbstackStore.save($0, OrbstackStore.stateFile) })
     }
 }

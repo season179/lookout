@@ -180,24 +180,27 @@ Run `preview` before `enable`. The first check runs with the next disk scan, whi
 Give every run its own UUID and never use it again. Put the labels on the container and the volume themselves:
 
 ```sh
+set -eu
 run=$(uuidgen)
+[ -n "$run" ]                        # Stop here without a UUID.
+volume="scratch-$run"
 docker volume create \
   --label local.lookout.volume=single-use-scratch \
   --label "local.lookout.run=$run" \
-  "scratch-$run"
-trap 'docker volume rm "scratch-$run"' EXIT
+  "$volume"
+trap 'docker volume rm "$volume"' EXIT   # Only after this run created the volume.
 
 docker run --rm --name "test-$run" \
   --label local.lookout.container=disposable-test \
   --label "local.lookout.run=$run" \
-  --mount "type=volume,src=scratch-$run,dst=/scratch" \
+  --mount "type=volume,src=$volume,dst=/scratch" \
   IMAGE COMMAND
 ```
 
 `--rm` and the `trap` do the normal cleanup. The labels cover what is left when they do not run:
 
 - With `--rm`, Docker removes the container and its anonymous volumes when the container stops, so Lookout leaves that container to Docker. Named volumes stay, which is why the example removes its volume in the `trap`.
-- Without `--rm`, a stopped container stays for debugging. Lookout removes it after at least a day.
+- Without `--rm`, a stopped container stays, and Lookout removes it after at least a day.
 - When Lookout removes a container, all its volumes stay, including anonymous ones, which then have no owner. Use `--rm`, or named and labeled scratch volumes.
 - A killed test can leave its container running. Lookout never stops a container, so that one stays, and so do the other items of its run.
 
@@ -205,51 +208,70 @@ The volume label is a promise: only this run uses the volume, and nobody needs i
 
 ### Keep something for debugging
 
-Add `--label local.lookout.debug=1` or `--label local.lookout.keep=1` when you create the container. Any value protects it, even `false`.
+To keep a run, leave out `--rm` and the `trap`, and add a debug label:
 
-Docker labels cannot change after creation. For a container that has already stopped, use a hold:
+```sh
+run=$(uuidgen)
+docker volume create --label local.lookout.debug=1 --label "local.lookout.run=$run" "debug-$run"
+docker run --name "debug-$run" \
+  --label local.lookout.debug=1 --label "local.lookout.run=$run" \
+  --mount "type=volume,src=debug-$run,dst=/scratch" \
+  IMAGE COMMAND
+```
+
+`local.lookout.keep` works the same way. Any value protects, even `false`. These labels and holds only stop Lookout. Docker still removes a `--rm` container, and your script still runs its own teardown.
+
+Docker labels cannot change after creation. For something that already exists, use a hold:
 
 ```sh
 lookout orbstack keep container test-NAME   # Also accepts: volume NAME, or run UUID
 ```
 
-A label or a hold protects the whole test run, including its other containers and volumes. Holds stay until you run `unkeep`, also while cleanup is off. When `keep` or `disable` returns, any removal already in progress has ended and no further one for that item follows.
+A label or a hold on any container or volume protects its whole test run, and every container that uses a kept volume. Holds stay until you run `unkeep`, also while cleanup is off. If OrbStack is not running, Lookout cannot read the run of a container or volume that you hold. The rest of that run is then protected for as long as the held item exists.
+
+After `keep` or `disable` returns, Lookout sends no new removal for what they cover. Docker can still finish a request that it already received, for example from a check that was killed.
 
 ### What has to be true
 
 | Item | Removed only when |
 | --- | --- |
-| Container | It has both labels, with a UUID as the run. It stopped at least 24 hours ago by Docker's own finish time. It has no restart policy, and no other container uses its network. Its image is still there and has no Lookout container, run, keep, or debug label. Every other container of the run also qualifies. |
-| Volume | It has exactly the two labels, and its name contains the run UUID. It is plain local storage of the engine, at least 24 hours old. No container uses it, including stopped and never-started ones, and no container of its run remains. The daily checks saw this same volume unused for at least 24 hours, and never saw another run use it. |
+| Container | It has both labels, with a UUID as the run. It stopped at least 24 hours ago by Docker's own finish time. It has no restart policy. No other container uses its network, process, or IPC namespace, its volumes through `--volumes-from`, or a link to it. Its image is still there and has no Lookout container, run, keep, or debug label. Every other container of the run also qualifies, and no volume of the run is kept. |
+| Volume | It has exactly the two labels, and its name contains the run UUID. It is plain local storage of the engine, at least 24 hours old. No container uses it, including stopped and never-started ones and bind mounts of its files, and no container of its run remains. The daily checks saw this same volume unused for at least 24 hours, and never saw a container of another run use it. |
 | Image | Never. Docker does not record when an image was last used, so Lookout cannot prove that it is idle. `preview` lists images labeled `local.lookout.image=disposable-test` as skipped. Creation dates, tag dates, and Docker's short event history are not proof. |
 
 Images pass their labels to every container, and `docker commit` copies container labels to the new image. A label that the image also has therefore marks nothing. Never put these labels in a Dockerfile.
 
-`preview` also lists stopped containers and unused volumes without any Lookout label. Review those once by hand. An unused volume can be the only copy of a database. Lookout never removes them and does not count them as space to recover.
+Once Lookout has seen another run use a volume, that volume stays for good, also after a disable, a clock change, or a new volume with the same name. If Lookout loses its record, or its list of 500 volumes is full of shared ones, every volume from before that moment stays. Remove those yourself.
+
+`preview` also lists stopped containers and unused volumes without any Lookout label. Review those once by hand, one at a time. An unused volume can be the only copy of a database. Lookout never removes them and does not count them as space to recover.
 
 ### How a check works
 
 The five-minute disk job runs `lookout scan`. When cleanup is on and a day has passed, the scan ends with a cleanup check, after the disk report, notifications, and worktree check. **A `lookout scan` that you run yourself does the same**, so it can also remove items. A failed cleanup check never fails the scan, and it sends no notification.
 
-Lookout only uses `~/.orbstack/run/docker.sock`. It ignores Docker contexts and variables such as `DOCKER_HOST`, never starts or restarts OrbStack, and stops if the engine is not the one you enabled. Right before each removal it reads the item, its run, and all container mounts again, and saves what it is about to do. It then sends one request without force, so Docker itself refuses a running container or a volume in use.
+Lookout only uses `~/.orbstack/run/docker.sock`. It ignores Docker contexts and variables such as `DOCKER_HOST`, never starts or restarts OrbStack, and stops if the engine is not the one you enabled. `preview` uses the same reading, saved record, and limits as the check, so it shows nothing as ready that a check would refuse.
 
-- **Limits:** a check removes up to 50 items and starts no request after 45 seconds. The rest wait a day.
-- **Trouble:** an error or a lost reply ends the check. Lookout looks up what happened and never repeats the request. The next check starts from the beginning a day later, or an hour later if OrbStack was not available.
-- **Interruptions and sleep:** an interrupted check waits for the next day and then settles its last request. A Mac that sleeps during a check ends it.
-- **Clocks and records:** if the clock changes, or Lookout's record is missing or damaged, it removes nothing for a day.
-- **One gap:** Docker cannot remove an item "only if unchanged". Something that restarts and finishes again in the short moment between the last read and the request can still be removed.
+Right before each removal, Lookout reads all containers and volumes again, then the details of the run, and the item itself last. It saves what it is about to do, checks that these readings are at most 10 seconds old, and sends one request without force. Docker itself then refuses a running container or a mounted volume.
 
-Results are in `lookout orbstack status`. Docker's size estimate and the change in the Mac's free space are separate numbers. OrbStack can return space later, and other programs change free space too. Settings and results are private files, `orbstack-policy.json` and `orbstack-state.json`, in `~/.local/state/lookout/`.
+- **Incomplete answers:** nothing goes unless Docker's container count, container list, and volume lists agree. A missing answer never counts as permission.
+- **Limits:** a check removes up to 50 items and starts no request after 45 seconds. The rest wait a day. With more than 500 containers, no container goes.
+- **Trouble:** an error or a lost reply ends the check. Lookout looks up the item and never repeats the request. If the answer is not clear, the result stays `unknown` until a later check. The next check starts from the beginning a day later, or an hour later if OrbStack was not available.
+- **Interruptions and sleep:** an interrupted check waits for the next day and then looks up its last request. A Mac that sleeps during a check ends it.
+- **Clocks and records:** if the clock changes, or Lookout's record is missing or damaged, it removes nothing for a day. It cannot see a clock change that happens together with a restart of the Mac.
+
+**What can still go wrong:** Docker cannot remove an item "only if unchanged", so a short gap stays between the last reading and the removal. In that gap, a container can start and exit again, and its new output is lost. Another program can also remove a volume and create a new one with the same name, or bind-mount its files, and Docker does not refuse that. A UUID that you never use again makes this very unlikely.
+
+Results are in `lookout orbstack status`. They include why labeled items stayed. Docker's size estimate and the change in the Mac's free space are separate numbers. OrbStack can return space later, and other programs change free space too. Settings and results are private files, `orbstack-policy.json` and `orbstack-state.json`, in `~/.local/state/lookout/`.
 
 ### Use it from a script
 
-`preview --json` and `status --json` print one JSON object. In a preview, `status` is `complete`, `partial`, or `unavailable`. A list that Docker did not give is `null`, and an empty list is `[]`. Each item has an `action` (`remove`, `wait`, `protect`, `review`, or `skip`), a short `code`, and a `reason`.
+`preview --json` and `status --json` print one JSON object. In a preview, `status` is `complete`, `partial`, or `unavailable`. A list that Docker did not give is `null`, and an empty list is `[]`. Each item has an `action` (`remove`, `wait`, `protect`, `review`, or `skip`), a short `code`, and a `reason`. A size that Docker did not give is `null`. While `enabled` is `false`, `remove` means that a check would remove the item if you turned cleanup on.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | Done. For a preview, the answer is complete, even if it is empty. |
 | 1 | The command failed, or a saved file is damaged. |
-| 3 | The preview is partial. |
+| 3 | The preview is partial, or a check would refuse to run. See `problems`. |
 | 64 | Wrong arguments. |
 | 69 | OrbStack is not available, or the engine is not the expected one. |
 
@@ -257,7 +279,14 @@ Results are in `lookout orbstack status`. Docker's size estimate and the change 
 
 Docker has its own cleanup for the build cache, so Lookout only reports it and never changes or starts a builder. `preview` shows the cache of the engine's built-in builder. Docker's limits count unshared data. Data shared with images is extra and does not go away with the cache.
 
-15 GB is a reasonable target for a Mac that builds test images. See the current rules with `docker --context orbstack buildx inspect`. To change them, edit the engine configuration in OrbStack's Docker settings:
+15 GB is a reasonable target for a Mac that builds test images. This is a separate choice, and it affects every project that builds in OrbStack. First check that you look at the local engine and its own builder. These commands only read, as long as you leave out `--bootstrap`:
+
+```sh
+docker context inspect orbstack --format '{{.Endpoints.docker.Host}}'   # Must be unix://, with your ~/.orbstack/run/docker.sock
+docker --context orbstack buildx inspect orbstack                       # Must say: Driver: docker, Endpoint: orbstack
+```
+
+Naming both the context and the builder matters. Without them, Docker uses the current ones, which can be remote. If either answer is different, stop: these settings are not for that builder. Otherwise, to change the rules, edit the engine configuration in OrbStack's Docker settings:
 
 ```json
 {

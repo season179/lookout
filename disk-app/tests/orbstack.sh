@@ -25,7 +25,7 @@ if [[ ${1-} == rules ]]; then
   ORBSTACK_SEED=${ORBSTACK_SEED:-$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')}
   export ORBSTACK_SEED
   jobs=()
-  for parts in orders 'crashes generated' 'times plain ages protections refusals answers replies limits volumes'; do
+  for parts in orders 'crashes generated' 'times plain ages protections refusals answers replies limits volumes shared late'; do
     # Word splitting builds the argument list.
     # shellcheck disable=SC2086
     "$tmp/real/tests" $parts & jobs+=($!)
@@ -52,13 +52,25 @@ if [[ ${1-} == rules ]]; then
   try harmless plain 0 $P 'Every check passed.' 'All checks passed.'
   try age ages 1 $P 'static let day = 86400' 'static let day = 82800'
   try image-label protections 1 $P 'OrbstackLabel.own(image).subtracting([OrbstackLabel.image]).isEmpty' 'image.count >= 0'
-  try sibling protections 1 $P 'where other.Id != row.Id && sameRun(other.run, row.run)' 'where other.Id == "none"'
-  try volume-users protections 1 $P 'return rows.filter { row in' 'return rows.filter { row in row.State == "running" &&'
-  try late-hold orders 1 $R 'inventory.holds = settings.keep' '_ = settings.keep'
-  try last-look orders 1 $R 'guard detail == fresh.details[row.Id] else' 'guard detail.Id == row.Id else'
-  try late-sibling orders 1 $R 'inventory.rows = try list().rows' '_ = try list().rows'
-  try unsaved plain 1 $R 'try host.save(state)
-                stop = send(&action)' 'stop = send(&action)'
+  try sibling protections 1 $P 'for other in members where other.Id != row.Id {' 'for other in members where other.Id == "none" {'
+  try run-volumes protections 1 $P 'if let reason = veto(run: row.run) { return reason }' ''
+  try used-volumes protections 1 $P 'if let reason = veto(volume) { return .protect(reason.code' 'if let reason = veto(volume), labels.isEmpty { return .protect(reason.code'
+  try bind-mounts protections 1 $P 'return mount.Type == "bind" &&' 'return mount.Type == "none" &&'
+  try needs protections 1 $P 'if needs.contains(where: {' 'if rows.isEmpty, needs.contains(where: {'
+  try stranger shared 1 $P '{ next[index].shared = true }' '{ next[index].unusedSince = nil }'
+  try new-start shared 1 $R 'shared: $0.shared)' 'shared: false)'
+  try alias protections 1 $P '{ $0.Name != name && overlaps(' '{ $0.Name == "" && overlaps('
+  try dots protections 1 $P 'if part == ".." { _ = parts.popLast() }' 'if part == ".." { _ = parts.last }'
+  try full-record shared 1 $R 'Array((shared + seen.filter { !$0.shared }).prefix' 'Array(seen.prefix'
+  try short-list answers 1 $R 'guard fits else { continue }' '_ = fits'
+  try late-hold orders 1 $R '= (settings.keep, state.volumes' '= ([], state.volumes'
+  try late-sibling orders 1 $R 'try inspect(members + ' 'fresh.details = plan.details; try inspect('
+  try late-use orders 1 $R 'let verdict = fresh.verdict(volume: volume)' 'let verdict = plan.verdict(volume: volume)'
+  try late-name orders 1 $R 'guard same == volume,' 'guard same?.Name == volume.Name,'
+  try unsaved plain 1 $R 'try save()
+            // The Mac can sleep' '// The Mac can sleep'
+  try old-readings late 1 $R 'if let late {' 'if let late, late.isEmpty {'
+  try half-answer late 1 $R 'found.Name == action.id, OrbstackTime(found.CreatedAt) != nil' '!found.CreatedAt.isEmpty'
   try after-trouble replies 1 $R 'if let stop { throw OrbstackProblem.stop(stop) }' '_ = stop'
   for i in "${!jobs[@]}"; do check "broken copy: ${names[$i]}" wait "${jobs[$i]}"; done
   echo "OrbStack rule checks: $passed passed, $failed failed"
@@ -159,18 +171,21 @@ check 'preview: estimates and full IDs are there' json ".containers[0]|.bytes==1
 check 'preview: the build cache is only advice' json '.builder|.unsharedBytes==16000000000 and .sharedBytes==1000000000 and .overTarget and .targetBytes==15000000000'
 check 'preview: secrets stay out' none grep -q secret "$HOME/out"
 check 'preview: the text works' exits 0 orb preview
-for text in 'complete. Nothing was changed.' 'Ready to remove: 2. Docker'"'"'s estimate: 0.24 GB' 'For you to review once: 1 container' 'not free space on the Mac'; do
+for text in 'complete. Nothing was changed.' 'Ready to remove: 2. Docker'"'"'s estimate: 0.24 GB' 'Cleanup is off, so nothing removes these. To turn it on: lookout orbstack enable' \
+  'Protected: 1: 1 running or paused.' 'For you to review once: 1 container' 'docker --context orbstack container inspect NAME' 'not free space on the Mac'; do
   check "preview: the text says: $text" says "$text"
 done
 check 'preview: it only reads' none grep -Evq '^(DONE )?GET ' "$log"
 check 'preview: it changes nothing' cmp "$HOME/before" "$HOME/engine.json"
-check 'preview: it saves nothing' test -z "$(find "$state" -name 'orbstack*')"
+check 'status: it works without files' exits 0 orb status
+check 'preview: preview and status save nothing' test -z "$(find "$state" -name 'orbstack*')"
 sha=$(printf 'a%.0s' {1..64})
-jq --arg sha "sha256:$sha" '.images[$sha]={"local.lookout.container":"disposable-test"} | .marked=[{Id:$sha,RepoTags:["test:1"],Size:5,Labels:{"local.lookout.image":"disposable-test"}}]' \
+jq --arg sha "sha256:$sha" '.images[$sha]={"local.lookout.container":"disposable-test"} | .marked=[{Id:$sha,RepoTags:["test:1"],Size:5,Labels:{"local.lookout.image":"disposable-test"}},
+  {Id:$sha,RepoTags:[],Labels:{"local.lookout.image":"disposable-test"}},{Id:$sha,RepoTags:["no:1"],Size:5,Labels:{"local.lookout.image":"false"}}]' \
   "$HOME/before" > "$HOME/engine.json"
 check 'preview: images are read' exits 0 orb preview --json
 check 'preview: a label from the image marks nothing' json '[.containers[]|select(.code=="inherited")|.name]==["job","second","recent"]'
-check 'preview: a marked image is skipped with a reason' json '.images|length==1 and .[0].action=="skip" and .[0].code=="no-last-use"'
+check 'preview: a marked image is skipped with a reason' json '.images|map([.name,.bytes,.action,.code])==[["test:1",5,"skip","no-last-use"],["(no tag)",null,"skip","no-last-use"]]'
 fresh
 
 # Only the user's own socket counts.
@@ -202,28 +217,60 @@ check 'engine: another engine is refused' exits 69 orb preview
 check 'engine: another engine cannot be enabled' exits 69 orb enable
 fresh
 
+# A member that must stay protects its whole run, also when only a volume says so.
+keeper() { store "scratch-$run1" "{\"local.lookout.volume\":\"single-use-scratch\",\"local.lookout.run\":\"$run1\",\"local.lookout.keep\":\"1\"}" 4000; }
+for volume in "scratch-$run1" ''; do
+  engine "$(one 1 job "$(marked $run1)" exited 2200 "$volume")" "$(keeper)"; rules
+  check "veto: a preview succeeds (mounted: ${volume:-no})" exits 0 orb preview --json
+  check "veto: a kept volume protects the container (mounted: ${volume:-no})" json '[.containers[0],.volumes[0]|.action]==["protect","protect"]'
+  for place in 'v1.52/volumes$' 'v1.52/volumes.filters' 'type=volume'; do
+    rules "[{\"match\":\"$place\",\"status\":500,\"times\":99}]"
+    check "veto: a preview without $place is partial" exits 3 orb preview --json
+    check "veto: nothing is ready without $place" json '[.containers[],.volumes[]?|select(.action=="remove")]==[]'
+  done
+done
+fresh; rules '[{"match":"type=volume","status":500}]'
+check 'sizes: a preview without volume sizes is partial' exits 3 orb preview --json
+check 'sizes: an unknown size is not zero' json '[.volumes[].bytes]==[null,null] and [.volumes[].code]==["referenced","unmarked"]'
+rules '[{"match":"size=1","status":500,"times":9}]'
+check 'sizes: the text works' exits 0 orb preview
+check 'sizes: the text says unknown' says 'Ready to remove: 2. Size unknown.'
+engine "$(for n in {1..53}; do one "$n" "job$n" "$(marked "$(uuidgen)")" exited 1500; done)" ''; rules
+check 'cap: a preview succeeds' exits 0 orb preview --json
+check 'cap: a preview has the limit of a check' json '[.containers[].code]|group_by(.)|map(length)==[50,3] and map(.[0])==["eligible","next-check"]'
+fresh
+
 # Partial answers.
 rules '[{"match":"containers/json","status":500}]'
 check 'partial: a failed container list has its own exit code' exits 3 orb preview --json
 check 'partial: a failed container list is not an empty one' json '.status=="partial" and .containers==null and .volumes==null and (.problems|length)>0'
-rules '[{"match":"type=volume","body":"{\"VolumeUsage\":{\"TotalCount\":2,\"Items\":[]}}"}]'
+rules '[{"match":"/volumes$","times":3,"body":"{\"Volumes\":[],\"Warnings\":null}"}]'
 check 'partial: a short volume list is partial' exits 3 orb preview --json
-check 'partial: other lists stay' json '.status=="partial" and .volumes==null and (.containers|length)==5'
+check 'partial: a short volume list is not an empty one' json '.status=="partial" and .volumes==null and (.problems|length)>0'
+rules '[{"match":"/volumes$","status":500}]'
+check 'partial: a failed volume list is partial' exits 3 orb preview --json
+check 'partial: other lists stay' json '.status=="partial" and .volumes==null and (.containers|length)==5 and all(.containers[]; .action!="remove")'
 rules '[{"match":"type=build-cache","status":500}]'
 check 'partial: a missing cache size is partial' exits 3 orb preview
-check 'partial: the text says so' says 'PARTIAL. Some answers are missing'
+check 'partial: the text says so' says 'PARTIAL. Read the problems below'
 rules
 
 # A hold before the check, then the first check from the real scan.
 check 'keep: a name works' exits 0 orb keep container second
 check 'keep: the reply has the way back' says "lookout orbstack unkeep container $(id 2)"
 check 'keep: an unknown container is refused' exits 1 orb keep container nothing
+for run in $run3 $(tr A-F a-f <<<"$run3"); do check "keep: run $run works" exits 0 orb keep run "$run"; done
+check 'keep: status works' exits 0 orb status --json
+check 'keep: one run has one hold' json '[.keep[]|select(.kind=="run")]|length==1'
+check 'unkeep: a run works in any case' exits 0 orb unkeep run $run3
 check 'keep: a hold alone does not turn cleanup on' exits 0 orb status --json
 check 'keep: the hold has the full ID and run' json ".enabled==false and .keep[0].id==\"$(id 2)\" and .keep[0].run==\"$run2\""
 check 'enable: it succeeds' exits 0 orb enable
 check 'enable: it explains a manual scan' says 'A manual lookout scan also runs the check when it is due.'
 check 'enable: a second time changes nothing' exits 0 orb enable
 check 'enable: it says so' says 'already on'
+check 'agree: a preview succeeds' exits 0 orb preview --json
+jq -c '[(.containers[]|"container-"+.code),(.volumes[]|"volume-"+.code)]|group_by(.)|map({(.[0]):length})|add' "$HOME/out" > "$tmp/planned"
 for name in orbstack-policy.json orbstack-state.json orbstack.lock; do check "enable: $name is private" private "$name"; done
 : > "$log"
 check 'check: the scan succeeds' exits 0 lookout scan
@@ -236,6 +283,9 @@ check 'check: status reports the result' json '.results[-1]|.outcome=="complete"
   (.actions[0]|.status=="removed" and .name=="job" and .bytes==120000000) and (.freeBefore|type)=="number" and (.freeAfter|type)=="number"'
 check 'check: the status text works' exits 0 orb status
 check 'check: free space is separate from the estimate' says 'Free space on the Mac:'
+check 'check: the text says why items stayed' says 'Containers that stayed: 1 kept by you, 1 running or paused, 1 too recent, 1 without a Lookout label.'
+check 'check: the text names a marked item' says 'container · second · You told Lookout to keep it.'
+check 'agree: the check decided the same as the preview' test "$(jq -cS '.results[-1].counts' "$state/orbstack-state.json")" = "$(jq -cS . "$tmp/planned")"
 : > "$log"
 check 'check: a second scan is not due' exits 0 lookout scan
 check 'check: a scan that is not due sends no cleanup request' none grep -q /v1.52 "$log"
@@ -248,9 +298,9 @@ due
 check 'unkeep: the next check succeeds' exits 0 daily
 check 'unkeep: the container is gone' left 'recent server old database detached-database'
 
-# A restart, or a new finish, after the plan. The first four reads are for the plan and the size.
+# A restart, or a new finish, after the plan. The first two reads are for the plan and the size, the third is the last one.
 for edit in '{"state":"running"}' "{\"finished\":\"$(ago 1)\"}"; do
-  for skip in 1 2 3; do
+  for skip in 1 2; do
     fresh; due
     rules "[{\"match\":\"GET .*/$(id 1)/json\",\"skip\":$skip,\"edit\":{\"$(id 1)\":$edit}}]"
     check "race: a check with $edit at read $skip succeeds" exits 0 daily
@@ -264,11 +314,32 @@ check 'race: a restart just before the request is safe' exits 0 daily
 check 'race: Docker refuses without force' left 'job recent server old database detached-database'
 check 'race: the refusal is reported' saved '[.results[-1].actions[]|.status]==["kept","removed"]'
 
+# The other container of the run ends again at the last container list, or a bind mount appears at the last volume list.
+engine "$(one 1 job "$(marked $run1)" exited 1500; one 2 helper "$(marked $run1)" exited 1500)" ''; due
+rules "[{\"match\":\"GET /v1.52/containers/json\",\"skip\":1,\"edit\":{\"$(id 2)\":{\"finished\":\"$(ago 1)\"}}}]"
+check 'race: a check with a sibling that ended again succeeds' exits 0 daily
+check 'race: the whole run stays' left 'job helper'
+name="scratch-$run3"
+volumes() { store "$name" "{\"local.lookout.volume\":\"single-use-scratch\",\"local.lookout.run\":\"$run3\"}" "${1:-3000}"; store detached-database '{}' 9000; }
+engine "$(one 5 old '{}' exited 9000)" "$(volumes)"; rules; due
+check 'race: a first sight succeeds' exits 0 daily
+due; jq '.volumes |= map(.unusedSince = ((now|floor) - 90000))' "$tmp/due" > "$state/orbstack-state.json"
+rules "[{\"match\":\"GET /v1.52/volumes.filters\",\"skip\":1,\"edit\":{\"$(id 5)\":{\"binds\":[\"/var/lib/docker/volumes/$name/_data\"]}}}]"
+check 'race: a check with a late bind mount succeeds' exits 0 daily
+check 'race: the volume stays' asked DELETE 0
+check 'race: the bind mount is on record' saved '.volumes|length==1 and .[0].shared and .[0].unusedSince==null'
+
 # Lost and slow replies.
 fresh; due; rules '[{"match":"^DELETE","drop":true}]'
 check 'reply: a lost reply is not a success' exits 1 daily
 check 'reply: a lost reply is settled by a read' saved '.results[-1]|.outcome=="partial" and [.actions[].status]==["gone"]'
 check 'reply: a lost reply is not repeated, and stops the check' asked DELETE 1
+for body in '{' '{}' '{\"CreatedAt\":123}'; do
+  fresh; due; jq '.results=[]' "$tmp/due" > "$state/orbstack-state.json"  # No earlier request to look up.
+  rules "[{\"match\":\"^DELETE\",\"drop\":true},{\"match\":\"GET .*/$(id 1)/json\",\"skip\":3,\"times\":9,\"status\":200,\"body\":\"$body\"}]"
+  check "reply: a lost reply and then $body is not a success" exits 1 daily
+  check "reply: $body does not say what happened" saved '[.results[-1].actions[].status]==["unknown"]'
+done
 fresh; due; rules '[{"match":"^DELETE","status":500}]'
 check 'reply: an error is not a success' exits 1 daily
 check 'reply: an error keeps the item on record' saved '[.results[-1].actions[].status]==["failed"]'
@@ -328,6 +399,9 @@ for problem in missing damaged future clock; do
     future) jq '.due = now + 9e6 | .due |= floor' "$tmp/due" > "$state/orbstack-state.json" ;;
     clock) jq '.clock.wall -= 90000' "$tmp/due" > "$state/orbstack-state.json" ;;
   esac
+  check "record: $problem makes the preview partial" exits 3 orb preview --json
+  check "record: $problem leaves nothing ready to remove" json '[.containers[],.volumes[]|select(.action=="remove")]==[] and ([.containers[]|select(.code=="start-over")]|length)==2'
+  : > "$log"
   check "record: $problem is reported" exits 1 daily
   check "record: $problem sends no request" test ! -s "$log"
   check "record: $problem waits a day" saved '.results[-1].outcome=="skipped" and .due > now + 86000 and .volumes==[]'
@@ -336,6 +410,7 @@ check 'record: damaged data is kept' test "$(cat "$state"/orbstack-state.json.da
 cp "$state/orbstack-policy.json" "$tmp/policy"
 for problem in damaged link; do
   fresh; due
+  [[ $problem == link ]] && word=unreadable || word=damaged
   case $problem in
     damaged) echo '{"version":1}' > "$state/orbstack-policy.json" ;;
     link) ln -s "$tmp/policy" "$state/orbstack-policy.json" ;;
@@ -344,15 +419,26 @@ for problem in damaged link; do
   check "settings: $problem does not fail the scan" exits 0 lookout scan
   check "settings: $problem sends no cleanup request" none grep -q /v1.52 "$log"
   check "settings: $problem is not replaced" exits 1 orb enable
+  check "settings: status reports $problem" exits 1 orb status --json
+  check "settings: status names $problem" json ".settings==\"$word\""
   check "settings: $problem makes the preview partial" exits 3 orb preview --json
   check "settings: $problem leaves nothing ready to remove" json '[.containers[],.volumes[]|select(.action=="remove")]==[]'
   rm "$state/orbstack-policy.json"
 done
 cp "$tmp/policy" "$state/orbstack-policy.json"
 
+# Consent is for one engine.
+fresh; due; jq '.info={ID:"7d5f3c1e-0000-4000-8000-000000000002"}' "$HOME/engine.json" > "$HOME/engine.new"; mv "$HOME/engine.new" "$HOME/engine.json"
+check 'consent: a preview of another engine is partial' exits 3 orb preview --json
+check 'consent: nothing is ready on another engine' json '[.containers[],.volumes[]|select(.action=="remove")]==[] and ([.containers[]|select(.code=="other-engine")]|length)==2'
+check 'consent: a check of another engine fails' exits 1 daily
+check 'consent: another engine gets no removal' asked DELETE 0
+check 'consent: a disable succeeds' exits 0 orb disable
+check 'consent: a preview still names the other engine' exits 3 orb preview --json
+check 'consent: nothing is ready after a disable' json '[.containers[]|select(.action=="remove")]==[]'
+fresh; check 'consent: an enable for the first engine succeeds' exits 0 orb enable
+
 # A scratch volume. The record of its first unused day is moved back in time.
-name="scratch-$run3"
-volumes() { store "$name" "{\"local.lookout.volume\":\"single-use-scratch\",\"local.lookout.run\":\"$run3\"}" "${1:-3000}"; store detached-database '{}' 9000; }
 unused() { due; jq --argjson age "$1" '.volumes |= map(.unusedSince = ((now|floor) - $age))' "$tmp/due" > "$state/orbstack-state.json"; }
 engine '' "$(volumes)"; due
 check 'volume: the first sight succeeds' exits 0 daily
@@ -364,10 +450,27 @@ unused 86401
 engine "$(one 6 late '{}' created 1 "$name")" "$(volumes)"
 check 'volume: a new user succeeds' exits 0 daily
 check 'volume: a new user protects it, and for good' saved '.volumes[0]|.shared and .unusedSince==null'
-engine '' "$(volumes 2999)"; due # Created again.
-check 'volume: a new volume with the same name starts again' exits 0 daily
-check 'volume: the old record does not count' saved '.volumes[0]|(.shared|not) and (now - .unusedSince) < 60'
+engine '' "$(volumes)"; rules
+check 'volume: a disable succeeds' exits 0 orb disable
+check 'volume: an enable succeeds' exits 0 orb enable
+check 'volume: a new start keeps the evidence' saved '.volumes[0].shared'
+unused 90000
+check 'volume: a later check succeeds' exits 0 daily
+check 'volume: the volume of another run stays' asked DELETE 0
+check 'volume: the preview says why' exits 0 orb preview --json
+check 'volume: the code is shared' json '[.volumes[].code]==["shared","unmarked"]'
+due; jq '.clock.wall -= 90000' "$tmp/due" > "$state/orbstack-state.json"
+check 'volume: a changed clock starts over' exits 1 daily
+check 'volume: a changed clock keeps the evidence' saved '.volumes[0].shared'
+engine '' "$(store detached-database '{}' 9000)"; due
+check 'volume: a check without the volume succeeds' exits 0 daily
+check 'volume: the record ends with the volume' saved '.volumes==[]'
+engine '' "$(volumes)"; due
+check 'volume: a new volume is watched' exits 0 daily
 unused 86401
+check 'volume: a check after a lost record succeeds' exits 0 daily
+check 'volume: a lost record protects what existed before it' saved '.results[-1].counts=={"volume-history":1,"volume-unmarked":1} and .trustedFrom>0'
+unused 86401; jq '.trustedFrom=0' "$state/orbstack-state.json" > "$tmp/due"; cp "$tmp/due" "$state/orbstack-state.json"
 check 'volume: the time has passed' exits 0 daily
 check 'volume: only the scratch volume is gone' left detached-database
 check 'volume: one exact request' test "$(grep '^DELETE' "$log")" = "DELETE /v1.52/volumes/$name?force=false"

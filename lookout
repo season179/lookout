@@ -17,6 +17,15 @@ cleanup="$dir/cleanup.json"
 app="$HOME/Applications/Lookout.app/Contents/MacOS/Lookout"
 workers="$HOME/.local/state/t3-worker-monitor/latest.json"
 
+# The OrbStack cleanup can remove things, so it only runs from a real app bundle, never through a link.
+real_app() {
+  local folder
+  for folder in "$HOME/Applications/Lookout.app"{,/Contents,/Contents/MacOS}; do
+    [[ -d "$folder" && ! -L "$folder" ]] || return 1
+  done
+  [[ -f "$app" && ! -L "$app" && -x "$app" ]]
+}
+
 sample() {
   [[ ! -L "$dir" ]] || exit 1
   mkdir -p "$dir"
@@ -129,7 +138,7 @@ sample() {
   # daily check is on and due. It has its own lock, so release this one and never delay the next disk sample.
   if [[ -e "$dir/orbstack-policy.json" || -L "$dir/orbstack-policy.json" ]]; then
     exec 9>&-
-    (cd "$HOME" && timeout -k 1 75 "$app" --orbstack-check </dev/null) ||
+    (cd "$HOME" && real_app && timeout -k 1 75 "$app" --orbstack-check </dev/null) ||
       echo 'OrbStack check incomplete. See lookout orbstack status.' >&2
   fi
 }
@@ -281,10 +290,7 @@ summary() {
 case ${1:-status} in
   scan) sample ;;
   orbstack)
-    bundle="$HOME/Applications/Lookout.app"
-    if [[ ! -d "$bundle" || -L "$bundle" || ! -f "$app" || -L "$app" || ! -x "$app" ]]; then
-      echo 'Lookout.app is missing. Run disk-app/install.sh first.' >&2; exit 1
-    fi
+    real_app || { echo 'Lookout.app is missing or is a link. Run disk-app/install.sh first.' >&2; exit 1; }
     cd "$HOME"
     exec "$app" --orbstack "${@:2}" </dev/null ;;
   --json) summary ;;

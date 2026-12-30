@@ -23,14 +23,18 @@ def rule(line):
             if one.get("skip", 0) < seen[index] <= one.get("skip", 0) + one.get("times", 1): return one
     return {}
 
-def mounts(box): return [{"Type": "volume", "Name": v, "Source": f"/var/lib/docker/volumes/{v}/_data"} for v in box.get("volumes", [])]
+def mounts(box):
+    return [{"Type": "volume", "Name": v, "Source": f"/var/lib/docker/volumes/{v}/_data"} for v in box.get("volumes", [])] + \
+           [{"Type": "bind", "Source": s} for s in box.get("binds", [])]
 def row(box):
-    return {"Id": box["id"], "Names": ["/" + box["name"]], "ImageID": box["image"], "State": box["state"], "Created": 5,
+    return {"Id": box["id"], "Names": ["/" + box["name"]], "ImageID": box["image"], "State": box["state"], "Created": 1767225600,
             "Labels": box["labels"], "Mounts": mounts(box), "HostConfig": {"NetworkMode": "bridge"}, "Command": "secret"}
 def detail(box):
     up = box["state"] == "running"
     return {"Id": box["id"], "Name": "/" + box["name"], "Created": "2026-01-01T00:00:00Z", "Image": box["image"], "SizeRw": 120000000,
-            "Config": {"Labels": box["labels"], "Env": ["TOKEN=secret"]}, "HostConfig": {"AutoRemove": False, "RestartPolicy": {"Name": "no"}},
+            "Config": {"Labels": box["labels"], "Env": ["TOKEN=secret"]}, "ExecIDs": None,
+            "HostConfig": {"AutoRemove": False, "RestartPolicy": {"Name": "no"}, "NetworkMode": "bridge", "PidMode": box.get("pid", ""), "IpcMode": "private",
+                           "VolumesFrom": None, "Links": None},
             "State": {"Status": box["state"], "Running": up, "Paused": False, "Restarting": False, "Dead": False, "Pid": 7 if up else 0,
                       "StartedAt": box["started"], "FinishedAt": box["finished"]}}
 def volume(one, boxes, usage):
@@ -57,18 +61,20 @@ def answer(method, path, query):
     if path == ["info"]:
         now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat()
         return 200, {"ID": "7d5f3c1e-0000-4000-8000-000000000001", "Name": "orbstack", "OperatingSystem": "OrbStack", "SystemTime": now,
-                     "ServerVersion": "29.0.0", "Containers": len(boxes), "Swarm": {"LocalNodeState": "inactive"}, **engine.get("info", {})}
+                     "ServerVersion": "29.0.0", "DockerRootDir": "/var/lib/docker", "Containers": len(boxes), "Swarm": {"LocalNodeState": "inactive"}, **engine.get("info", {})}
     if path == ["containers", "json"] and query.get("all") == ["1"]: return 200, [row(b) for b in boxes]
     if len(path) == 3 and path[0] == "containers" and path[2] == "json": return (200, detail(box)) if box else (404, {})
-    if len(path) == 3 and path[0] == "images": return 200, {"Id": path[1], "Config": {"Labels": engine["images"].get(path[1])}}
-    if path == ["images", "json"]: return 200, engine.get("marked", [])
+    if len(path) == 3 and path[0] == "images": return 200, {"Id": path[1], "Config": {"Labels": engine["images"][path[1]]} if path[1] in engine["images"] else {}}
+    if path == ["images", "json"]:
+        if query != {"filters": ['{"label":["local.lookout.image=disposable-test"]}']}: return 500, {}
+        return 200, engine.get("marked", [])
     if path == ["system", "df"] and query.get("type") == ["volume"]:
         return 200, {"VolumeUsage": {"TotalCount": len(volumes), "Items": [volume(v, boxes, True) for v in volumes]} if volumes else {}}
     if path == ["system", "df"] and query.get("type") == ["build-cache"]:
         return 200, {"BuildCacheUsage": {"TotalCount": 2, "Items": [{"Size": 16 * 10**9, "Shared": False, "InUse": True}, {"Size": 10**9, "Shared": True, "InUse": False}]}}
     if path == ["volumes"]:
-        names = json.loads(query["filters"][0])["name"]
-        return 200, {"Volumes": [volume(v, boxes, False) for v in volumes if v["name"] in names and not any(v["name"] in b.get("volumes", []) for b in boxes)], "Warnings": None}
+        if query not in ({}, {"filters": ['{"dangling":["true"]}']}): return 500, {}
+        return 200, {"Volumes": [volume(v, boxes, False) for v in volumes if not query or not any(v["name"] in b.get("volumes", []) for b in boxes)], "Warnings": None}
     if len(path) == 2 and path[0] == "volumes": return (200, volume(one, boxes, False)) if one else (404, {})
     return 500, {}
 

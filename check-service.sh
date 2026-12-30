@@ -336,6 +336,19 @@ check 'orbstack: another command still takes no argument' refused "$HOME/src/loo
 rm "$HOME/orbstack.args"
 mv "$app" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$app"
 check 'orbstack: a linked app is refused' refused "$HOME/src/lookout" orbstack preview
+rm "$app"; mv "$HOME/elsewhere" "$app"
+echo '{}' > "$HOME/policy"; ln -sfn "$HOME/policy" "$state/orbstack-policy.json"
+before=$(cat "$HOME/orbstack.log" | wc -l | tr -d ' ')
+for folder in Contents/MacOS Contents; do
+  mv "$HOME/Applications/Lookout.app/$folder" "$HOME/elsewhere"; ln -s "$HOME/elsewhere" "$HOME/Applications/Lookout.app/$folder"
+  check "orbstack: a linked $folder is refused" refused "$HOME/src/lookout" orbstack preview
+  check "orbstack: a scan with a linked $folder succeeds" lookout scan
+  check "orbstack: a scan does not run a linked $folder" calls "$before"
+  rm "$HOME/Applications/Lookout.app/$folder"; mv "$HOME/elsewhere" "$HOME/Applications/Lookout.app/$folder"
+done
+check 'orbstack: a scan with the real app succeeds' lookout scan
+check 'orbstack: the real app runs again' calls $((before + 1))
+rm -f "$HOME/orbstack.args"
 rm "$app"
 check 'orbstack: a missing app is refused' refused "$HOME/src/lookout" orbstack preview
 check 'orbstack: a refused app does not run' absent "$HOME/orbstack.args"

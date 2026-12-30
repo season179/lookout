@@ -7,7 +7,7 @@ private let help = """
       preview [--json]            Show what a check would remove, keep and skip now. Changes nothing.
       status [--json]             Show the setting, your holds and the last checks. Does not contact Docker.
       enable                      Turn on the daily check for this OrbStack engine. It is off by default.
-      disable                     Turn it off. When this returns, Lookout sends no more removals.
+      disable                     Turn it off. When this returns, Lookout starts no more removals.
       keep KIND NAME              Protect a container, volume or run (a run UUID), with the rest of its test run.
       unkeep KIND NAME            End that protection.
 
@@ -28,7 +28,7 @@ func runOrbstack(_ arguments: [String]) -> Int32 {
         case ("status", 1):
             let report = OrbstackReport.read()
             print(json ? try encoded(report) : report.text)
-            return report.settings == "damaged" || report.state == "damaged" ? 1 : 0
+            return [report.settings, report.state].allSatisfy(["none", "ok"].contains) ? 0 : 1
         case ("enable", 1): try enable()
         case ("disable", 1): try disable()
         case ("keep", 3), ("unkeep", 3):
@@ -45,7 +45,8 @@ func runOrbstack(_ arguments: [String]) -> Int32 {
     } catch {
         complain((error as? OrbstackProblem)?.text ?? error.localizedDescription)
         if case OrbstackStore.Failure.damaged(let name) = error {
-            complain("Move \(OrbstackStore.path(name)) to another name, then run lookout orbstack enable. Add your holds again.")
+            complain("Cleanup is stopped. Move \(OrbstackStore.path(name)) to another name. Then add your holds again with lookout orbstack keep. "
+                + "Run lookout orbstack enable only after that, because the first check can follow within minutes.")
         }
         return 1
     }
@@ -61,19 +62,22 @@ private func encoded(_ value: some Encodable) throws -> String {
 
 // MARK: - Choices
 
+/// One removal holds the lock for up to 10 seconds of reading, 10 for the request and 3 to look up a lost reply.
+private let lockWait = 40.0
+
 private func enable() throws {
     let runner = OrbstackRunner(.live, engine: nil)
     try runner.identify()
     try OrbstackStore.prepare()
     let changed = try OrbstackStore.locked(OrbstackStore.checkLock, wait: 2) {
-        try OrbstackStore.locked(OrbstackStore.settingsLock, wait: 25) {
-            var settings = try OrbstackStore.settings() ?? OrbstackSettings()
-            var old: OrbstackState?
-            do { old = try OrbstackStore.state() } catch OrbstackStore.Failure.damaged { try OrbstackStore.setAside(OrbstackStore.stateFile) }
-            if settings.enabled, settings.engine == runner.info?.ID, old != nil { return false }
-            // What Lookout saw before this moment does not count. The setting comes last, so a failure leaves it off.
-            let clock = orbstackClock()
-            try OrbstackStore.save(OrbstackState(due: clock.wall, clock: clock, results: old?.results ?? []), OrbstackStore.stateFile)
+        try OrbstackStore.locked(OrbstackStore.settingsLock, wait: lockWait) {
+            let trust = try OrbstackTrust(.live), clock = orbstackClock()
+            var settings = trust.settings
+            let other = settings.engine != nil && settings.engine != runner.info?.ID
+            if settings.enabled, !other, trust.doubt == nil { return false }
+            if trust.damaged { try OrbstackStore.setAside(OrbstackStore.stateFile) }
+            // Evidence of shared use stays. Times start again. The setting comes last, so a failure leaves it off.
+            try OrbstackStore.save(OrbstackState(after: trust.state, lost: other, at: clock).fitting(), OrbstackStore.stateFile)
             (settings.enabled, settings.engine, settings.since) = (true, runner.info?.ID, clock.wall)
             try OrbstackStore.save(settings, OrbstackStore.settingsFile)
             return true
@@ -95,7 +99,7 @@ private func disable() throws {
 /// Waits for a removal that is under way, so the change is complete when the command returns.
 private func change(_ body: (inout OrbstackSettings) throws -> Void) throws {
     try OrbstackStore.prepare()
-    try OrbstackStore.locked(OrbstackStore.settingsLock, wait: 25) {
+    try OrbstackStore.locked(OrbstackStore.settingsLock, wait: lockWait) {
         var settings = try OrbstackStore.settings() ?? OrbstackSettings()
         try body(&settings)
         try OrbstackStore.save(settings, OrbstackStore.settingsFile)
@@ -106,7 +110,8 @@ private func hold(_ kind: OrbstackHold.Kind, _ value: String) throws {
     guard orbstackName(value) == value, kind != .run || UUID(uuidString: value) != nil else {
         throw OrbstackProblem.stop("\(kind == .run ? "A run must be a UUID" : "This is not a valid name or ID").")
     }
-    var id = value, name = value, run: String?
+    // UUIDs ignore case, so one run has one hold.
+    var id = kind == .run ? value.lowercased() : value, name = id, run: String?
     if kind != .run {
         let runner = OrbstackRunner(.live, engine: nil)
         do {
@@ -117,7 +122,7 @@ private func hold(_ kind: OrbstackHold.Kind, _ value: String) throws {
         } catch OrbstackProblem.unavailable(let why) {
             // A full container ID or a volume name is exact without Docker.
             guard kind == .volume || orbstackIsID(value) else { throw OrbstackProblem.unavailable(why + " Use the full container ID to keep it now.") }
-            print("OrbStack is not available, so this protects only the \(kind.rawValue) and not the rest of its run.")
+            print("OrbStack is not available, so Lookout could not read the test run. The rest of the run is protected only while this \(kind.rawValue) exists.")
         }
     }
     try change { settings in
@@ -156,41 +161,13 @@ private func jobNote() -> String? {
 func runOrbstackCheck() -> Int32 {
     do {
         guard try OrbstackStore.settings()?.enabled == true else { return 0 }
-        return try OrbstackStore.locked(OrbstackStore.checkLock, wait: 0) {
-            guard let settings = try OrbstackStore.settings(), settings.enabled else { return 0 }
-            let clock = orbstackClock()
-            /// Without a trusted record of the last check, start again and remove nothing for a day.
-            func startOver(_ why: String, _ results: [OrbstackResult] = []) throws -> Int32 {
-                var state = OrbstackState(attempted: clock.wall, due: clock.wall + OrbstackInventory.day, clock: clock, results: results)
-                state.add(OrbstackResult(started: clock.wall, finished: clock.wall, outcome: .skipped, problems: [why]))
-                try OrbstackStore.save(state, OrbstackStore.stateFile)
-                complain(why)
-                return 1
-            }
-            let saved: OrbstackState?
-            do { saved = try OrbstackStore.state() } catch OrbstackStore.Failure.damaged(let name) {
-                try OrbstackStore.setAside(name)
-                return try startOver("The record of earlier checks was damaged. Lookout kept a copy and waits a day.")
-            }
-            guard var state = saved else { return try startOver("The record of earlier checks was missing. Lookout waits a day.") }
-            guard !state.clockChanged(clock) else {
-                return try startOver("The Mac clock changed. Lookout waits a day before it trusts ages again.", state.results)
-            }
-            guard clock.wall >= state.due else { return 0 }
-            state.clock = clock
-            try OrbstackRunner(.live, engine: settings.engine).check(&state)
-            return state.results.last?.outcome == .complete ? 0 : 1
-        }
+        let result = try OrbstackStore.locked(OrbstackStore.checkLock, wait: 0) { try OrbstackRunner.daily(.live) }
+        guard let result, result.outcome != .complete else { return 0 }
+        result.problems.forEach(complain)
+        return 1
     } catch OrbstackStore.Failure.busy { return 0 } catch {
         complain((error as? OrbstackProblem)?.text ?? error.localizedDescription)
         return 1
-    }
-}
-
-extension OrbstackState {
-    func clockChanged(_ now: Clock) -> Bool {
-        if attempted > now.wall || due > now.wall + OrbstackInventory.day + 300 { return true }
-        return !now.boot.isEmpty && clock.boot == now.boot && abs((now.wall - clock.wall) - (now.steady - clock.steady)) > 600
     }
 }
 
@@ -230,42 +207,44 @@ struct OrbstackPreview: Encodable {
         try box.encode(builder, forKey: .builder)
     }
 
+    /// Makes the same reading and decisions as the daily check, with the same saved files.
     static func read(_ host: OrbstackHost = .live) -> Self {
         var preview = Self()
-        let runner = OrbstackRunner(host, engine: nil)
-        var settings: OrbstackSettings?, trusted = true
-        do { settings = try host.settings() } catch {
-            trusted = false
-            runner.note(error.localizedDescription + " Lookout does not know your holds, so it would remove nothing.")
-        }
-        preview.enabled = settings?.enabled ?? false
+        var trust: OrbstackTrust?, block: OrbstackVerdict?, problems: [String] = []
         do {
-            var found = try runner.containers()
+            trust = try OrbstackTrust(host)
+            if let doubt = trust?.doubt {
+                problems.append(doubt)
+                if trust?.settings.enabled == true { block = .wait("start-over", doubt + " The next check removes nothing and waits a day.") }
+            }
+        } catch {
+            problems.append((error as? OrbstackProblem)?.text ?? error.localizedDescription)
+            block = .protect("settings", "Lookout cannot read its saved files, so a check removes nothing.")
+        }
+        let settings = trust?.settings ?? OrbstackSettings()
+        preview.enabled = settings.enabled
+        let runner = OrbstackRunner(host, engine: nil, state: trust?.state)
+        problems.forEach(runner.note)
+        do {
+            var found = try runner.read(holds: settings.keep)
             if let info = runner.info { preview.engine = Engine(id: info.ID, docker: orbstackName(info.ServerVersion)) }
-            if preview.enabled, settings?.engine != runner.info?.ID {
-                runner.note("Automatic cleanup is on for a different OrbStack engine. Run lookout orbstack enable again.")
+            if let engine = settings.engine, engine != runner.info?.ID {
+                block = .protect("other-engine", "You turned cleanup on for another OrbStack engine. Run lookout orbstack enable to choose this one.")
+                runner.note(block!.text)
             }
-            found.holds = settings?.keep ?? []
-            do { found.seen = try OrbstackStore.state()?.volumes ?? [] } catch { runner.note(error.localizedDescription) }
-            func item(_ kind: OrbstackHold.Kind, _ id: String, _ name: String, _ run: String?, _ verdict: OrbstackVerdict, _ bytes: () -> Int?) -> Item {
-                let verdict = verdict == .remove && !trusted ? .protect("settings", "Lookout cannot read your holds.") : verdict
-                return Item(kind: kind, id: id, name: name, run: run.flatMap { UUID(uuidString: $0) == nil ? nil : $0 },
-                            action: verdict.action, code: verdict.code, reason: verdict.text, bytes: bytes())
+            found.block = block
+            let verdicts = found.decisions()
+            func item(_ kind: OrbstackHold.Kind, _ id: String, _ name: String, _ run: String?, _ verdict: OrbstackVerdict, _ bytes: Int?) -> Item {
+                Item(kind: kind, id: id, name: name, run: run.flatMap { UUID(uuidString: $0) == nil ? nil : $0 },
+                     action: verdict.action, code: verdict.code, reason: verdict.text, bytes: bytes)
             }
-            do {
-                found.volumes = try runner.volumes()
-                preview.volumes = found.volumes.map { volume in
-                    item(.volume, orbstackName(volume.Name), orbstackName(volume.Name), volume.run, found.verdict(volume: volume)) {
-                        volume.UsageData.flatMap { $0.Size >= 0 ? $0.Size : nil }
-                    }
-                }
-            } catch let problem as OrbstackProblem { runner.note(problem.text) }
+            if let volumes = found.volumes {
+                let sizes = volumes.isEmpty ? [:] : runner.sizes()
+                preview.volumes = zip(volumes, verdicts.volumes).map { item(.volume, orbstackName($0.Name), orbstackName($0.Name), $0.run, $1, sizes[$0.Name]) }
+            }
             do { preview.images = try runner.images() } catch let problem as OrbstackProblem { runner.note(problem.text) }
             do { preview.builder = try runner.builder() } catch let problem as OrbstackProblem { runner.note(problem.text) }
-            preview.containers = found.rows.map { row in
-                let verdict = found.verdict(container: row)
-                return item(.container, row.Id, row.name, row.run, verdict) { verdict == .remove ? runner.size(of: row.Id) : nil }
-            }
+            preview.containers = zip(found.rows, verdicts.containers).map { item(.container, $0.Id, $0.name, $0.run, $1, $1 == .remove ? runner.size(of: $0.Id) : nil) }
             preview.status = runner.problems.isEmpty ? .complete : .partial
         } catch {
             let problem = error as? OrbstackProblem ?? .stop(error.localizedDescription)
@@ -280,7 +259,7 @@ struct OrbstackPreview: Encodable {
         var lines: [String]
         switch status {
         case .complete: lines = ["OrbStack cleanup preview: complete. Nothing was changed."]
-        case .partial: lines = ["OrbStack cleanup preview: PARTIAL. Some answers are missing, so this list is not complete. Nothing was changed."]
+        case .partial: lines = ["OrbStack cleanup preview: PARTIAL. Read the problems below before you use this list. Nothing was changed."]
         case .unavailable: lines = ["OrbStack cleanup preview: UNAVAILABLE. This does not mean that there is nothing to clean. Nothing was changed."]
         }
         lines += problems.map { "  Problem: " + $0 }
@@ -294,24 +273,29 @@ struct OrbstackPreview: Encodable {
             func pick(_ action: OrbstackVerdict.Action) -> [Item] { items.filter { $0.action == action } }
             let go = pick(.remove), known = go.compactMap(\.bytes)
             lines += ["", "\(many.capitalized): \(items.count) in total."]
-            lines.append("  Ready to remove: \(go.count)." + (known.isEmpty ? "" : " Docker's estimate: \(orbstackSize(known.reduce(0, +)))"
-                + (known.count < go.count ? ", without \(go.count - known.count) unknown sizes." : ".")))
+            lines.append("  Ready to remove: \(go.count)." + (go.isEmpty ? "" : known.isEmpty ? " Size unknown."
+                : " Docker's estimate: \(orbstackSize(known.reduce(0, +)))" + (known.count < go.count ? ", without \(go.count - known.count) of unknown size." : ".")))
             lines += Self.list(go) { "\($0.name) · \($0.id)" }
+            if !go.isEmpty {
+                lines.append(enabled ? "  The next check removes \(go.count == 1 ? "this" : "these") if nothing changes. To keep one: lookout orbstack keep \(one) NAME"
+                    : "  Cleanup is off, so nothing removes \(go.count == 1 ? "this" : "these"). To turn it on: lookout orbstack enable")
+            }
             let waiting = pick(.wait)
             if !waiting.isEmpty { lines += ["  Waiting: \(waiting.count)."] + Self.list(waiting) { "\($0.name) · \($0.reason)" } }
             let kept = pick(.protect), ordinary: Set = ["active", "reserved", "referenced"]
-            lines.append("  Protected: \(kept.count).")
+            lines.append("  Protected: \(kept.count)" + (kept.isEmpty ? "." : ": " + orbstackReasons(Dictionary(kept.map { ($0.code, 1) }, uniquingKeysWith: +)) + "."))
             lines += Self.list(kept.filter { !ordinary.contains($0.code) }) { "\($0.name) · \($0.reason)" }
             let review = pick(.review)
             if !review.isEmpty {
                 lines.append("  For you to review once: \(count(review.count)) not in use and without a Lookout label. Lookout never removes these.")
                 lines += Self.list(review) { $0.kind == .container ? "\($0.id.prefix(12)) · \($0.name)" : $0.name }
+                lines.append("    To look at one: docker --context orbstack \(one) inspect NAME")
             }
         }
         lines.append("")
         if let images {
             lines.append("Images: \(images.count) marked as disposable, 0 ready to remove." + (images.isEmpty ? "" : " " + images[0].reason))
-            lines += Self.list(images) { "\($0.name) · skipped" }
+            lines += Self.list(images) { "\($0.name) · \($0.id.prefix(12)) · skipped" }
         } else { lines.append("Images: unknown.") }
         if let builder {
             lines.append("Build cache of this engine: \(orbstackSize(builder.unsharedBytes)) unshared, \(orbstackSize(builder.sharedBytes)) shared with images.")
@@ -329,6 +313,19 @@ struct OrbstackPreview: Encodable {
     }
 }
 
+/// Counts by code in plain words, the largest first.
+func orbstackReasons(_ counts: [String: Int]) -> String {
+    let words = [
+        "active": "running or paused", "reserved": "created but not started", "referenced": "in use", "unmarked": "without a Lookout label",
+        "recent": "too recent", "held": "kept by you", "keep-label": "with a keep or debug label", "run-protected": "in a test run that must stay",
+        "run-recent": "in a recent test run", "run-exists": "with containers left", "watching": "not watched for 24 hours yet", "shared": "used by another run",
+        "next-check": "over the limit of one check", "inherited": "with labels from the image", "restarts": "with a restart policy",
+        "auto-remove": "removed by Docker itself", "history": "from before a lost record", "other-engine": "on an engine that you did not choose",
+    ]
+    let plain = Dictionary(counts.map { (words[$0.key] ?? "unclear", $0.value) }, uniquingKeysWith: +)
+    return plain.sorted { ($1.value, $0.key) < ($0.value, $1.key) }.map { "\($0.value) \($0.key)" }.joined(separator: ", ")
+}
+
 func orbstackSize(_ bytes: Int) -> String {
     bytes > 0 && bytes < 10_000_000 ? "less than 0.01 GB" : String(format: "%.2f GB", Double(bytes) / 1e9)
 }
@@ -338,7 +335,7 @@ func orbstackSize(_ bytes: Int) -> String {
 struct OrbstackReport: Encodable {
     var version = 1
     var enabled = false
-    var settings = "none", state = "none"  // none, ok or damaged
+    var settings = "none", state = "none"  // none, ok, damaged or unreadable
     var running = false
     var engine: String?
     var keep: [OrbstackHold] = []
@@ -348,24 +345,25 @@ struct OrbstackReport: Encodable {
 
     static func read() -> Self {
         var report = Self()
+        func word(_ error: Error) -> String { if case OrbstackStore.Failure.damaged = error { "damaged" } else { "unreadable" } }
         do {
             if let found = try OrbstackStore.settings() {
                 (report.enabled, report.engine, report.keep, report.settings) = (found.enabled, found.engine, found.keep, "ok")
             }
         } catch {
-            report.settings = "damaged"
+            report.settings = word(error)
             report.problems.append(error.localizedDescription + " Automatic cleanup cannot run.")
         }
         do {
             if let found = try OrbstackStore.state() {
                 (report.due, report.results, report.state) = (report.enabled ? found.due : nil, found.results, "ok")
-                do { try OrbstackStore.locked(OrbstackStore.checkLock, wait: 0) {} } catch OrbstackStore.Failure.busy { report.running = true }
+                report.running = OrbstackStore.isLocked(OrbstackStore.checkLock)
                 for index in report.results.indices where report.results[index].outcome == .running && !(report.running && index == report.results.count - 1) {
                     report.results[index].outcome = .interrupted
                 }
             }
         } catch {
-            report.state = "damaged"
+            report.state = word(error)
             report.problems.append(error.localizedDescription)
         }
         if report.enabled, let note = jobNote() { report.problems.append(note) }
@@ -373,7 +371,7 @@ struct OrbstackReport: Encodable {
     }
 
     var text: String {
-        var lines = ["Automatic cleanup of labeled OrbStack test resources is \(settings == "damaged" ? "stopped" : enabled ? "on" : "off")."]
+        var lines = ["Automatic cleanup of labeled OrbStack test resources is \(["damaged", "unreadable"].contains(settings) ? "stopped" : enabled ? "on" : "off")."]
         lines += problems.map { "  Problem: " + $0 }
         if let due { lines.append("Next check: \(running ? "running now" : due <= Int(Date().timeIntervalSince1970) ? "with the next disk scan" : "after " + Self.time(due)).") }
         lines.append("Holds: \(keep.count).")
@@ -389,9 +387,16 @@ struct OrbstackReport: Encodable {
         }
         lines.append("Last check: \(Self.time(last.started)) · \(outcome).")
         lines += last.problems.map { "  Problem: " + $0 }
-        let removed = last.actions.filter { $0.status == .removed }
-        lines.append("  Removed: \(removed.count). Docker's estimate before removal: \(orbstackSize(removed.compactMap(\.bytes).reduce(0, +))).")
+        let removed = last.actions.filter { $0.status == .removed }, known = removed.compactMap(\.bytes)
+        lines.append("  Removed: \(removed.count)." + (removed.isEmpty ? "" : known.isEmpty ? " Size unknown."
+            : " Docker's estimate before removal: \(orbstackSize(known.reduce(0, +)))" + (known.count < removed.count ? ", without \(removed.count - known.count) of unknown size." : ".")))
         lines += last.actions.map { "    \($0.kind.rawValue) · \($0.name) · \($0.status.rawValue) · \($0.detail)" }
+        for kind in ["container", "volume"] {
+            let counts = last.counts.filter { $0.key.hasPrefix(kind + "-") && $0.key != kind + "-eligible" }
+            if counts.isEmpty { continue }
+            lines.append("  \(kind.capitalized)s that stayed: " + orbstackReasons(Dictionary(uniqueKeysWithValues: counts.map { (String($0.key.dropFirst(kind.count + 1)), $0.value) })) + ".")
+        }
+        lines += last.stayed.prefix(10).map { "    \($0.kind.rawValue) · \($0.name) · \($0.reason)" }
         if let before = last.freeBefore, let after = last.freeAfter {
             lines.append("  Free space on the Mac: \(orbstackSize(before)) before, \(orbstackSize(after)) after. Other programs change this too.")
         }
