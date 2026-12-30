@@ -364,12 +364,13 @@ With Blood 0.0.23, the Xcode command line tools, and standard macOS tools instal
 (cd disk-monitor && blood test && blood check && blood lint && blood build -o lookout-disk && ./verify.sh)
 ./check-service.sh
 ./verify-install.sh
+(cd disk-app/tests/docker && blood test && blood check && blood lint)
 ./disk-app/verify.sh
 ./menu-bar/verify.sh
 (cd worker-monitor && blood test && blood check && blood lint && blood build -o monitor && ./verify.sh && ./verify-guidance.sh && ./verify-steering.sh && ./verify-service.sh)
 ```
 
-`check-service.sh`, `verify-install.sh`, and `disk-app/verify.sh` accept a part name for a focused run. For the OrbStack cleanup, run `./disk-app/verify.sh orbstack` and `./check-service.sh orbstack`. They use a temporary home and a fake engine, never your own OrbStack.
+`check-service.sh`, `verify-install.sh`, and `disk-app/verify.sh` accept a part name for a focused run. For the OrbStack cleanup, run `./disk-app/verify.sh orbstack` and `./check-service.sh orbstack`. They use a temporary home and a fake engine, never your own OrbStack. The fake engine is a small Blood program in `disk-app/tests/docker`. The checks that need it build it in a temporary folder.
 
 For the optional Rust investigation suite, see [investigation/README.md#verification](investigation/README.md#verification).
 

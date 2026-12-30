@@ -1,0 +1,138 @@
+/// A small Docker API for the tests. It never talks to a real engine.
+/// It listens on `.orbstack/run/docker.sock` and reads and writes only in the folder where it starts.
+/// `docker engine` keeps containers and volumes in `engine.json`. See `Rule` for `rules.json`.
+/// `docker files` answers from one file for each reading in `engine/`. See `file_reply` for `trouble`.
+namespace docker
+
+/// A complete answer. `slow` is a wait in seconds before it goes out.
+priv struct Reply {
+    status: u64,
+    body: std.bytes.Bytes,
+    slow: u64 = 0,
+    drop: bool = false,
+}
+
+priv fn reply(status: u64, body: str) -> Reply {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(body)
+    Reply { status, body: move bytes }
+}
+
+/// The part of `path` between `before` and `after`, when it is one path segment.
+priv fn between(path: str, before: str, after: str) -> Option<str> {
+    if path.len() <= before.len() + after.len() || !path.starts_with(before) || !path.ends_with(after) { return .None }
+    let name = path[before.len()..path.len() - after.len()]
+    if name.contains("/") { .None } else { .Some(name.clone()) }
+}
+
+/// The decoded value of one query field.
+priv fn field(query: str, name: str) -> Option<str> {
+    for part in query.split("&") {
+        if part.starts_with("$name=") {
+            let value = ""
+            std.enc.push_percent_decode_form_lossy(mut value, part[name.len() + 1..])
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// Splits `/v1.NN/path?query` into the version, the path without its first slash, and the query.
+priv fn parts(target: str) -> (str, str, str) {
+    let mark = target.find("?") ?? target.len()
+    let query = if mark < target.len() { target[mark + 1..].clone() } else { "" }
+    let path = if target.starts_with("/") { target[1..mark].clone() } else { "" }
+    let slash = path.find("/") ?? 0
+    if slash == 0 || !path.starts_with("v1.") { return ("", path, query) }
+    let version = path[..slash].clone()
+    (version, path[slash + 1..].clone(), query)
+}
+
+/// The bytes of the answer. Docker sends chunks. With `whole`, the answer has a length instead.
+priv fn wire(r: Reply, whole: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${r.status} \r\nConnection: close\r\n")
+    if r.status == 204 {
+        out.push_str("\r\n")
+    } else if whole {
+        out.push_str("Content-Length: ${r.body.len()}\r\n\r\n")
+        out.push_bytes(r.body)
+    } else {
+        out.push_str("Transfer-Encoding: chunked\r\n\r\n")
+        if !r.body.is_empty() {
+            out.push_hex(r.body.len(), 1, .Lower)
+            out.push_str("\r\n")
+            out.push_bytes(r.body)
+            out.push_str("\r\n")
+        }
+        out.push_str("0\r\n\r\n")
+    }
+    out
+}
+
+/// The method and the target of the next request, or nothing when the client leaves early.
+priv fn request(client: std.os.Fd) -> Option<(str, str)> needs { std.sys.Net } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    while !(std.text.from_utf8_lossy(head).contains("\r\n\r\n")) {
+        if head.len() > 65536 || std.sys.Net.recv_upto(client, mut head, 4096)? == 0 { return .None }
+    }
+    let words = std.text.from_utf8_lossy(head).lines()[0].split(" ")
+    if words.len() == 3 { .Some((words[0].clone(), words[1].clone())) } else { .None }
+}
+
+priv fn note(line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = std.sys.Fs.open("api.log", .Append)?
+    defer std.sys.Fs.close_quiet(move log)
+    std.sys.Fs.write_all(log, "$line\n")?
+}
+
+/// Answers one connection.
+priv fn serve(client: std.os.Fd, mode: str, whole: bool, counts: view std.sync.Mutex<Counts>)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let .Some((method, target)) = request(client)? else { return }
+    let r = if mode == "files" {
+        file_reply(method, target)?
+    } else {
+        // One request at a time reads or changes the engine. A slow answer waits outside.
+        counts.with { mut c => engine_reply(method, target, mut c)? }
+    }
+    if r.slow > 0 { std.sys.Clock.sleep(std.time.seconds(r.slow.to_i64())) }
+    if mode != "files" { note("DONE $method $target")? }
+    if !r.drop { std.sys.Net.send(client, wire(r, whole))? }
+}
+
+priv fn release(move counts: std.sync.Mutex<Counts>) {
+    let _ = std.sync.Mutex.into_inner(move counts)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    let whole = args.len() == 2 && args[1] == "length"
+    if args.is_empty() || (args[0] != "engine" && args[0] != "files") || (args.len() > 1 && !whole) {
+        std.sys.Stdio.eprintln("Usage: docker engine | files [length]")
+        return 2
+    }
+    let mode = args[0].clone()
+    let .Ok(listener) = try std.sys.Unix.listen(".orbstack/run/docker.sock", 64) else {
+        std.sys.Stdio.eprintln("Cannot listen on .orbstack/run/docker.sock")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let counts = std.sync.Mutex.new(Counts { seen: [], changed: 0 })
+    defer release(move counts)
+    provide { std.tasks.PoolTasks } {
+        std.tasks.for_n_unordered(64, 64) { _ =>
+            while true {
+                let .Ok(client) = try std.sys.Net.accept(listener) else { break }
+                try { serve(client, mode, whole, counts)? } catch {
+                    // Some tests stop a client before its answer. Then this is normal.
+                    std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("No answer: $path $kind"),
+                    std.Malformed { .. } => std.sys.Stdio.eprintln("A file is not text."),
+                    bad => std.sys.Stdio.eprintln("Wrong JSON: $bad"),
+                }
+                std.sys.Net.close_quiet(move client)
+            }
+        }
+    }
+    0
+}

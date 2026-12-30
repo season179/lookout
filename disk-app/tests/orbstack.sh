@@ -101,12 +101,13 @@ if [[ ${1-} == rules ]]; then
 fi
 [[ ${1-} == app && -d ${2-} ]] || { echo 'Usage: tests/orbstack.sh rules | app BUILT.app' >&2; exit 2; }
 
+tests/docker/build.sh "$tmp/docker-api"
 HOME="$tmp/o"  # Socket paths must stay short.
 export HOME
 mkdir -p "$HOME/Applications" "$HOME/.orbstack/run" "$HOME/bin" "$HOME/Library/LaunchAgents"
 chmod 700 "$HOME" "$HOME/.orbstack" "$HOME/.orbstack/run"
 cp -R "$2" "$HOME/Applications/Lookout.app"
-cp ../lookout tests/orbstack-engine.py "$HOME/bin/"
+cp ../lookout "$HOME/bin/"
 touch "$HOME/Library/LaunchAgents/local.lookout.disk.plist"
 cat > "$HOME/bin/lookout-disk" <<'SH'
 #!/bin/bash
@@ -150,7 +151,7 @@ engine() { # engine CONTAINERS VOLUMES. Each is a list of JSON lines.
 left() { [[ $(jq -r '[.containers[].name, .volumes[].name] | join(" ")' "$HOME/engine.json") == "$1" ]]; }
 start() {
   rm -f "$HOME/.orbstack/run/docker.sock"
-  (cd "$HOME" && exec /usr/bin/python3 -I bin/orbstack-engine.py) >/dev/null 2>&1 & server=$!
+  (cd "$HOME" && exec "$tmp/docker-api" engine) >/dev/null 2>&1 & server=$!
   for (( n = 0; n < 50; n++ )); do [[ ! -S "$HOME/.orbstack/run/docker.sock" ]] || break; sleep 0.1; done
 }
 fresh() { # Two old containers in separate runs, and work that must stay.

@@ -639,49 +639,12 @@ fi
 # Docker sizes. A fake API answers on a real socket in the test home. Socket paths must stay short.
 case_home d
 mkdir -p "$HOME/.orbstack/run" "$HOME/engine"
-cat > "$HOME/api.py" <<'PY'
-# Answers each request from one file in engine/. Each line of `trouble` changes one answer: KEY hangs|fails|gone.
-import os, re, socketserver, time
-from http.server import BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlsplit
-def key(target):
-    url = urlsplit(target)
-    path, query = re.sub(r"^/v1\.\d+(?=/)", "", url.path), parse_qs(url.query)
-    if path == "/containers/json": return "wide" if "size" in query else "list"
-    if path == "/system/df":
-        return query["type"][0] if query.get("type") in (["image"], ["build-cache"], ["volume"]) else "wide"
-    found = re.fullmatch(r"/containers/([0-9a-f]{64})/json", path)
-    return found[1] if found and query.get("size") in (["1"], ["true"]) else "wide"
-class Api(BaseHTTPRequestHandler):
-    protocol_version = "HTTP/1.1"
-    def address_string(self): return "test"
-    def log_message(self, *a): pass
-    def do_GET(self):
-        name = key(self.path)
-        with open("api.log", "a") as f: f.write(name + "\n")
-        trouble = dict(line.split() for line in open("trouble"))
-        if trouble.get(name) == "hangs": time.sleep(20)
-        status, body = 200, b'{"message":"secret"}'
-        if trouble.get(name) == "fails": status = 500
-        elif trouble.get(name) == "gone" or not os.path.exists("engine/" + name): status = 404
-        else: body = open("engine/" + name, "rb").read()
-        try:
-            self.send_response(status)
-            self.send_header("Transfer-Encoding", "chunked")
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body))
-        except OSError: pass
-class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
-    request_queue_size = 64
-Server(".orbstack/run/docker.sock", Api).serve_forever()
-PY
+HOME="$realhome" "$root/disk-app/tests/docker/build.sh" "$testroot/docker-api"
 trouble() { # trouble [KEY HOW]... replaces all earlier trouble
   if (( $# )); then printf '%s %s\n' "$@" > "$HOME/trouble"; else : > "$HOME/trouble"; fi
 }
 trouble
-(cd "$HOME" && exec /usr/bin/python3 -I api.py) >/dev/null 2>&1 &
+(cd "$HOME" && exec "$testroot/docker-api" files) >/dev/null 2>&1 &
 server=$!
 for (( n = 0; n < 50; n++ )); do [[ ! -S "$HOME/.orbstack/run/docker.sock" ]] || break; sleep 0.1; done
 check 'docker: the fake API started' test -S "$HOME/.orbstack/run/docker.sock"
