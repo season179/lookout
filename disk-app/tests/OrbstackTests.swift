@@ -95,17 +95,35 @@ private struct World {
     }
     /// The path shows files of the volume: its own folder, or the folder that its `device` option names.
     func shows(_ path: String?, _ store: Store) -> Bool {
-        guard let path else { return false }
-        func near(_ a: String, _ b: String) -> Bool { (a + "/").hasPrefix(b + "/") || (b + "/").hasPrefix(a + "/") }
-        // The other ways to write a Mac path, in small letters.
+        path.map { path in [store.path, store.options?["device"]].contains { $0.map { sameFiles(path, $0) } == true } } ?? false
+    }
+    /// One path is the other, or a folder above it. Docker's volume folder is on Linux, so its paths match only in the same case.
+    /// OrbStack shows the content of each volume in the home folder on the Mac too, and Mac paths match in any case.
+    private func sameFiles(_ a: String, _ b: String) -> Bool {
+        let tree = "/var/lib/docker/volumes", view = home + "/OrbStack/docker/volumes"
+        func inside(_ path: String, _ folder: String) -> Bool { (path + "/").hasPrefix(folder + "/") }
+        func near(_ a: String, _ b: String) -> Bool { inside(a, b) || inside(b, a) }
+        // All ways to write a Mac path, in small letters.
         func ways(_ path: String) -> [String] {
             var short = path.lowercased()
-            for front in ["/mnt/mac", "/system/volumes/data"] where (short + "/").hasPrefix(front + "/") { short.removeFirst(front.count) }
+            for front in ["/mnt/mac", "/system/volumes/data"] where inside(short, front) { short.removeFirst(front.count) }
             return ["", "/mnt/mac", "/system/volumes/data", "/mnt/mac/system/volumes/data"].map { $0 + short }
         }
-        // OrbStack shows the files of all volumes in the home folder too.
-        if near(store.path, path) || path == "/" || ways(home + "/OrbStack/docker/volumes/" + store.name).contains(where: { near($0, path.lowercased()) }) { return true }
-        return store.options?["device"].map { ways($0).contains { near($0, path.lowercased()) } } ?? false
+        func nearOnMac(_ a: String, _ b: String) -> Bool { ways(a).contains { a in ways(b).contains { near(a, $0) } } }
+        /// Where the Mac shows a path of Linux. The view leaves out `_data`, the folder with the content, and all that is beside it.
+        func shown(_ path: String) -> String? {
+            guard inside(path, tree) else { return inside(tree, path) ? view : nil }
+            var parts = path.dropFirst(tree.count).split(separator: "/")
+            if parts.count > 1, parts.remove(at: 1) != "_data" { return nil }
+            return ([view] + parts.map(String.init)).joined(separator: "/")
+        }
+        let a = a == "/" ? "" : a, b = b == "/" ? "" : b
+        switch (inside(a, tree), inside(b, tree)) {
+        case (true, true): return near(a, b)
+        case (true, false): return near(a, b) || shown(a).map { nearOnMac($0, b) } == true
+        case (false, true): return near(a, b) || shown(b).map { nearOnMac(a, $0) } == true
+        case (false, false): return nearOnMac(a, b) || shown(a).map { nearOnMac($0, b) } == true || shown(b).map { nearOnMac(a, $0) } == true
+        }
     }
     /// By name, by a bind mount, or through another volume with the same files.
     func touches(_ box: Box, _ store: Store) -> Bool {
@@ -546,6 +564,40 @@ struct OrbstackTests {
             let left = Set(engine.boxes.map(\.name) + (engine.stores.contains { $0.name == "scratch-" + runB } ? ["volume"] : []))
             let expected = stay.union(["server", "old"]).union(engine.boxes.contains { $0.name == "late" } ? ["late"] : [])
             check("protect: \(label)", left == expected && engine.violations.isEmpty, "\(left) \(engine.violations)")
+        }
+        deviceFolders()
+    }
+
+    /// A kept volume names a folder in its `device` option, and a job mounts a path. The answers are written by hand.
+    static func deviceFolders() {
+        let tree = "/var/lib/docker/volumes", view = "/Users/x/OrbStack/docker/volumes"
+        let cases: [(device: String, same: [String], other: [String])] = [
+            (tree + "/Files/_data",
+             [tree + "/Files/_data", tree + "/Files/_data/logs", tree + "/Files", view + "/Files", view + "/Files/logs", "/users/x/orbstack/docker/volumes/files",
+              "/mnt/mac" + view + "/Files", "/System/Volumes/Data" + view + "/FILES/logs", "/mnt/mac/system/volumes/data" + view + "/Files"],
+             [tree + "/files/_data", tree + "/FILES", "/VAR/lib/docker/volumes/Files/_data", tree + "/Files/_DATA", tree + "/Files2/_data", tree + "/Files/_data2", "/mnt/mac" + tree + "/Files/_data",
+              view + "/Files2", view + "/File", "/Users/y/OrbStack/docker/volumes/Files", "/Users/x/src/OrbStack/docker/volumes/Files", "/Users/x/OrbStack/docker/volumes2/Files"]),
+            // The Mac leaves out only the first `_data`.
+            (tree + "/Files/_data/a/_data/b", [view + "/Files/a/_data/b/c", view + "/files/A", view + "/Files"], [view + "/Files/a/b", view + "/Files/_data/a", view + "/Files/a2"]),
+            (tree + "/Files", [view + "/files/logs", tree + "/Files/_data/logs"], [tree + "/files/_data", view + "/Files2"]),
+            (tree, [tree + "/Other/_data", view + "/other/logs"], ["/VAR/lib/docker/volumes", "/var/lib/docker/volumes2", "/Users/x/OrbStack/docker/containers"]),
+            ("/var/lib", [tree + "/Other/_data", view + "/other/logs", "/var/lib/x"], ["/var/lib2", "/Users/x/OrbStack/config"]),
+            ("/", [tree + "/Other/_data", view + "/other", "/data"], []),
+            // A Mac path can mean a volume with other letters.
+            (view + "/Files", [tree + "/Files/_data", tree + "/files/_data/logs", "/users/x/orbstack/docker/volumes/files"], [tree + "/Files2/_data", view + "/Files2"]),
+            ("/Users/x/OrbStack", [tree + "/Other/_data", view + "/other"], ["/Users/x/OrbStack2"]),
+            ("/VAR/lib/docker/volumes/Files", ["/Var/lib/docker/volumes/files/logs"], [tree + "/Files", tree + "/Files/_data", view + "/Files"]),
+            ("/Users/x/Data", ["/users/x/data/logs", "/mnt/mac/Users/x/DATA"], ["/Users/x/Data2", "/Users/y/Data", "/Data"]),
+        ]
+        for (device, same, other) in cases {
+            for (path, stays) in same.map({ ($0, true) }) + other.map({ ($0, false) }) {
+                let engine = scene()
+                (engine.stores[3].labels, engine.stores[3].options) = (["local.lookout.keep": "1"], ["type": "none", "o": "bind", "device": device])
+                engine.boxes = [engine.boxes[0]]; engine.boxes[0].binds = [path]  // The volume of the helper is below some of these folders.
+                check("device: the test rules for \(path) and a kept volume in \(device)", engine.now.shows(path, engine.stores[3]) == stays && engine.now.mayGo(engine.boxes[0]) == !stays, "want stays \(stays)")
+                engine.check()
+                check("device: a job with \(path) and a kept volume in \(device)", engine.boxes.contains { $0.name == "job" } == stays && engine.violations.isEmpty, "want stays \(stays) \(engine.violations)")
+            }
         }
     }
 
