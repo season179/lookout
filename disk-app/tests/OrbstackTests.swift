@@ -103,13 +103,15 @@ private struct World {
         let tree = "/var/lib/docker/volumes", view = home + "/OrbStack/docker/volumes"
         func inside(_ path: String, _ folder: String) -> Bool { (path + "/").hasPrefix(folder + "/") }
         func near(_ a: String, _ b: String) -> Bool { inside(a, b) || inside(b, a) }
-        // All ways to write a Mac path, in small letters.
-        func ways(_ path: String) -> [String] {
-            var short = path.lowercased()
-            for front in ["/mnt/mac", "/system/volumes/data"] where inside(short, front) { short.removeFirst(front.count) }
-            return ["", "/mnt/mac", "/system/volumes/data", "/mnt/mac/system/volumes/data"].map { $0 + short }
+        /// The one short way to write a Mac path, in small letters. Each front counts once, in this order. A folder above a front contains the whole Mac.
+        func short(_ path: String) -> String {
+            var path = path.lowercased()
+            for front in ["/mnt/mac", "/system/volumes/data"] {
+                if inside(path, front) { path.removeFirst(front.count) } else if inside(front, path) { return "" }
+            }
+            return path
         }
-        func nearOnMac(_ a: String, _ b: String) -> Bool { ways(a).contains { a in ways(b).contains { near(a, $0) } } }
+        func nearOnMac(_ a: String, _ b: String) -> Bool { near(short(a), short(b)) }
         /// Where the Mac shows a path of Linux. The view leaves out `_data`, the folder with the content, and all that is beside it.
         func shown(_ path: String) -> String? {
             guard inside(path, tree) else { return inside(tree, path) ? view : nil }
@@ -571,6 +573,7 @@ struct OrbstackTests {
     /// A kept volume names a folder in its `device` option, and a job mounts a path. The answers are written by hand.
     static func deviceFolders() {
         let tree = "/var/lib/docker/volumes", view = "/Users/x/OrbStack/docker/volumes"
+        let twice = ["/mnt/mac/mnt/mac", "/System/Volumes/Data/mnt/mac", "/System/Volumes/Data/System/Volumes/Data"]
         let cases: [(device: String, same: [String], other: [String])] = [
             (tree + "/Files/_data",
              [tree + "/Files/_data", tree + "/Files/_data/logs", tree + "/Files", view + "/Files", view + "/Files/logs", "/users/x/orbstack/docker/volumes/files",
@@ -584,10 +587,17 @@ struct OrbstackTests {
             ("/var/lib", [tree + "/Other/_data", view + "/other/logs", "/var/lib/x"], ["/var/lib2", "/Users/x/OrbStack/config"]),
             ("/", [tree + "/Other/_data", view + "/other", "/data"], []),
             // A Mac path can mean a volume with other letters.
-            (view + "/Files", [tree + "/Files/_data", tree + "/files/_data/logs", "/users/x/orbstack/docker/volumes/files"], [tree + "/Files2/_data", view + "/Files2"]),
+            (view + "/Files", [tree + "/Files/_data", tree + "/files/_data/logs", "/users/x/orbstack/docker/volumes/files"],
+             [tree + "/Files2/_data", view + "/Files2", tree + "/Files/other"] + twice.map { $0 + view + "/Files" }),  // The Mac does not show what is beside `_data`.
+            (tree + "/Files/other", [tree + "/Files/other/logs", tree + "/Files"], [view + "/Files", view + "/Files/other", tree + "/Files/_data"]),
             ("/Users/x/OrbStack", [tree + "/Other/_data", view + "/other"], ["/Users/x/OrbStack2"]),
             ("/VAR/lib/docker/volumes/Files", ["/Var/lib/docker/volumes/files/logs"], [tree + "/Files", tree + "/Files/_data", view + "/Files"]),
-            ("/Users/x/Data", ["/users/x/data/logs", "/mnt/mac/Users/x/DATA"], ["/Users/x/Data2", "/Users/y/Data", "/Data"]),
+            ("/Users/x/Data", ["/users/x/data/logs", "/mnt/mac/Users/x/DATA", "/mnt/mac/System/Volumes/Data/Users/x/Data", "/mnt", "/mnt/mac", "/System/Volumes", "/mnt/mac/System"],
+             ["/Users/x/Data2", "/Users/y/Data", "/Data", "/mnt/mac/mnt", "/System/Volumes/Data/System"] + twice.map { $0 + "/Users/x/Data" }),
+            // Each front counts once, and `/mnt/mac` comes first. Any other order names another folder.
+            (twice[0] + "/Users/x/Data", [twice[0] + "/users/x/data/logs", "/System/Volumes/Data/mnt/mac/Users/x/Data", "/mnt"], ["/Users/x/Data", "/mnt/mac/Users/x/Data"]),
+            (twice[1] + "/Users/x/Data", [twice[1] + "/users/x/data/logs", twice[0] + "/Users/x/Data"], ["/Users/x/Data", "/System/Volumes/Data/Users/x/Data"]),
+            (twice[2] + "/Users/x/Data", [twice[2] + "/users/x/data/logs", "/System"], ["/Users/x/Data", "/System/Volumes/Data/Users/x/Data"]),
         ]
         for (device, same, other) in cases {
             for (path, stays) in same.map({ ($0, true) }) + other.map({ ($0, false) }) {
