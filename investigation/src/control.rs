@@ -1,4 +1,4 @@
-//! Installs, starts and stops the investigation tools. Worker delegation has its own switch.
+//! Installs, starts and stops the investigation tools.
 //! Lead instructions in agent profiles are a separate opt-in.
 
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
