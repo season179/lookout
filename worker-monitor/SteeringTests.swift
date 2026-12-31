@@ -20,6 +20,16 @@ final class World {
     var duringSend: () -> Void = {}
     /// Runs each time that a delivery reads the clock.
     var onClock: () -> Void = {}
+    /// The open approvals that linked machines report, by "machine/thread". A missing entry is a machine that cannot be read.
+    var linked: [String: [String: Int]] = [:]
+    /// Linked workers whose machine never answers.
+    var silent: Set<String> = []
+    /// Runs while a linked machine is asked, after T3's assignments were read.
+    var duringAsk: () -> Void = {}
+    var remoteTime = Duration.seconds(6)
+    private(set) var asked: [String] = [], mostAtOnce = 0
+    private var asking = 0, watched = false
+    private let lock = NSLock()
     private var db: OpaquePointer?, requests = 0
 
     init() {
@@ -107,6 +117,45 @@ final class World {
         request(id, in: thread, kind: "user-input", type: "user_input_request", at: offset)
     }
 
+    /// An open assignment on a linked machine as T3 0.1.18 stores it. This Mac has no thread for the worker.
+    func assign(_ worker: String, to lead: String = "lead", on machine: String = "wsl", run: String? = "r1", status: String = "running",
+                task: String? = nil, at offset: Int = -600) {
+        if !watched {
+            watched = true
+            for column in ["subagent_id TEXT", "origin TEXT", "payload_json TEXT"] {
+                sql("ALTER TABLE orchestration_v2_projection_subagents ADD COLUMN \(column)")
+            }
+        }
+        sql("""
+            INSERT INTO orchestration_v2_projection_subagents(subagent_id,thread_id,origin,status,started_at,updated_at,payload_json)
+              VALUES('\(task ?? "task-\(worker)")','\(lead)','app_owned','\(status)','\(iso(offset))','\(iso(offset))',
+              json_object('status','\(status)','result',NULL,'title','CANARY title','prompt','CANARY prompt','remoteChild',
+                json_object('environmentId','\(machine)','threadId','\(worker)','label','CANARY label','title','CANARY title','runId',\(run.map { "'\($0)'" } ?? "NULL"))))
+            """)
+    }
+
+    /// T3 has the result of an assignment, or its lead cancelled it.
+    func finish(_ task: String, _ status: String = "completed") {
+        sql("""
+            UPDATE orchestration_v2_projection_subagents SET status='\(status)',completed_at='\(iso())',
+              payload_json=json_set(payload_json,'$.result','CANARY result','$.status','\(status)') WHERE subagent_id='\(task)'
+            """)
+    }
+
+    private func ask(_ worker: RemoteWorker) async -> [String: Int]? {
+        let key = "\(worker.environment)/\(worker.thread)"
+        let waits = lock.withLock {
+            asked.append(key)
+            asking += 1
+            mostAtOnce = max(mostAtOnce, asking)
+            duringAsk()
+            return silent.contains(key)
+        }
+        defer { lock.withLock { asking -= 1 } }
+        if waits { try? await Task.sleep(for: .seconds(60)); return nil }
+        return lock.withLock { linked[key] }
+    }
+
     /// The user or T3 closes a request.
     func close(_ id: String, _ status: String = "resolved") {
         sql("""
@@ -155,7 +204,7 @@ final class World {
             self.sent.append(Sent(thread: thread, run: run, text: text, request: request, time: self.clock))
             self.duringSend()
             return self.answer
-        }).deliver()
+        }, approvals: { await self.ask($0) }, remoteTime: remoteTime).deliver()
     }
 
     /// Repeats a scan every 15 seconds.
@@ -175,6 +224,10 @@ struct SteeringTests {
             await approvals()
             await approvalRecovery()
             await approvalSequences()
+            await linkedApprovals()
+            await linkedRecovery()
+            await linkedLimits()
+            await approvalSequences(linked: true)
             finish()
         }
         await routes()
@@ -187,6 +240,10 @@ struct SteeringTests {
         await approvals()
         await approvalRecovery()
         await approvalSequences()
+        await linkedApprovals()
+        await linkedRecovery()
+        await linkedLimits()
+        await approvalSequences(linked: true)
         await pauses()
         await files()
         await largeTask()
@@ -937,10 +994,303 @@ struct SteeringTests {
         }
     }
 
+    /// T3 on this Mac knows only the assignment of a worker on a linked machine. The scan never shows such a worker.
+    static func linkedApprovals() async {
+        let times = { (w: World, start: Int) in w.alerts.map { $0.time - start } }
+        // The lead went idle after it delegated, so the report is empty. It still hears at once, and then every 120 s.
+        for idle in [true, false] {
+            let w = World(), start = w.clock
+            if idle { w.run("lead", is: "completed"); w.answer = "notified" }
+            w.assign("CANARY-r1", task: "node:delegated-task:command%3Amcp%3Aremote-delegate%3A01234567-89ab-4cde-8f01-23456789abcd")
+            w.linked["wsl/CANARY-r1"] = ["CANARY-a1": start - 5]
+            await w.scan([])
+            await w.pass(960) { [] }
+            expect(times(w, start) == Array(stride(from: 0, through: 960, by: 120)), "linked approval, idle \(idle): \(times(w, start))")
+            expect(w.sent.count == w.alerts.count && w.sent.allSatisfy { $0.thread == "lead" && $0.run == (idle ? nil : "lead-r1") }, "idle \(idle): only the lead on this Mac")
+            expect(w.text().contains("- Worker 01234567 on a linked machine: 1 approval open for 5s.\n") && w.text(1).contains("Lookout reported this 2m 0s ago."), w.text(1))
+            expect(w.text().hasPrefix("[Lookout]\n") && !w.text().contains("CANARY"), w.text())
+            expect(!String(decoding: try! Data(contentsOf: w.state), as: UTF8.self).contains("CANARY"), "the history holds nothing from the linked machine")
+            expect(w.report.isEmpty, "the report stays empty")
+            w.linked["wsl/CANARY-r1"] = [:]
+            await w.pass(600) { [] }
+            expect(times(w, start).count == 9, "the approval cleared")
+            w.linked["wsl/CANARY-r1"] = ["CANARY-a2": w.clock]
+            await w.pass(15) { [] }
+            expect(times(w, start).last == 1575, "another approval of the same worker is new")
+        }
+
+        // A worker that waits for nothing, a question and other requests: no approval is reported, so nothing goes out.
+        var w = World()
+        w.assign("r1"); w.assign("r2")
+        w.linked["wsl/r1"] = [:]
+        await w.pass(300) { [] }
+        expect(w.sent.isEmpty && Set(w.asked) == ["wsl/r1", "wsl/r2"], "nothing open, or unknown: \(w.sent)")
+
+        // Only an open assignment counts.
+        let closed: [(note: String, change: (World) -> Void)] = [
+            ("a result", { $0.finish("task-r1") }),
+            ("a cancelled assignment", { $0.finish("task-r1", "cancelled") }),
+            ("a status without its result", { $0.sql("UPDATE orchestration_v2_projection_subagents SET status='completed' WHERE subagent_id='task-r1'") }),
+            ("a result without its status", { $0.sql("UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json,'$.result','x') WHERE subagent_id='task-r1'") }),
+            ("the provider's own subagent", { $0.sql("UPDATE orchestration_v2_projection_subagents SET origin='provider_native' WHERE subagent_id='task-r1'") }),
+            ("a damaged assignment", { $0.sql("UPDATE orchestration_v2_projection_subagents SET payload_json='{' WHERE subagent_id='task-r1'") }),
+            ("no machine", { $0.sql("UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json,'$.remoteChild.environmentId',7) WHERE subagent_id='task-r1'") }),
+        ]
+        for (note, change) in closed {
+            let w = World()
+            w.assign("r1"); w.assign("r2")
+            w.linked = ["wsl/r1": ["a1": w.clock], "wsl/r2": ["a2": w.clock]]
+            change(w)
+            await w.scan([])
+            expect(w.asked == ["wsl/r2"] && w.sent.count == 1 && w.text().contains("Worker taskr2 ") && !w.text().contains("taskr1"), "\(note): \(w.asked) \(w.text())")
+        }
+
+        // The answer takes time. What changed in T3 meanwhile decides, and the lead's safeguards hold.
+        let vetoes: [(note: String, change: (World) -> Void)] = [
+            ("the assignment got its result", { $0.finish("task-r1") }),
+            ("the lead cancelled the assignment", { $0.finish("task-r1", "cancelled") }),
+            ("the assignment was replaced", { $0.finish("task-r1"); $0.assign("r1", run: "r2", task: "task-new") }),
+            ("the lead has its own request", { $0.request("b1", in: "lead") }),
+            ("the lead was interrupted", { $0.item("lead", "run_interrupt_request", "completed") }),
+            ("the lead was stopped", { $0.run("lead", is: "interrupted") }),
+            ("the lead failed", { $0.run("lead", is: "failed") }),
+            ("the lead is starting", { $0.run("lead", is: "starting") }),
+            ("the idle lead has a queued turn", { $0.run("lead", is: "completed"); $0.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('lead-r2','lead',2,'queued')") }),
+            ("the user just spoke to the lead", { $0.say("lead", "wait") }),
+            ("an archived lead", { $0.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='lead'") }),
+            ("a deleted lead", { $0.sql("UPDATE orchestration_v2_projection_threads SET deleted_at='x' WHERE thread_id='lead'") }),
+            ("a lead that T3 does not have", { $0.sql("DELETE FROM orchestration_v2_projection_threads WHERE thread_id='lead'") }),
+        ]
+        for (note, change) in vetoes {
+            let w = World()
+            w.assign("r1")
+            w.linked["wsl/r1"] = ["a1": w.clock]
+            w.duringAsk = { [unowned w] in w.duringAsk = {}; change(w) }
+            await w.scan([])
+            expect(w.sent.isEmpty && w.asked.count == 1 && w.saved.incidents.isEmpty, "\(note): \(w.sent)")
+        }
+        // A lead can be a worker itself. The user gives direction to the top lead.
+        for speaks in [false, true] {
+            let w = World()
+            w.assign("r1", to: "w1")
+            w.linked["wsl/r1"] = ["a1": w.clock]
+            if speaks { w.say("lead", "change") }
+            await w.scan([])
+            expect(w.sent.map(\.thread) == (speaks ? [] : ["w1"]), "a nested lead, the user spoke \(speaks): \(w.sent)")
+        }
+
+        // One lead gets one message about all its workers, here and elsewhere, and an idle lead gets one wake.
+        for idle in [false, true] {
+            let w = World(), start = w.clock
+            if idle { w.run("lead", is: "completed"); w.answer = "notified" }
+            w.request("a1"); w.assign("r1"); w.assign("r2", on: "other")
+            w.linked = ["wsl/r1": ["a1": w.clock], "other/r2": ["a1": w.clock, "a2": w.clock - 60]]
+            await w.scan([blocked(w), w.row("duplicate", "w2")])
+            let text = w.text()
+            expect(w.alerts.count == 1 && w.sent.count == (idle ? 1 : 2), "one message, idle \(idle): \(w.sent)")
+            expect(text.contains("- Worker w1: 1 approval") && text.contains("- Worker taskr1 on a linked machine: 1 approval") && text.contains("- Worker taskr2 on a linked machine: 2 approvals open for 1m 0s"), text)
+            expect(w.status() == (idle ? "notified" : "steered"), w.advice())
+            // The same ID on another machine, in another thread or on this Mac is another approval.
+            w.close("a1")
+            w.linked["wsl/r1"] = [:]
+            await w.pass(120) { [w.row("")] }
+            expect(times(w, start) == [0, 120] && !w.text(w.sent.count - 1).contains("taskr1") && w.text(w.sent.count - 1).contains("taskr2"), "the others cleared: \(w.sent)")
+        }
+        w = World()
+        w.answer = "uncertain"
+        w.request("a1")
+        await w.scan([blocked(w)])
+        for (step, place) in ["wsl/r1", "wsl/r2", "other/r1"].enumerated() {
+            w.clock += 15
+            let parts = place.split(separator: "/").map(String.init)
+            w.assign(parts[1], on: parts[0], task: "task-\(step)")
+            w.linked[place] = ["a1": w.clock]
+            await w.scan([blocked(w)])
+            expect(w.alerts.count == step + 2 && w.text(step + 1).contains("Worker task\(step) "), "the same ID in \(place): \(w.sent)")
+        }
+        // Two leads each hear about their own worker.
+        w = World()
+        w.thread("lead2")
+        w.assign("r1"); w.assign("r2", to: "lead2")
+        w.linked = ["wsl/r1": ["a1": w.clock], "wsl/r2": ["a2": w.clock]]
+        await w.scan([])
+        expect(w.sent.map(\.thread).sorted() == ["lead", "lead2"] && w.sent.allSatisfy { $0.text.contains($0.thread == "lead" ? "taskr1" : "taskr2") }, "two leads: \(w.sent)")
+
+        // A follow-up reuses the thread. The worker is asked once and named once, and its approval keeps its clock.
+        w = World()
+        let start = w.clock
+        w.assign("r1", run: "r1", at: -600)
+        w.linked["wsl/r1"] = ["a1": w.clock]
+        await w.scan([])
+        w.assign("r1", run: "r2", status: "pending", task: "task-queued", at: -10)
+        await w.pass(105) { [] }
+        expect(times(w, start) == [0], "a queued follow-up does not repeat the alert: \(times(w, start))")
+        await w.pass(15) { [] }
+        expect(times(w, start) == [0, 120] && w.asked.count == 9 && w.text(1).components(separatedBy: "- Worker ").count == 2 && w.text(1).contains("Worker taskr1 "), "a queued follow-up: \(w.asked.count) \(w.text(1))")
+        w.finish("task-r1")
+        w.sql("UPDATE orchestration_v2_projection_subagents SET status='running' WHERE subagent_id='task-queued'")
+        w.linked["wsl/r1"] = ["a2": w.clock]
+        await w.pass(15) { [] }
+        expect(times(w, start) == [0, 120, 135] && w.text(2).contains("Worker skqueued "), "the follow-up has its own approval: \(w.text(2))")
+    }
+
+    static func linkedRecovery() async {
+        let times = { (w: World, start: Int) in w.alerts.map { $0.time - start } }
+        // A machine that cannot be read says nothing about its approvals. They are neither new nor cleared when it returns.
+        var w = World(), start = w.clock
+        w.assign("r1")
+        await w.pass(60) { [] }
+        let key = w.saved.remote?.keys.first ?? ""
+        expect(w.sent.isEmpty && w.saved.remote?[key]?.tried == w.clock && w.saved.remote?[key]?.read == nil, "never read: \(String(describing: w.saved.remote))")
+        w.linked["wsl/r1"] = ["a1": w.clock]
+        await w.pass(15) { [] }
+        w.linked = [:]
+        await w.pass(60) { [] }
+        expect(times(w, start) == [75] && w.saved.remote?[key]?.read == start + 75 && w.saved.remote?[key]?.tried == w.clock, "unknown for a while: \(String(describing: w.saved.remote))")
+        w.linked["wsl/r1"] = ["a1": start]
+        await w.pass(60) { [] }
+        expect(times(w, start) == [75, 195], "the interval survives the gap: \(times(w, start))")
+        w.finish("task-r1")
+        await w.pass(15) { [] }
+        expect(w.saved.remote?.isEmpty == true, "a closed assignment is not watched")
+
+        // An alert that may have arrived stays the last one for as long as the assignment is open, whatever happens between.
+        for answer in ["uncertain", "surprise", "refused", "unavailable", "crash"] {
+            for between in ["open", "offline", "T3 unreadable", "clear"] {
+                let w = World(), start = w.clock
+                var reserved = Data()
+                w.assign("r1")
+                w.linked["wsl/r1"] = ["a1": start]
+                w.answer = answer
+                if answer == "crash" { w.duringSend = { reserved = try! Data(contentsOf: w.state) } }
+                await w.scan([])
+                if answer == "crash", !reserved.isEmpty { try! reserved.write(to: w.state) }
+                w.duringSend = {}
+                await w.pass(600) { [] }
+                let failed = ["refused", "unavailable"].contains(answer)
+                expect(times(w, start) == (failed ? [0, 120, 240] : [0]), "\(answer): \(times(w, start))")
+                w.answer = "steered"
+                let count = w.sent.count, table = "orchestration_v2_projection_subagents"
+                for _ in 0..<3 {
+                    w.clock += 100_000
+                    if between == "offline" { w.linked = [:] }
+                    if between == "clear" { w.linked["wsl/r1"] = [:] }
+                    if between == "T3 unreadable" { w.sql("ALTER TABLE \(table) RENAME TO hidden") }
+                    await w.scan([])
+                    if between == "T3 unreadable" { w.sql("ALTER TABLE hidden RENAME TO \(table)") }
+                    w.linked["wsl/r1"] = ["a1": start]
+                    await w.pass(240) { [] }
+                }
+                expect(w.sent.count == count, "days after \(answer), \(between) between: \(times(w, start))")
+                // A new approval is not affected, and the record goes a day after the assignment closed.
+                w.linked["wsl/r1"] = ["a1": start, "a2": w.clock]
+                await w.pass(15) { [] }
+                expect(w.sent.count == count + 1 && w.text(count).contains("1 approval open"), "a new approval after \(answer)")
+                w.finish("task-r1")
+                w.clock += 100_000
+                await w.scan([])
+                expect(w.saved.incidents.isEmpty, "the history forgets a closed assignment")
+            }
+        }
+
+        // The history of a version that did not watch linked machines stays readable.
+        w = World(); start = w.clock
+        w.assign("r1")
+        w.linked["wsl/r1"] = ["a1": w.clock]
+        try! Data(#"{"last":\#(w.clock - 15),"resumed":0,"incidents":{"a1|approval":{"stage":"lead","target":"lead","outcome":"uncertain","sent":\#(w.clock - 15),"since":\#(w.clock - 15),"seen":\#(w.clock - 15),"event":"","revision":"","attempts":1,"request":"r"}}}"#.utf8).write(to: w.state)
+        await w.scan([])
+        expect(times(w, start) == [0] && w.saved.incidents.count == 2, "history of an earlier version")
+
+        // The history cannot be saved, so nothing goes out until it can.
+        w = World()
+        w.assign("r1")
+        w.linked["wsl/r1"] = ["a1": w.clock]
+        await w.scan([])
+        try! FileManager.default.removeItem(at: w.state)
+        let folder = w.folder.path
+        let writable = { (yes: Bool) in try! FileManager.default.setAttributes([.posixPermissions: yes ? 0o700 : 0o500], ofItemAtPath: folder) }
+        writable(false)
+        try? await w.deliver()
+        writable(true)
+        expect(w.sent.count == 1, "no record, no message")
+
+        // Each kind of approval has its own room in the history.
+        for remote in [false, true] {
+            let w = World(), start = w.clock
+            w.assign("r1"); w.assign("r2")
+            w.linked = ["wsl/r1": ["a1": w.clock], "wsl/r2": [:]]
+            w.request("b1")
+            await w.scan([blocked(w)])
+            var state = w.saved
+            for number in 0..<Limit.incidents - 1 {
+                state.incidents[remote ? "remote:x:\(number)|approval" : "old-\(number)|repeat"] = Incident(stage: .lead, target: "other", outcome: "steered",
+                    sent: w.clock, since: w.clock, seen: w.clock, event: "", revision: "", attempts: 1, request: "r")
+            }
+            try! JSONEncoder().encode(state).write(to: w.state)
+            w.clock += 120
+            w.linked["wsl/r2"] = ["a2": w.clock]
+            w.request("b2", in: "w2")
+            await w.scan([blocked(w, age: 120), blocked(w, "w2")])
+            let text = w.text(1)
+            expect(times(w, start) == [0, 120] && text.contains("Worker w1:") && text.contains("Worker taskr1 "), "a full history repeats known approvals: \(text)")
+            expect(text.contains("Worker w2:") == remote && text.contains("Worker taskr2 ") != remote, "a full history, linked \(remote): \(text)")
+        }
+    }
+
+    /// Linked machines can be slow, absent or many. They cost little time, and nobody else's alert.
+    static func linkedLimits() async {
+        let clock = ContinuousClock()
+        // One machine never answers. Its lead still hears about its other workers, and another lead does not even wait.
+        var w = World()
+        w.remoteTime = .seconds(1)
+        w.thread("lead2"); w.thread("x1", under: "lead2", root: "lead2")
+        w.request("a1"); w.request("a2", in: "x1")
+        w.assign("r1"); w.assign("r2", on: "gone")
+        w.linked["wsl/r1"] = ["a3": w.clock]
+        w.silent = ["gone/r2"]
+        var sentAfter: [String: Duration] = [:]
+        let begin = clock.now
+        w.duringSend = { [unowned w] in sentAfter[w.sent.last!.thread] = clock.now - begin }
+        await w.scan([blocked(w), blocked(w, "x1", age: 0, ["parent": "lead2"])])
+        let took = clock.now - begin
+        expect(w.sent.count == 2 && took < .seconds(4), "a silent machine: \(w.sent.count) messages in \(took)")
+        expect(sentAfter["lead2"].map { $0 < .milliseconds(900) } == true, "a lead without linked workers does not wait: \(sentAfter)")
+        let text = w.sent.first { $0.thread == "lead" }?.text ?? ""
+        expect(text.contains("Worker w1:") && text.contains("Worker taskr1 ") && !text.contains("taskr2"), text)
+
+        // Most machines never answer. Every worker still gets its turn, and no sweep asks too many or too many at once.
+        w = World()
+        w.remoteTime = .milliseconds(150)
+        for number in 0..<40 {
+            w.assign("r\(number)", on: number % 4 == 0 ? "wsl" : "gone")
+            if number % 4 == 0 { w.linked["wsl/r\(number)"] = ["a\(number)": w.clock] } else { w.silent.insert("gone/r\(number)") }
+        }
+        var most = 0
+        for _ in 0..<14 {
+            let before = w.asked.count
+            w.clock += 1
+            await w.scan([])
+            most = max(most, w.asked.count - before)
+        }
+        expect(Set(w.asked).count == 40, "every worker is asked within 14 sweeps: \(Set(w.asked).count)")
+        expect(most <= Limit.remoteReads && w.mostAtOnce <= Limit.remoteLanes, "\(most) in one sweep, \(w.mostAtOnce) at once")
+        for number in stride(from: 0, to: 40, by: 4) {
+            expect(w.sent.filter { $0.text.contains("Worker taskr\(number) ") }.count == 1, "worker \(number) beside silent machines")
+        }
+        // Machines that answer: each sweep asks its limit, and no worker waits longer than three sweeps for its next turn.
+        w = World()
+        for number in 0..<30 { w.assign("r\(number)"); w.linked["wsl/r\(number)"] = [:] }
+        for _ in 0..<9 { w.clock += 15; await w.scan([]) }
+        for first in 0..<7 {
+            expect(Set(w.asked.dropFirst(first * Limit.remoteReads).prefix(3 * Limit.remoteReads)).count == 30, "turns from sweep \(first)")
+        }
+        expect(w.asked.count == 9 * Limit.remoteReads, "each sweep uses its limit: \(w.asked.count)")
+    }
+
     /// Every sequence of five steps, 60 s apart, against a model that knows only the requirements.
-    static func approvalSequences() async {
-        enum Step: String, CaseIterable { case wait, close, replace, busyLead, unconfirmed }
-        let steps = Step.allCases, length = 5, shards = 4
+    static func approvalSequences(linked: Bool = false) async {
+        enum Step: String { case wait, close, replace, busyLead, offline, unconfirmed }
+        let steps: [Step] = [.wait, .close, .replace, linked ? .offline : .busyLead, .unconfirmed], length = 5, shards = 4
         var total = 1
         for _ in 0..<length { total *= steps.count }
         let count = total
@@ -975,7 +1325,7 @@ struct SteeringTests {
                     open = false
                 }
                 if step == .replace { open = true; last = nil; confirmed = true }
-                let time = index * 60, due = open && confirmed && (last.map { time - $0 >= 120 } ?? true)
+                let time = index * 60, due = open && confirmed && step != .offline && (last.map { time - $0 >= 120 } ?? true)
                 if step == .unconfirmed, !due { return nil }  // The same as waiting: nothing goes out.
                 if due { expected.append(time); last = time; confirmed = step != .unconfirmed }
             }
@@ -986,12 +1336,20 @@ struct SteeringTests {
             w.sql("DELETE FROM orchestration_v2_projection_runtime_requests; DELETE FROM orchestration_v2_projection_turn_items WHERE type='approval_request'")
             w.clock += 1000
             let start = w.clock
-            var id = 1, opened = start
-            w.request("a1")
+            var id = 1, opened = start, isOpen = true
+            if linked { if number < shards { w.assign("r1") } } else { w.request("a1") }
             for step in path {
+                w.answer = step == .unconfirmed ? "uncertain" : "steered"
+                if linked {
+                    if step == .close || step == .replace { isOpen = step == .replace }
+                    if step == .replace { id += 1 }
+                    w.linked["wsl/r1"] = step == .offline ? nil : isOpen ? ["a\(id)": start] : [:]
+                    await w.scan([])
+                    w.clock += 60
+                    continue
+                }
                 if step == .close || step == .replace { w.close("a\(id)") }
                 if step == .replace { id += 1; opened = w.clock; w.request("a\(id)") }
-                w.answer = step == .unconfirmed ? "uncertain" : "steered"
                 var rows = [blocked(w, age: w.clock - opened, ["event": "e\(w.clock)"])]
                 if step == .busyLead { rows.append(w.row("duplicate", "w2")) }
                 await w.scan(rows)

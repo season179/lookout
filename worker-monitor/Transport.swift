@@ -18,6 +18,20 @@ struct SteeringTransport {
             .deliver(thread: thread, run: run, message: message, requestID: requestID)
     }
 
+    /// The open approvals of a worker on a linked machine, as item ID and start time, or nil when they are not known.
+    /// Only T3 on this Mac gets the request, and it asks the linked machine. Because Lookout is not a thread, the read
+    /// marks no result as delivered. `lead` is the thread here that assigned the worker, and `runs` its open assignments.
+    static func approvals(environment: String, thread: String, lead: String, runs: [String]) async -> [String: Int]? {
+        guard let origin = LocalT3.origin(), let login, login.origin == origin, let home = LocalT3.environment() else { return nil }
+        return await MCPClient(origin: origin, token: login.token)
+            .approvals(environment: environment, thread: thread, home: home, lead: lead, runs: runs)
+    }
+
+    /// Read from Keychain once for all workers of a sweep.
+    private static let login: (origin: String, token: String)? = LocalT3.origin().flatMap { origin in
+        LocalT3.token(for: origin).map { (origin, $0) }
+    }
+
     /// Opens T3's approval page in the browser and saves the login for this T3 address. T3 ends a login after 30 days.
     static func login() async throws {
         guard let origin = LocalT3.origin() else { throw LoginError("T3 Code is not running on this Mac.") }
@@ -44,6 +58,13 @@ enum LocalT3 {
               runtime["version"] as? Int == 1, let pid = runtime["pid"] as? Int32, pid > 1,
               let port = runtime["port"] as? UInt16, port > 0, listens(pid, on: port) else { return nil }
         return "http://127.0.0.1:\(port)"
+    }
+
+    /// The ID by which linked machines know this Mac.
+    static func environment(home: String? = ProcessInfo.processInfo.environment["HOME"]) -> String? {
+        guard let home, let data = FileManager.default.contents(atPath: home + "/.t3/userdata/environment-id") else { return nil }
+        let id = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return id.isEmpty ? nil : id
     }
 
     private static func listens(_ pid: Int32, on port: UInt16) -> Bool {
@@ -175,8 +196,25 @@ final class MCPClient {
         } catch {
             outcome = "unavailable" // Nothing was sent yet.
         }
-        if session != nil { _ = try? await exchange("DELETE", nil, timeout: 1) }
+        await close()
         return outcome
+    }
+
+    /// See `SteeringTransport.approvals`. `home` is the ID of this Mac.
+    func approvals(environment: String, thread: String, home: String, lead: String, runs: [String]) async -> [String: Int]? {
+        let found: [String: Int]?
+        do {
+            try await open()
+            found = try await openApprovals(environment, thread, home, lead, runs)
+        } catch { found = nil }
+        await close()
+        return found
+    }
+
+    /// Ends the session, also after the caller ran out of time.
+    private func close() async {
+        guard session != nil else { return }
+        await Task.detached { _ = try? await self.exchange("DELETE", nil, timeout: 1) }.value
     }
 
     /// Tool errors that T3 raises before it stores a message. Others, such as `orchestration_error`, can follow the store.
@@ -217,6 +255,73 @@ final class MCPClient {
         return ["completed", "waiting"].contains(status) && active is NSNull
             && runs.first?.status == "completed" && runs.first?.id == latest as? String
             && runs.allSatisfy { ["completed", "failed", "interrupted", "cancelled", "rolled_back"].contains($0.status) }
+    }
+
+    /// T3 0.1.18 gives an outside client the whole thread and its runs on every page, and about 45 items at most.
+    private func openApprovals(_ environment: String, _ thread: String, _ home: String, _ lead: String, _ runs: [String]) async throws -> [String: Int] {
+        var query: [String: Any] = ["environmentId": environment, "threadId": thread, "view": "activity", "limit": 1,
+                                    "maxCharsPerItem": 1, "runLimit": 50]
+        func read() async throws -> (page: [String: Any], waiting: Waiting?) {
+            let page = try await tool("t3_thread_read", query, timeout: 4)
+            return (page, try waiting(page, thread, home, lead, runs))
+        }
+        // Few workers wait for an approval. One small page rules out the others.
+        guard try await read().waiting != nil else { return [:] }
+        query["limit"] = 100
+        var found: [(id: String, start: Int)] = [], questions = 0, limit = 0, first: Waiting?, complete = false
+        for _ in 0..<6 where !complete {
+            let (page, waiting) = try await read()
+            guard let waiting else { return [:] }
+            first = first ?? waiting
+            guard waiting == first, let items = page["items"] as? [[String: Any]] else { throw Failure.invalidReply }
+            for item in items.reversed() { // Newest first.
+                guard let type = item["type"] as? String else { throw Failure.invalidReply }
+                guard ["approval_request", "user_input_request", "run_interrupt_request"].contains(type) else { continue }
+                guard let id = item["itemId"] as? String, let status = item["status"] as? String, let source = item["sourceThreadId"] as? String,
+                      let visibility = item["visibility"] as? String, let updated = item["updatedAt"] as? String,
+                      let start = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(updated) else { throw Failure.invalidReply }
+                // A thread also shows what it inherited from another one.
+                guard visibility == "local", source == thread, item["runId"] as? String == waiting.run else { continue }
+                if type == "run_interrupt_request" { return [:] }
+                guard ["pending", "running", "waiting"].contains(status) else { continue }
+                if type == "approval_request" { found.append((id, Int(start.timeIntervalSince1970))) } else { questions += 1 }
+            }
+            let earlier = page["earlierPosition"] as? Int
+            limit = max(0, waiting.requests - max(waiting.questions, questions))
+            complete = earlier == nil || found.count >= limit
+            query["beforePosition"] = earlier
+        }
+        // An item can outlive its request. T3's count then shows that not all of them are open, and the newest are.
+        // A count without an item can be another kind of request, but only if no item was left unread.
+        guard complete || !found.isEmpty else { throw Failure.invalidReply }
+        return Dictionary(found.prefix(limit).map { ($0.id, $0.start) }) { first, _ in first }
+    }
+
+    /// A worker's active run, all its open requests and the questions that T3 lists among them.
+    private struct Waiting: Equatable { let run: String, requests: Int, questions: Int }
+
+    /// Nil when no approval can be open. Throws when the page does not prove that `lead` assigned this worker, or when
+    /// its parts do not agree.
+    private func waiting(_ page: [String: Any], _ thread: String, _ home: String, _ lead: String, _ runs: [String]) throws -> Waiting? {
+        guard let state = page["thread"] as? [String: Any], state["threadId"] as? String == thread,
+              let owner = state["delegatedFrom"] as? [String: Any], owner["environmentId"] as? String == home, owner["threadId"] as? String == lead,
+              let archived = state["archived"] as? Bool, let requests = state["pendingRequestCount"] as? Int,
+              let questions = (state["pendingQuestionRequestIds"] ?? [String]()) as? [String],
+              let list = page["recentRuns"] as? [[String: Any]] else { throw Failure.invalidReply }
+        let history = try list.map { item in // Newest first, with queued runs.
+            guard let id = item["runId"] as? String, let status = item["status"] as? String else { throw Failure.invalidReply }
+            return (id: id, status: status)
+        }
+        guard !archived, requests > questions.count, let current = history.firstIndex(where: { $0.status != "queued" }),
+              ["preparing", "starting", "running", "waiting"].contains(history[current].status) else { return nil }
+        guard state["activeRunId"] as? String == history[current].id else { throw Failure.invalidReply }
+        // An assignment stays open while the worker continues in later runs, for example after background work.
+        // A follow-up whose run is still queued has nothing to approve.
+        guard runs.isEmpty || history[current...].contains(where: { runs.contains($0.id) }) else {
+            guard history.contains(where: { runs.contains($0.id) }) else { throw Failure.invalidReply }
+            return nil
+        }
+        return Waiting(run: history[current].id, requests: requests, questions: questions.count)
     }
 
     private func dispatch(thread: String, run: String?, message: String, requestID: String) async -> String {
