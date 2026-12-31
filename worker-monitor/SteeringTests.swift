@@ -27,7 +27,7 @@ final class World {
     /// Runs while a linked machine is asked, after T3's assignments were read.
     var duringAsk: () -> Void = {}
     var remoteTime = Duration.seconds(6)
-    private(set) var asked: [String] = [], mostAtOnce = 0
+    private(set) var asked: [String] = [], askedRuns: [String: [String]] = [:], mostAtOnce = 0
     private var asking = 0, watched = false
     private let lock = NSLock()
     private var db: OpaquePointer?, requests = 0
@@ -134,6 +134,16 @@ final class World {
             """)
     }
 
+    /// A run with its times, as T3 0.1.18 stores them. A run that never started, or did not end, has null there.
+    func turn(_ thread: String, _ ordinal: Int, _ status: String, started: Int? = nil, completed: Int? = nil) {
+        let times = [started, completed].map { $0.map { "'\(iso($0))'" } ?? "NULL" }
+        sql("""
+            DELETE FROM orchestration_v2_projection_runs WHERE run_id='\(thread)-r\(ordinal)';
+            INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status,payload_json) VALUES('\(thread)-r\(ordinal)','\(thread)',\(ordinal),'\(status)',
+              json_object('status','\(status)','startedAt',\(times[0]),'completedAt',\(times[1])));
+            """)
+    }
+
     /// T3 has the result of an assignment, or its lead cancelled it.
     func finish(_ task: String, _ status: String = "completed") {
         sql("""
@@ -146,6 +156,7 @@ final class World {
         let key = "\(worker.environment)/\(worker.thread)"
         let waits = lock.withLock {
             asked.append(key)
+            askedRuns[key] = worker.runs
             asking += 1
             mostAtOnce = max(mostAtOnce, asking)
             duringAsk()
@@ -227,6 +238,8 @@ struct SteeringTests {
             await linkedApprovals()
             await linkedRecovery()
             await linkedLimits()
+            await withdrawnTurns()
+            await unwatchedWorkers()
             await approvalSequences(linked: true)
             finish()
         }
@@ -243,6 +256,8 @@ struct SteeringTests {
         await linkedApprovals()
         await linkedRecovery()
         await linkedLimits()
+        await withdrawnTurns()
+        await unwatchedWorkers()
         await approvalSequences(linked: true)
         await pauses()
         await files()
@@ -1285,6 +1300,148 @@ struct SteeringTests {
             expect(Set(w.asked.dropFirst(first * Limit.remoteReads).prefix(3 * Limit.remoteReads)).count == 30, "turns from sweep \(first)")
         }
         expect(w.asked.count == 9 * Limit.remoteReads, "each sweep uses its limit: \(w.asked.count)")
+    }
+
+    /// T3 queues a turn for the lead when a worker asks a question, and cancels it when the question is answered first.
+    static func withdrawnTurns() async {
+        // The lead's first run, the turns after it, and how an alert reaches the lead. Nil means that it must not.
+        typealias Turn = (status: String, started: Int?, completed: Int?)
+        let withdrawn: Turn = ("cancelled", nil, -20)
+        let cases: [(note: String, run: Turn, later: [Turn], outcome: String?)] = [
+            ("a busy lead", ("running", -900, nil), [withdrawn], "steered"),
+            ("an idle lead", ("completed", -900, -10), [withdrawn], "notified"),
+            ("a run that ended in the same moment", ("completed", -900, -20), [withdrawn], "notified"),
+            ("two withdrawn turns", ("completed", -900, -10), [("cancelled", nil, -30), withdrawn], "notified"),
+            ("a turn that was cancelled after the run ended", ("completed", -900, -30), [withdrawn], nil),
+            ("a turn that started", ("completed", -900, -10), [("cancelled", -25, -20)], nil),
+            ("a turn that has no end", ("completed", -900, -10), [("cancelled", nil, nil)], nil),
+            ("a run that was stopped with its queue", ("interrupted", -900, -20), [withdrawn], nil),
+            ("a run that was cancelled", ("cancelled", -900, -10), [withdrawn], nil),
+            ("a run that failed", ("failed", -900, -10), [withdrawn], nil),
+            ("another queued turn", ("completed", -900, -10), [withdrawn, ("queued", nil, nil)], nil),
+            ("a newer run that was stopped", ("completed", -900, -10), [withdrawn, ("interrupted", -5, -1)], nil),
+        ]
+        for (note, run, later, outcome) in cases {
+            for linked in [true, false] {
+                let w = World()
+                w.answer = outcome ?? "steered"
+                for (index, turn) in ([run] + later).enumerated() { w.turn("lead", index + 1, turn.status, started: turn.started, completed: turn.completed) }
+                if linked { w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock] } else { w.request("a1") }
+                await w.scan(linked ? [] : [blocked(w)])
+                expect(w.sent.map(\.run) == (outcome.map { [$0 == "steered" ? "lead-r1" : nil] } ?? []), "\(note), linked \(linked): \(w.sent)")
+                // Only an alert looks past the turn. Other guidance stays held as before.
+                let other = World()
+                for (index, turn) in ([run] + later).enumerated() { other.turn("lead", index + 1, turn.status, started: turn.started, completed: turn.completed) }
+                await other.scan([other.row("duplicate")])
+                expect(other.sent.isEmpty, "\(note), other guidance: \(other.sent)")
+            }
+        }
+        // A lead that was interrupted stays so, also when T3 marks its run completed.
+        var w = World()
+        w.turn("lead", 1, "completed", started: -900, completed: -10); w.turn("lead", 2, "cancelled", completed: -20)
+        w.item("lead", "run_interrupt_request", "completed")
+        w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock]
+        await w.scan([])
+        expect(w.sent.isEmpty, "an interrupted lead: \(w.sent)")
+        for change in ["json_remove(payload_json,'$.startedAt')", "json_set(payload_json,'$.completedAt','x')"] {
+            let w = World()
+            w.turn("lead", 1, "completed", started: -900, completed: -10); w.turn("lead", 2, "cancelled", completed: -20)
+            w.sql("UPDATE orchestration_v2_projection_runs SET payload_json=\(change) WHERE run_id='lead-r2'")
+            w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock]
+            await w.scan([])
+            expect(w.sent.isEmpty, "unclear times, \(change): \(w.sent)")
+        }
+        // The same turn above a worker on this Mac hides neither its approval nor a real stop.
+        for (completed, alerts) in [(nil, 1), (-30, 0)] as [(Int?, Int)] {
+            w = World()
+            w.turn("w1", 1, completed == nil ? "waiting" : "completed", started: -900, completed: completed); w.turn("w1", 2, "cancelled", completed: -20)
+            w.request("a1")
+            await w.scan([blocked(w)])
+            expect(w.alerts.count == alerts && w.sent.count == alerts, "a worker's withdrawn turn: \(w.sent)")
+        }
+        w = World()
+        w.turn("w1", 1, "running", started: -900); w.turn("w1", 2, "cancelled", completed: -20)
+        await w.scan([w.row("overbuild")])
+        expect(w.sent.isEmpty && w.advice().hasSuffix("[Delivery: held, newer run]"), "other guidance for the worker: \(w.advice())")
+    }
+
+    /// Workers that no lead can hear about, and records that are damaged, cost nobody else an alert.
+    static func unwatchedWorkers() async {
+        let threads = "orchestration_v2_projection_threads", subagents = "orchestration_v2_projection_subagents"
+        let closings = [("archived", "UPDATE \(threads) SET archived_at='x' WHERE thread_id LIKE 'old%'", "UPDATE \(threads) SET archived_at=NULL"),
+                        ("deleted", "UPDATE \(threads) SET deleted_at='x' WHERE thread_id LIKE 'old%'", "UPDATE \(threads) SET deleted_at=NULL")]
+        for (note, close, reopen) in closings {
+            // More old workers than one sweep can ask about, on a machine that is off.
+            let w = World()
+            w.remoteTime = .milliseconds(150)
+            for number in 0..<20 {
+                w.thread("old\(number)")
+                w.assign("o\(number)", to: "old\(number)", on: "gone")
+                w.silent.insert("gone/o\(number)")
+            }
+            w.sql(close)
+            w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock]
+            await w.scan([])
+            expect(w.asked == ["wsl/r1"] && w.sent.map(\.thread) == ["lead"], "\(note) leads take no turns: \(w.asked) \(w.sent)")
+            w.sql(reopen)
+            await w.pass(30) { [] }
+            expect(w.asked.contains { $0.hasPrefix("gone/") }, "\(note), then open again")
+        }
+        // An alert that may have arrived stays the last one, however long its lead was closed.
+        for (note, close, reopen) in closings {
+            for answer in ["uncertain", "refused"] {
+                let w = World()
+                w.thread("old")
+                w.assign("r1", to: "old"); w.linked["wsl/r1"] = ["a1": w.clock]
+                w.answer = answer
+                await w.pass(600) { [] }
+                let count = w.sent.count, asked = w.asked.count
+                expect(count == (answer == "refused" ? 3 : 1), "\(answer): \(w.sent)")
+                w.answer = "steered"
+                w.sql(close)
+                for _ in 0..<3 { w.clock += 100_000; await w.scan([]) }
+                expect(w.asked.count == asked, "\(note): nobody is asked")
+                w.sql(reopen)
+                await w.pass(240) { [] }
+                expect(w.asked.count > asked && w.sent.count == count, "\(note) for days after \(answer): \(w.sent)")
+                w.linked["wsl/r1"] = ["a1": w.clock, "a2": w.clock]
+                await w.pass(15) { [] }
+                expect(w.sent.count == count + 1 && w.text(count).contains("1 approval open"), "\(note), then a new approval")
+            }
+        }
+        // A damaged run ID disables its own assignment only. An absent one is normal: T3 did not record the run yet.
+        for (value, usable) in [("7", false), ("json('true')", false), ("json('[\"r1\"]')", false), ("json('{\"id\":\"r1\"}')", false), ("''", false),
+                                ("NULL", true), (nil, true)] as [(String?, Bool)] {
+            let note = "run ID \(value ?? "absent")", w = World()
+            w.thread("lead2")
+            w.assign("r1"); w.assign("r2", to: "lead2")
+            w.linked = ["wsl/r1": ["a1": w.clock], "wsl/r2": ["a2": w.clock]]
+            let change = value.map { "json_set(payload_json,'$.remoteChild.runId',\($0))" } ?? "json_remove(payload_json,'$.remoteChild.runId')"
+            let damage = "UPDATE \(subagents) SET payload_json=\(change) WHERE subagent_id="
+            w.sql(damage + "'task-r1'")
+            await w.scan([])
+            expect(Set(w.sent.map(\.thread)) == (usable ? ["lead", "lead2"] : ["lead2"]), "\(note): \(w.sent)")
+            expect(w.askedRuns == (usable ? ["wsl/r1": [], "wsl/r2": ["r1"]] : ["wsl/r2": ["r1"]]), "\(note): \(w.askedRuns)")
+            // Beside a healthy assignment of the same worker, only the healthy one counts.
+            let both = World()
+            both.assign("r1"); both.assign("r1", run: "r2", task: "task-next", at: -10)
+            both.linked["wsl/r1"] = ["a1": both.clock]
+            both.sql(damage + "'task-next'")
+            await both.scan([])
+            expect(both.sent.count == 1 && both.text().contains("Worker \(usable ? "tasknext" : "taskr1") "), "\(note) beside a healthy one: \(both.text())")
+            expect(both.askedRuns == ["wsl/r1": usable ? [] : ["r1"]], "\(note) beside a healthy one: \(both.askedRuns)")
+        }
+        // Damage does not make Lookout forget an alert that may have arrived.
+        let w = World()
+        w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock]
+        w.answer = "uncertain"
+        await w.scan([])
+        w.sql("UPDATE \(subagents) SET payload_json=json_set(payload_json,'$.remoteChild.runId',7)")
+        w.clock += 100_000
+        await w.scan([])
+        w.sql("UPDATE \(subagents) SET payload_json=json_set(payload_json,'$.remoteChild.runId','r1')")
+        await w.pass(240) { [] }
+        expect(w.sent.count == 1, "damaged for a day: \(w.sent)")
     }
 
     /// Every sequence of five steps, 60 s apart, against a model that knows only the requirements.
