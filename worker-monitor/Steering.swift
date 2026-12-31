@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -153,7 +154,11 @@ enum Limit {
     static let sharedPause = 600
     static let attempts = 3
     static let keep = 86400
+    /// Workers on linked machines have as much room again, so neither kind can crowd out the other.
     static let incidents = 1000
+    /// Workers on linked machines that one sweep asks about, and how many at the same time.
+    static let remoteReads = 12
+    static let remoteLanes = 3
 }
 
 // MARK: - Report and saved state
@@ -205,10 +210,31 @@ struct Incident: Codable {
     var notSent: Bool { outcome == "unavailable" || outcome == "refused" }
 }
 
+/// When Lookout last asked a linked machine about a worker, and last got a usable answer. An older answer means that
+/// the worker's approvals are unknown now, not that they cleared.
+struct RemoteCheck: Codable {
+    var tried: Int
+    var read: Int?
+}
+
 struct State: Codable {
     var last = 0
     var resumed = 0
     var incidents: [String: Incident] = [:]
+    /// Absent in the history of a version that did not watch linked machines.
+    var remote: [String: RemoteCheck]?
+}
+
+/// A worker on a linked machine. T3 on this Mac keeps only its lead's open assignments, and no thread for it.
+struct RemoteWorker: Hashable {
+    let lead, environment, thread: String
+    /// The assignment that names the worker in a message. Its lead has the same ID.
+    let task: String
+    /// The runs that the open assignments started. Empty when T3 did not record one of them.
+    let runs: [String]
+    /// False when nobody can hear about the worker, because its lead is archived or deleted, or when T3's record of its
+    /// run is damaged. Lookout then does not ask about it, but still remembers which alerts it had.
+    let watched: Bool
 }
 
 // MARK: - Live T3 state
@@ -256,7 +282,7 @@ final class T3 {
     /// The run to steer, or nil to wake an idle lead. Throws the reason when no message may go out.
     func target(_ thread: String, for row: Row, _ rule: Rule) throws -> String? {
         guard let parent = try parent(of: row.id) else { throw Hold.closed }
-        guard parent == row.parent, let own = try latestRun(row.id, or: row.run), own.id == row.run else { throw Hold.newerRun }
+        guard parent == row.parent, let own = try latestRun(row.id, or: row.run, for: rule), own.id == row.run else { throw Hold.newerRun }
         if try stopped(row.id, own) { throw Hold.interrupted }
         let active = ["queued", "preparing", "starting", "running", "waiting"].contains(own.status)
         if rule.checks.contains(.endedRun) {
@@ -287,20 +313,64 @@ final class T3 {
 
         var goal = own
         if !parent.isEmpty {
-            // A cancelled assignment or a new user instruction vetoes even a worker-only nudge.
-            guard try self.parent(of: parent) != nil, let run = try latestRun(parent) else { throw Hold.closed }
-            if try stopped(parent, run) { throw Hold.interrupted }
-            guard try isOpenTask(parent, child: row.id, rule) else { throw Hold.taskClosed }
-            if try hasDirection(parent, after: evidence) { throw Hold.direction }
-            if let root = try root(of: row.id), root != parent, try hasDirection(root, after: evidence) { throw Hold.direction }
+            let run = try leadRun(parent, root: root(of: row.id), for: rule, after: evidence) { try isOpenTask(parent, child: row.id, rule) }
             if thread == parent { goal = run }
         }
+        return try reachable(thread, goal, canWake: thread != row.id)
+    }
+
+    /// The lead's run to steer for a worker on a linked machine, or nil to wake the lead. Its assignments must be the
+    /// same as when the machine was asked.
+    func target(of worker: RemoteWorker, after evidence: Int) throws -> String? {
+        let run = try leadRun(worker.lead, root: root(of: worker.lead), for: approvalRule, after: evidence) { try remoteWorkers().contains(worker) }
+        return try reachable(worker.lead, run, canWake: true)
+    }
+
+    /// The lead's latest run. A cancelled assignment or a new user instruction vetoes even a worker-only nudge.
+    private func leadRun(_ lead: String, root: String?, for rule: Rule, after evidence: Int, owns: () throws -> Bool) throws -> (id: String, status: String) {
+        guard try parent(of: lead) != nil, let run = try latestRun(lead, for: rule) else { throw Hold.closed }
+        if try stopped(lead, run) { throw Hold.interrupted }
+        guard try owns() else { throw Hold.taskClosed }
+        if try hasDirection(lead, after: evidence) { throw Hold.direction }
+        if let root, root != lead, try hasDirection(root, after: evidence) { throw Hold.direction }
+        return run
+    }
+
+    private func reachable(_ thread: String, _ run: (id: String, status: String), canWake: Bool) throws -> String? {
         // A message to a thread with an open request could be taken as the answer.
         if try hasRequest(thread) { throw Hold.request }
-        if goal.status == "running" { return goal.id }
+        if run.status == "running" { return run.id }
         // Wake a lead only if it finished its turn normally and has nothing queued.
-        guard thread != row.id, goal.status == "completed", try !hasQueuedRun(thread) else { throw Hold.notReady }
+        guard canWake, run.status == "completed", try !hasQueuedRun(thread) else { throw Hold.notReady }
         return nil
+    }
+
+    /// The workers with an open assignment on a linked machine. A follow-up to a worker is one more assignment.
+    /// A damaged run ID says nothing about its assignment, so that row does not count. One that is absent is normal.
+    func remoteWorkers() throws -> [RemoteWorker] {
+        let found = try value("""
+            SELECT json_group_array(json_array(thread_id,json_extract(payload_json,'$.remoteChild.environmentId'),
+              json_extract(payload_json,'$.remoteChild.threadId'),subagent_id,
+              CASE WHEN json_type(payload_json,'$.remoteChild.runId')='text' THEN json_extract(payload_json,'$.remoteChild.runId') END,
+              status,coalesce(started_at,updated_at),
+              CASE coalesce(json_type(payload_json,'$.remoteChild.runId'),'null') WHEN 'null' THEN 'usable'
+                WHEN 'text' THEN CASE WHEN json_extract(payload_json,'$.remoteChild.runId')<>'' THEN 'usable' END END,
+              (SELECT 'open' FROM orchestration_v2_projection_threads t
+                WHERE t.thread_id=s.thread_id AND t.archived_at IS NULL AND t.deleted_at IS NULL)))
+            FROM orchestration_v2_projection_subagents s
+            WHERE origin='app_owned' AND child_thread_id IS NULL AND status IN ('pending','running','waiting')
+              AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json,'$.result')='null'
+                AND json_type(payload_json,'$.remoteChild.environmentId')='text' AND json_type(payload_json,'$.remoteChild.threadId')='text' END
+            """)?[0] ?? "[]"
+        guard let tasks = try? JSONDecoder().decode([[String?]].self, from: Data(found.utf8)) else { throw Hold.unreadable }
+        return Dictionary(grouping: tasks) { $0[0...2].map { $0 ?? "" } }.map { worker, all in
+            let tasks = all.filter { $0[7] != nil }
+            // A queued follow-up is pending until its run starts, so an assignment that started names the worker first.
+                .sorted { ($0[5] == "pending" ? 0 : 1, $0[6] ?? "", $0[3] ?? "") < ($1[5] == "pending" ? 0 : 1, $1[6] ?? "", $1[3] ?? "") }
+            let runs = tasks.compactMap { $0[4] }
+            return RemoteWorker(lead: worker[0], environment: worker[1], thread: worker[2], task: tasks.last?[3] ?? "",
+                                runs: runs.count == tasks.count ? runs : [], watched: !tasks.isEmpty && all[0][8] != nil)
+        }
     }
 
     /// The lead's thread, "" for a top-level thread, or nil when the thread is archived, deleted or missing.
@@ -319,12 +389,22 @@ final class T3 {
             """, thread)?[0]
     }
 
-    /// Ignores queued runs, except the one under inspection.
-    private func latestRun(_ thread: String, or queued: String = "") throws -> (id: String, status: String)? {
+    /// Ignores queued runs, except the one under inspection. For an alert that is read during the sweep, it also looks past
+    /// a run that was cancelled in the queue while an earlier run went on, as T3 does for `latestRunId`. T3 cancels such a
+    /// run itself, for example when a worker's question was answered before its lead could read it. A run that was
+    /// cancelled after all earlier ones ended was the thread's last word, so it still counts as a stop.
+    private func latestRun(_ thread: String, or queued: String = "", for rule: Rule) throws -> (id: String, status: String)? {
         try value("""
-            SELECT run_id,status FROM orchestration_v2_projection_runs
-            WHERE thread_id=? AND (status<>'queued' OR run_id=?) ORDER BY ordinal DESC LIMIT 1
-            """, thread, queued).map { ($0[0], $0[1]) }
+            SELECT run_id,status FROM orchestration_v2_projection_runs r
+            WHERE thread_id=?1 AND (status<>'queued' OR run_id=?2)
+              AND NOT CASE WHEN ?3='live' AND status='cancelled' THEN json_type(payload_json,'$.startedAt') IS 'null'
+                AND json_extract(payload_json,'$.completedAt') IS NOT NULL
+                AND EXISTS(SELECT 1 FROM orchestration_v2_projection_runs e
+                  WHERE e.thread_id=r.thread_id AND e.ordinal<r.ordinal AND e.status<>'queued'
+                    AND (json_extract(e.payload_json,'$.completedAt') IS NULL
+                      OR julianday(json_extract(e.payload_json,'$.completedAt'))>=julianday(json_extract(r.payload_json,'$.completedAt')))) ELSE 0 END
+            ORDER BY ordinal DESC LIMIT 1
+            """, thread, queued, rule.live ? "live" : "").map { ($0[0], $0[1]) }
     }
 
     private func hasQueuedRun(_ thread: String) throws -> Bool {
@@ -473,11 +553,11 @@ func message(_ rule: Rule, to target: String, _ rows: [(row: Row, earlier: Incid
     return lines.joined(separator: "\n")
 }
 
-func approvalMessage(_ workers: [(row: Row, starts: [Int], told: Int?)], now: Int) -> String {
+func approvalMessage(_ workers: [(id: String, linked: Bool, starts: [Int], told: Int?)], now: Int) -> String {
     var lines = ["[Lookout]", approvalRule.what]
-    for (row, starts, told) in workers {
+    for (id, linked, starts, told) in workers {
         let count = starts.count == 1 ? "1 approval" : "\(starts.count) approvals"
-        var line = "- Worker \(shortID(row.id)): \(count) open for \(duration(now - (starts.min() ?? now)))."
+        var line = "- Worker \(shortID(id))\(linked ? " on a linked machine" : ""): \(count) open for \(duration(now - (starts.min() ?? now)))."
         if let told { line += " Lookout reported this \(duration(now - told)) ago." }
         lines.append(line)
     }
@@ -530,6 +610,10 @@ struct Steering {
     let now: () -> Int
     /// Thread, run, message and request ID. Returns the outcome.
     let send: (String, String?, String, String) async -> String
+    /// The worker's open approvals on its linked machine, as item ID and start time, or nil when they are not known.
+    let approvals: (RemoteWorker) async -> [String: Int]?
+    /// The most that linked machines can delay the messages to their own leads. Other approvals do not wait for them.
+    var remoteTime = Duration.seconds(6)
 
     private var latestFile: URL { folder.appending(path: "latest.json") }
     private var stateFile: URL { folder.appending(path: "steering.json") }
@@ -545,6 +629,16 @@ struct Steering {
         var open: [String] = []
         var hold: Hold?
     }
+
+    /// One worker's approvals that are due now, as history key and start time. A worker on this Mac has a report row.
+    private struct Due {
+        let index: Int?
+        let worker, event, revision: String
+        var starts: [String: Int]
+    }
+
+    /// What a linked machine said about a worker.
+    private struct RemoteAnswer { let worker: RemoteWorker, approvals: [String: Int]? }
 
     func deliver() async throws {
         let lock = open(folder.appending(path: "steering.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -568,15 +662,22 @@ struct Steering {
 
         var held: [Int: Hold] = [:]
         let t3 = try? T3(path: database)
+        let remote = try? t3?.remoteWorkers()
         state.incidents = state.incidents.filter { key, incident in
             if start - incident.seen <= Limit.keep { return true }
             // A long sleep must not repeat a message that a run gets only once.
             if key.hasSuffix("|background"), rows.contains(where: { $0.map { key == "\($0.run)|background" } ?? false }) { return true }
             guard isApproval(key) else { return false }
-            // A long sleep must not erase the record of an unconfirmed send.
+            // A long sleep must not erase the record of an unconfirmed send. For a linked machine, which may be offline
+            // now, the record stays for as long as the worker has an open assignment.
+            if isRemote(key) { return remote?.contains { key.hasPrefix(remoteKey($0)) } ?? true }
             return (try? t3?.isPending(String(key.dropLast("|approval".count)))) ?? true
         }
-        let (approvals, woken) = await deliverApprovals(rows, t3, &state)
+        if let remote {
+            let open = Set(remote.map(remoteKey))
+            state.remote = state.remote?.filter { open.contains($0.key) }
+        }
+        let (approvals, woken) = await deliverApprovals(rows, t3, remote?.filter(\.watched) ?? [], &state)
         // Approvals have their own messages. The general one is for a worker's question only, and counts from its start.
         var noQuestion: Set<Int> = []
         for (index, row) in rows.enumerated() {
@@ -620,14 +721,28 @@ struct Steering {
     /// Sends each lead one message about all approvals that are due now. Each approval keeps its own clock and history.
     /// Ordinary messages neither delay these nor wait for them, or a long approval could silence every other signal.
     /// Also returns the idle leads that it tried to wake. T3 may not show their new run yet.
-    private func deliverApprovals(_ rows: [Row?], _ t3: T3?, _ state: inout State) async -> (found: [Int: Approvals], woken: Set<String>) {
+    /// Linked machines are asked meanwhile. Only a lead with a worker there waits for them, so that it gets one message.
+    private func deliverApprovals(_ rows: [Row?], _ t3: T3?, _ remote: [RemoteWorker],
+                                  _ state: inout State) async -> (found: [Int: Approvals], woken: Set<String>) {
         var found: [Int: Approvals] = [:], woken: Set<String> = [], leads: [String] = []
         for case let row? in rows where !row.parent.isEmpty && !leads.contains(row.parent) { leads.append(row.parent) }
-        for lead in leads {
+        var checks = state.remote ?? [:]
+        let linked = Set(remote.map(\.lead)), past = checks, start = now()
+        async let asked = ask(remote, past)
+        var answers: [RemoteAnswer]?
+        for lead in leads.filter({ !linked.contains($0) }) + linked.sorted() {
+            if linked.contains(lead), answers == nil {
+                answers = await asked
+                for answer in answers ?? [] {
+                    let key = remoteKey(answer.worker)
+                    checks[key] = RemoteCheck(tried: start, read: answer.approvals == nil ? checks[key]?.read : start)
+                }
+                state.remote = checks
+            }
             let time = now(), workers = rows.indices.filter { rows[$0]?.parent == lead }
             var run: String?
-            var room = Limit.incidents - state.incidents.count
-            var ready: [(index: Int, row: Row, due: [String: Int])] = []
+            var room = room(in: state, remote: false), remoteRoom = self.room(in: state, remote: true)
+            var ready: [Due] = []
             do {
                 guard let t3 else { throw Hold.unreadable }
                 try t3.snapshot {
@@ -645,8 +760,21 @@ struct Steering {
                             for id in due.keys where state.incidents[approvalKey(id)] == nil {
                                 if room > 0 { room -= 1 } else { due[id] = nil; found[index]?.hold = .full }
                             }
-                            if !due.isEmpty { ready.append((index, row, due)) }
+                            guard !due.isEmpty else { continue }
+                            let starts = Dictionary(uniqueKeysWithValues: due.map { (approvalKey($0.key), $0.value) })
+                            ready.append(Due(index: index, worker: row.id, event: row.event, revision: row.revision, starts: starts))
                         } catch let reason as Hold { found[index, default: Approvals()].hold = reason }
+                    }
+                    for answer in answers ?? [] where answer.worker.lead == lead {
+                        let open = (answer.approvals ?? [:]).map { (approvalKey($0.key, of: answer.worker), $0.value) }
+                        var due = Dictionary(uniqueKeysWithValues: open).filter { isDue(state.incidents[$0.key], time) }
+                        guard !due.isEmpty, (0...Limit.scanAge).contains(now() - start) else { continue }
+                        do { run = try t3.target(of: answer.worker, after: start - 5) } catch { continue }
+                        for key in due.keys where state.incidents[key] == nil {
+                            if remoteRoom > 0 { remoteRoom -= 1 } else { due[key] = nil }
+                        }
+                        guard !due.isEmpty else { continue }
+                        ready.append(Due(index: nil, worker: answer.worker.task, event: "", revision: "", starts: due))
                     }
                 }
             } catch {
@@ -654,20 +782,47 @@ struct Steering {
                 continue
             }
             guard !ready.isEmpty else { continue }
-            let text = approvalMessage(ready.map { _, row, due in
-                let told = due.keys.compactMap { state.incidents[approvalKey($0)] }.filter(\.reached).map(\.sent).max()
-                return (row, Array(due.values), told)
+            let text = approvalMessage(ready.map { due in
+                let told = due.starts.keys.compactMap { state.incidents[$0] }.filter(\.reached).map(\.sent).max()
+                return (due.worker, due.index == nil, Array(due.starts.values), told)
             }, now: time)
-            let issues = ready.flatMap { _, row, due in
-                due.keys.map { (key: approvalKey($0), stage: Stage.lead, event: row.event, revision: row.revision) }
+            let issues = ready.flatMap { due in
+                due.starts.keys.map { (key: $0, stage: Stage.lead, event: due.event, revision: due.revision) }
             }
             if await transmit(text, to: lead, run: run, issues, time, &state) {
                 if run == nil { woken.insert(lead) }
             } else {
-                for (index, _, _) in ready { found[index]?.hold = .unreadable }
+                for case let index? in ready.map(\.index) { found[index]?.hold = .unreadable }
             }
         }
         return (found, woken)
+    }
+
+    /// Asks linked machines about their workers, within `remoteTime`. The workers that waited longest go first, so a
+    /// machine that does not answer cannot keep the others from their turn. A worker that got no turn has no answer.
+    private func ask(_ workers: [RemoteWorker], _ checks: [String: RemoteCheck]) async -> [RemoteAnswer] {
+        guard !workers.isEmpty else { return [] }
+        let order = workers.map { (tried: checks[remoteKey($0)]?.tried ?? 0, key: remoteKey($0), worker: $0) }
+            .sorted { ($0.tried, $0.key) < ($1.tried, $1.key) }
+        let limit = remoteTime, approvals = approvals
+        return await withTaskGroup(of: RemoteAnswer?.self) { group in
+            var waiting = order.prefix(Limit.remoteReads).makeIterator(), pending: [RemoteWorker] = [], answers: [RemoteAnswer] = []
+            func askNext() {
+                guard let worker = waiting.next()?.worker else { return }
+                pending.append(worker)
+                group.addTask { RemoteAnswer(worker: worker, approvals: await approvals(worker)) }
+            }
+            group.addTask { try? await Task.sleep(for: limit); return nil }
+            for _ in 0..<Limit.remoteLanes { askNext() }
+            while !pending.isEmpty, let answer = await group.next() {
+                guard let answer else { break }
+                pending.removeAll { $0 == answer.worker }
+                answers.append(answer)
+                askNext()
+            }
+            group.cancelAll()
+            return answers + pending.map { RemoteAnswer(worker: $0, approvals: nil) }
+        }
     }
 
     private func deliver(_ group: Group, _ rows: [Row?], _ t3: T3?, _ woken: Set<String>, _ state: inout State, _ held: inout [Int: Hold]) async {
@@ -679,7 +834,7 @@ struct Steering {
                 throw Hold.cooldown
             }
             guard !woken.contains(group.target) else { throw Hold.notReady }
-            var room = Limit.incidents - state.incidents.count
+            var room = room(in: state, remote: false)
             guard let t3 else { throw Hold.unreadable }
             try t3.snapshot {
                 for (index, stage) in group.rows {
@@ -741,6 +896,20 @@ struct Steering {
     /// T3 gives every request its own ID, so a new approval is never mistaken for an earlier one.
     private func approvalKey(_ request: String) -> String { "\(request)|approval" }
     private func isApproval(_ key: String) -> Bool { key.hasSuffix("|approval") }
+
+    /// Another machine can use the same IDs, so these keys cover the machine and the thread too. A follow-up to the
+    /// worker keeps them. They are hashes, so that nothing a linked machine sends enters the history.
+    private func remoteKey(_ worker: RemoteWorker) -> String { "remote:\(digest([worker.environment, worker.thread])):" }
+    private func approvalKey(_ item: String, of worker: RemoteWorker) -> String { "\(remoteKey(worker))\(digest([item]))|approval" }
+    private func isRemote(_ key: String) -> Bool { key.hasPrefix("remote:") && isApproval(key) }
+    private func digest(_ parts: [String]) -> String {
+        let text = parts.map { "\($0.utf8.count):\($0)" }.joined()
+        return SHA256.hash(data: Data(text.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func room(in state: State, remote: Bool) -> Int {
+        Limit.incidents - state.incidents.keys.count { isRemote($0) == remote }
+    }
 
     private func key(_ row: Row, _ rule: Rule) -> String { "\(row.run)|\(rule.family)" }
 
@@ -861,7 +1030,10 @@ struct LookoutSteer {
                     folder: URL(filePath: home).appending(path: ".local/state/t3-worker-monitor"),
                     database: home + "/.t3/userdata/statev2.sqlite",
                     now: { Int(Date().timeIntervalSince1970) },
-                    send: SteeringTransport.send
+                    send: SteeringTransport.send,
+                    approvals: { worker in
+                        await SteeringTransport.approvals(environment: worker.environment, thread: worker.thread, lead: worker.lead, runs: worker.runs)
+                    }
                 ).deliver()
             default:
                 FileHandle.standardError.write(Data("Usage: lookout-steer login | deliver\n".utf8))

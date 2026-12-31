@@ -68,7 +68,7 @@ Each sweep checks local facts even when a model decision is cached. It selects o
 | --- | --- |
 | Result ready with an outstanding command | The lead can read the result and check whether the command matters. |
 | No start after a minute, or a finished run left its assignment open | The lead checks the last result, account recovery, and any remaining work before replacing anyone. A recent provider limit is a clue only. |
-| A worker is waiting for approval | The lead hears on the first eligible sweep and every two minutes until the approval clears. |
+| A worker is waiting for approval, on this Mac or on a [linked machine](#workers-on-linked-machines) | The lead hears on the first eligible sweep and every two minutes until the approval clears. |
 | A worker's question has waited a minute, or a run asked for three approvals in ten minutes, even if resolved | The lead checks for a path that is already allowed. A thread with an open request cannot receive a message. |
 | Identical pending commands under one lead, overlapping assignments, or review outside scope | The lead checks ownership, the original request, and whether the issue also occurs on the base version. |
 | Extra work, drift, or enough evidence to answer | The worker checks the latest request and whether another step could change the answer. A concrete safety risk goes directly to the lead to explain. |
@@ -87,7 +87,28 @@ With `--steer`, Lookout tells the lead to deal with a worker's approval at once.
 
 Before each message, Lookout confirms in T3 that the same request is still open in the worker's current run. Approvals that are due together share one message. A new approval does not wait for other guidance or repeat an alert about an earlier one. Lookout stops when the request clears or the run ends. It also stops for that approval after an unconfirmed send or three failed sends in a row. It waits while the lead has an open request of its own or cannot take a message.
 
+T3 queues a turn for a busy lead when a worker asks a question, and cancels it if the question is answered first. An alert looks past such a turn as long as an earlier run outlived it. A stopped lead still gets nothing, and other guidance still treats any cancelled turn as a stop.
+
 An approval in a top-level thread stays with you. A worker's question still gets one message to its lead after a minute. The message names the worker and the waiting time, never the command.
+
+### Workers on linked machines
+
+A lead on this Mac can delegate work to a machine that you linked in T3, such as WSL on a Windows PC. T3 on the Mac stores only the open assignment, so the scan and `latest.json` never show these workers. With `--steer`, each sweep also finds those assignments and asks T3 for the worker's open approvals. The lead gets the same message and reminders, even if it is idle and no worker runs on the Mac. Nothing changes without `--steer`.
+
+- **What it reads:** Lookout uses its saved T3 login and talks only to T3 on this Mac, which forwards the read. The read marks no result as delivered. Lookout sends messages only to the lead on this Mac.
+- **What counts:** T3 must show an open approval in the worker's active run, and must name this lead as the one that delegated it. T3 must also count more open requests than open questions. Lookout asks for the exact list of open questions before it looks for the approval and again after it. If the list changed or cannot be read, nothing goes out in that sweep. T3 itself passes a linked worker's questions to the lead, so Lookout does not repeat them.
+- **What T3 does not show:** T3 gives no list of open approvals and does not link one to its request. An approval can stay marked as open in a run after it was dealt with. If more look open than T3 counts, Lookout reports the newest, so the waiting time can be that of another approval. If the only open approval belongs to an earlier run and an old one is still marked in the active run, the alert names the right worker but the wrong wait.
+- **Before each message:** Lookout checks on this Mac that the assignment is still open and that the lead can take a message. The approval itself can be a few seconds old by then.
+- **Slow or offline machines:** One sweep asks about 12 workers at most, three at a time, for about six seconds. Workers that waited longest go first. Workers of an archived or deleted lead take no turn, and neither does an assignment with a damaged run ID. A lead without linked workers does not wait. An unreadable machine sends nothing and clears nothing, and Lookout asks again in a later sweep.
+- **Repeats:** An unconfirmed send or three failed sends end the reminders for that approval while the assignment is open, including after a restart, days offline, or days with the lead archived.
+
+To see when Lookout last asked about each linked worker (`tried`) and last got an answer (`read`):
+
+```sh
+jq .remote ~/.local/state/t3-worker-monitor/steering.json
+```
+
+The names there are hashes. If `read` is missing or stays behind `tried`, check the link in T3 and the login. This part was checked with T3 Code 0.1.18 on the Mac. An older T3 on the linked machine may not report who delegated the work or list the open questions, and Lookout then sends nothing.
 
 ## Choose a decision model
 

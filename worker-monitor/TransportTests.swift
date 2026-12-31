@@ -106,6 +106,43 @@ private func threadPage(idle: Bool, runs: [(String, String)]? = nil, _ changes: 
             "items": [Any](), "nextPosition": NSNull(), "hasMore": false]
 }
 
+/// The result of `t3_thread_read` for a worker on a linked machine, in the shape that T3 0.1.18 gives an outside client.
+/// By default t2 runs r1 for the lead "lead" on "mac", and waits for one approval. Titles and text are canaries.
+private func workerPage(_ items: [[String: Any]], requests: Int = 1, questions: [String]? = nil, runs: [(String, String)] = [("r1", "waiting")],
+                        active: String? = "r1", earlier: Int? = nil, _ changes: [String: Any?] = [:]) -> [String: Any] {
+    var thread: [String: Any] = [
+        "threadId": "t2", "title": "CANARY", "status": "waiting", "latestRunId": runs.first?.0 ?? NSNull(), "activeRunId": active ?? NSNull(),
+        "parentThreadId": NSNull(), "delegatedFrom": ["environmentId": "mac", "threadId": "lead", "title": "CANARY"],
+        "pendingRequestCount": requests, "archived": false, "settled": false, "snoozed": false,
+    ]
+    if let questions { thread["pendingQuestionRequestIds"] = questions }
+    for (name, value) in changes { thread[name] = value }
+    var page: [String: Any] = ["thread": thread, "recentRuns": runs.enumerated().map { ["runId": $1.0, "ordinal": 9 - $0, "status": $1.1] as [String: Any] },
+                               "items": items, "nextPosition": NSNull(), "hasMore": false]
+    if let earlier { page["earlierPosition"] = earlier }
+    return page
+}
+/// The page with T3's own run fields. Times are seconds after 07:17. A nil time is null, as in a run that did not start or end.
+private func timed(_ page: [String: Any], latest: String, _ runs: [(id: String, status: String, started: Int?, completed: Int?)]) -> [String: Any] {
+    func stamp(_ second: Int?) -> Any { second.map { "2026-12-31T07:17:\($0 < 10 ? "0" : "")\($0).378Z" } ?? NSNull() }
+    var page = page, thread = page["thread"] as! [String: Any]
+    thread["latestRunId"] = latest
+    page["thread"] = thread
+    page["recentRuns"] = runs.enumerated().map { ["runId": $1.id, "ordinal": 9 - $0, "status": $1.status, "requestedAt": stamp(0),
+                                                  "startedAt": stamp($1.started), "completedAt": stamp($1.completed)] as [String: Any] }
+    return page
+}
+private func item(_ id: String, _ type: String = "approval_request", _ status: String = "waiting", run: String = "r1", at second: Int = 0,
+                  _ changes: [String: Any?] = [:]) -> [String: Any] {
+    var item: [String: Any] = [
+        "position": 1, "visibility": "local", "sourceThreadId": "t2", "itemId": id, "runId": run, "messageId": NSNull(), "createdBy": NSNull(),
+        "type": type, "status": status, "title": "CANARY", "text": "C", "textTruncated": true, "nextTextOffset": 1,
+        "updatedAt": "2026-12-31T07:17:\(second < 10 ? "0" : "")\(second).060Z",
+    ]
+    for (name, value) in changes { item[name] = value }
+    return item
+}
+
 /// A T3 with the thread of `threadPage`. `change` replaces the reply of a step.
 private func fakeT3(idle: Bool = false, _ change: @escaping (String, Request) -> Reply?? = { _, _ in nil }) -> Server {
     Server { request in
@@ -237,6 +274,37 @@ struct TransportTests {
         await checkRead("newer running run", idle: false, threadPage(idle: false, runs: [("r2", "running"), ("r1", "running")]), "refused")
         await checkRead("ended run", idle: false, threadPage(idle: false, runs: [("r1", "completed")]), "refused")
 
+        // T3 cancels a queued turn itself, for example when a worker's question was answered first. An idle lead can still
+        // hear if its earlier run outlived that turn and T3 agrees which run is the latest. Any other cancelled run is a stop.
+        for status in statuses {
+            for (started, ends) in [(nil, 20), (15, 20), (nil, nil)] as [(Int?, Int?)] {
+                for older in statuses {
+                    for end in [19, 20, 21, nil] as [Int?] {
+                        for latest in ["r1", "r2"] {
+                            let page = timed(threadPage(idle: true), latest: latest, [("r2", status, started, ends), ("r1", older, 1, end), ("r0", "completed", 0, 1)])
+                            let withdrawn = status == "cancelled" && started == nil && ends == 20 && older != "queued" && end != 19
+                            let ready = withdrawn ? latest == "r1" && older == "completed" : latest == "r2" && status == "completed" && ended.contains(older)
+                            await checkRead("\(status) \(started ?? -1)-\(ends ?? -1) after \(older) until \(end ?? -1), latest \(latest)", idle: true, page, ready ? "notified" : "refused")
+                        }
+                    }
+                }
+            }
+        }
+        let withdrawnTwice = [("r3", "cancelled", nil, 12), ("r2", "cancelled", nil, 11), ("r1", "completed", 1, 30)] as [(String, String, Int?, Int?)]
+        await checkRead("two withdrawn turns", idle: true, timed(threadPage(idle: true), latest: "r1", withdrawnTwice), "notified")
+        await checkRead("a queued turn before a withdrawn one", idle: true, timed(threadPage(idle: true), latest: "r1",
+            [("r3", "cancelled", nil, 12), ("r2", "queued", nil, nil), ("r1", "completed", 1, 30)]), "refused")
+        await checkRead("a withdrawn turn", idle: false, timed(threadPage(idle: false), latest: "r1", [("r2", "cancelled", nil, 12), ("r1", "running", 1, nil)]), "steered")
+        for name in ["startedAt", "completedAt"] {
+            for wrong in [nil, "x"] as [Any?] {
+                var page = timed(threadPage(idle: true), latest: "r1", [("r2", "cancelled", nil, 12), ("r1", "completed", 1, 30)])
+                var runs = page["recentRuns"] as! [[String: Any]]
+                runs[0][name] = wrong
+                page["recentRuns"] = runs
+                await checkRead("a cancelled turn, \(name) \(wrong ?? "missing")", idle: true, page, "refused")
+            }
+        }
+
         // Rejections before the send. Nothing may reach the send tool.
         let early: [(String, String, (String, Request) -> Reply??)] = [
             ("no access", "refused", on("t3_thread_read") { content($0, ["code": "capability_denied", "message": ""], isError: true) }),
@@ -300,6 +368,173 @@ struct TransportTests {
         let stopped = await MCPClient(origin: other.origin, token: "tok").deliver(thread: "t1", run: "r1", message: "x", requestID: "q1")
         check("stopped server", stopped == "unavailable", stopped)
 
+        // The approvals of a worker on a linked machine. `pages` answers each read in turn, and then its last page repeats.
+        // `questions` does the same for the exact list of open questions.
+        let noon = 1_798_701_420 // 2026-12-31T07:17:00Z
+        func approvals(_ pages: [[String: Any]], questions: [[String]] = [[]], runs: [String] = ["r1"], lead: String = "lead", home: String = "mac",
+                       _ change: @escaping (String, Request) -> Reply?? = { _, _ in nil }) async -> ([String: Int]?, [String], [Request]) {
+            final class Reads: @unchecked Sendable { var count = 0, lists = 0; let lock = NSLock() }
+            let reads = Reads()
+            let server = fakeT3 { name, request in
+                if let changed = change(name, request) { return changed }
+                if name == "t3_pending_request" {
+                    let index = reads.lock.withLock { reads.lists += 1; return reads.lists - 1 }
+                    return content(request, ["requestIds": questions[min(index, questions.count - 1)]])
+                }
+                guard name == "t3_thread_read" else { return nil }
+                let index = reads.lock.withLock { reads.count += 1; return reads.count - 1 }
+                return content(request, pages[min(index, pages.count - 1)])
+            }
+            defer { server.stop() }
+            let found = await MCPClient(origin: server.origin, token: "tok").approvals(environment: "wsl", thread: "t2", home: home, lead: lead, runs: runs)
+            return (found, server.requests.map(step), server.requests)
+        }
+        func checkApprovals(_ label: String, _ pages: [[String: Any]], questions: [[String]] = [[]], runs: [String] = ["r1"], _ expected: [String: Int]?) async {
+            let (found, steps, _) = await approvals(pages, questions: questions, runs: runs)
+            check("linked: \(label)", found == expected && steps.allSatisfy { $0 != "t3_thread_send" }, "\(String(describing: found)) \(steps)")
+        }
+        let one = workerPage([item("a1", at: 5)])
+        let (open, readSteps, reads) = await approvals([one])
+        check("linked approval", open == ["a1": noon + 5], open ?? [:])
+        check("linked steps", readSteps == ["initialize", "notifications/initialized", "t3_thread_read", "t3_pending_request", "t3_thread_read", "t3_pending_request", "DELETE"], readSteps)
+        check("linked login", reads.allSatisfy { $0.path == "/mcp" && $0.headers["authorization"] == "Bearer tok" })
+        for request in reads where step(request) == "t3_pending_request" {
+            check("linked questions are only listed", arguments(request) as? [String: String] == ["action": "list", "environmentId": "wsl", "threadId": "t2"], arguments(request))
+        }
+        for (request, limit) in zip(reads.filter { step($0) == "t3_thread_read" }, [1, 100]) {
+            let read = arguments(request)
+            check("linked arguments", NSDictionary(dictionary: read) == ["environmentId": "wsl", "threadId": "t2", "view": "activity", "limit": limit,
+                                                                         "maxCharsPerItem": 1, "runLimit": 50], read)
+        }
+        let (idle, idleSteps, _) = await approvals([workerPage([item("a1", "approval_request", "completed")], requests: 0)])
+        check("nothing pending takes one read", idle == [:] && idleSteps.filter { $0 == "t3_thread_read" }.count == 1, idleSteps)
+
+        // A count alone proves no approval, and neither does an item alone.
+        await checkApprovals("an open item without a request", [workerPage([item("a1")], requests: 0)], [:])
+        await checkApprovals("a request without an item", [workerPage([item("c1", "command_execution", "running")])], [:])
+        await checkApprovals("only a question", [workerPage([item("q1", "user_input_request")], questions: ["q"])], [:])
+        await checkApprovals("a question that does not stop the worker", [workerPage([item("q1", "user_input_request")])], questions: [["q"]], [:])
+        await checkApprovals("another kind of request", [workerPage([item("s1", "secret_request"), item("l1", "link_request")], requests: 2)], [:])
+        await checkApprovals("a question beside an approval", [workerPage([item("a1"), item("q1", "user_input_request")], requests: 2, questions: ["q"])], questions: [["q"]], ["a1": noon])
+        // An item proves nothing by itself: old questions hide no approval, and an old approval is not a question's request.
+        let oldQuestion = item("q0", "user_input_request"), oldApproval = item("a0"), question = item("q1", "user_input_request")
+        await checkApprovals("an old question and a newer approval", [workerPage([oldQuestion, item("a1", at: 3)])], ["a1": noon + 3])
+        for listed in [["q"], nil] {
+            await checkApprovals("an old question, an open one and an approval, listed \(listed ?? [])",
+                                 [workerPage([oldQuestion, question, item("a1", at: 3)], requests: 2, questions: listed)], questions: [["q"]], ["a1": noon + 3])
+        }
+        await checkApprovals("an old approval and a question on an older page",
+                             [workerPage([oldApproval], earlier: 9), workerPage([oldApproval], earlier: 9), workerPage([question])], questions: [["q"]], [:])
+        await checkApprovals("an old approval, an open one and a question", [workerPage([oldApproval, question, item("a1", at: 3)], requests: 2)], questions: [["q"]], ["a1": noon + 3])
+        await checkApprovals("more questions than requests", [workerPage([oldApproval])], questions: [["q", "p"]], [:])
+        let (asking, askingSteps, _) = await approvals([workerPage([oldApproval])], questions: [["q"]])
+        check("only questions take no more pages", asking == [:] && askingSteps.filter { $0 == "t3_thread_read" }.count == 1, askingSteps)
+        // An approval cleared and a question opened between the reads, so the count is the same.
+        await checkApprovals("a question replaced the approval", [one], questions: [[], ["q"]], nil)
+        await checkApprovals("the questions changed", [workerPage([item("a1")], requests: 2)], questions: [["q"], ["p"]], nil)
+        await checkApprovals("another request came between the reads", [one, workerPage([item("a1"), question], requests: 2)], nil)
+        await checkApprovals("two approvals", [workerPage([item("a1", at: 1), item("a2", at: 2)], requests: 2)], ["a1": noon + 1, "a2": noon + 2])
+        await checkApprovals("an item that outlived its request", [workerPage([item("a1"), item("a2")])], ["a2": noon])
+        for status in ["pending", "running", "waiting", "completed", "cancelled", "failed", "interrupted", "new"] {
+            await checkApprovals("item \(status)", [workerPage([item("a1", "approval_request", status)])], ["pending", "running", "waiting"].contains(status) ? ["a1": noon] : [:])
+        }
+        for (label, changes) in [("inherited", ["visibility": "inherited"]), ("synthetic", ["visibility": "synthetic"]), ("another thread's", ["sourceThreadId": "t9"]),
+                                 ("an earlier run's", ["runId": "r0"]), ("no run's", ["runId": NSNull()])] as [(String, [String: Any?])] {
+            await checkApprovals("\(label) approval", [workerPage([item("a1", "approval_request", "waiting", changes)])], [:])
+        }
+        await checkApprovals("a stopped run", [workerPage([item("a1"), item("i1", "run_interrupt_request", "completed")])], [:])
+        await checkApprovals("an earlier stop", [workerPage([item("i1", "run_interrupt_request", "completed", run: "r0"), item("a1")])], ["a1": noon])
+
+        // The active run must belong to an open assignment: its own run, or a later one of the same worker.
+        for status in statuses {
+            let active = ["preparing", "starting", "running", "waiting"].contains(status)
+            await checkApprovals("run \(status)", [workerPage([item("a1")], runs: [("r1", status)])], active ? ["a1": noon] : [:])
+        }
+        let later = workerPage([item("a1", run: "r2")], runs: [("r3", "queued"), ("r2", "waiting"), ("r1", "completed")], active: "r2")
+        // A turn that was cancelled in the queue leaves the run below it active. One that was cancelled later is a stop.
+        func withdrawn(_ runs: [(id: String, status: String, started: Int?, completed: Int?)], active: String?) -> [String: Any] {
+            timed(workerPage([item("a1")], active: active), latest: active ?? "r2", runs)
+        }
+        let working = ("r1", "waiting", 1, nil) as (String, String, Int?, Int?)
+        await checkApprovals("a withdrawn turn above the run", [withdrawn([("r2", "cancelled", nil, 9), working], active: "r1")], ["a1": noon])
+        await checkApprovals("withdrawn and queued turns above the run", [withdrawn([("r4", "queued", nil, nil), ("r3", "cancelled", nil, 9), ("r2", "cancelled", nil, 8), working], active: "r1")], ["a1": noon])
+        await checkApprovals("only a withdrawn follow-up is open", [withdrawn([("r2", "cancelled", nil, 9), working], active: "r1")], runs: ["r2"], [:])
+        await checkApprovals("a turn that started and was cancelled", [withdrawn([("r2", "cancelled", 5, 9), working], active: "r1")], [:])
+        await checkApprovals("a turn cancelled after the run ended", [withdrawn([("r2", "cancelled", nil, 9), ("r1", "completed", 1, 8)], active: nil)], [:])
+        await checkApprovals("a withdrawn turn and an ended run", [withdrawn([("r2", "cancelled", nil, 9), ("r1", "interrupted", 1, 9)], active: nil)], [:])
+        await checkApprovals("a later run of the assignment", [later], ["a1": noon])
+        await checkApprovals("a follow-up that started", [later], runs: ["r1", "r2"], ["a1": noon])
+        await checkApprovals("a follow-up that is still queued", [later], runs: ["r3"], [:])
+        await checkApprovals("an assignment without a run", [later], runs: [], ["a1": noon])
+        await checkApprovals("an unknown run", [later], runs: ["r9"], nil)
+        await checkApprovals("another active run", [workerPage([item("a1")], active: "r9")], nil)
+        await checkApprovals("no active run", [workerPage([item("a1")], active: nil)], nil)
+        await checkApprovals("no runs", [workerPage([item("a1")], runs: [])], [:])
+        await checkApprovals("an archived worker", [workerPage([item("a1")], ["archived": true])], [:])
+
+        // Whatever is missing or wrong leaves the approvals unknown. That is not the same as none.
+        for name in ["threadId", "delegatedFrom", "archived", "pendingRequestCount", "activeRunId"] {
+            await checkApprovals("without \(name)", [workerPage([item("a1")], [name: nil])], nil)
+            await checkApprovals("wrong \(name)", [workerPage([item("a1")], [name: ["x"]])], nil)
+        }
+        await checkApprovals("wrong questions", [workerPage([item("a1")], ["pendingQuestionRequestIds": 1])], nil)
+        for name in ["thread", "recentRuns", "items"] {
+            for wrong in [nil, "x"] as [Any?] {
+                var page = one
+                page[name] = wrong
+                await checkApprovals("page \(name) \(wrong ?? "missing")", [page], nil)
+            }
+        }
+        for name in ["itemId", "type", "status", "visibility", "sourceThreadId", "updatedAt"] {
+            await checkApprovals("item without \(name)", [workerPage([item("a1", "approval_request", "waiting", [name: nil])])], nil)
+        }
+        await checkApprovals("item with a damaged time", [workerPage([item("a1", "approval_request", "waiting", ["updatedAt": "x"])])], nil)
+        for (label, lead, home) in [("another lead", "lead9", "mac"), ("another Mac", "lead", "mac9")] {
+            let (found, _, _) = await approvals([one], lead: lead, home: home)
+            check("linked: \(label)", found == nil, found ?? [:])
+        }
+        let broken: [(String, (String, Request) -> Reply??)] = [
+            ("machine offline", on("t3_thread_read") { content($0, ["code": "orchestration_error", "message": ""], isError: true) }),
+            ("thread missing", on("t3_thread_read") { content($0, ["code": "thread_not_found", "message": ""], isError: true) }),
+            ("no access", on("t3_thread_read") { content($0, ["code": "capability_denied", "message": ""], isError: true) }),
+            ("page marked as error", on("t3_thread_read") { content($0, one, isError: true) }),
+            ("no list of questions", on("t3_pending_request") { content($0, ["code": "invalid_request", "message": ""], isError: true) }),
+            ("a T3 without the list", on("t3_pending_request") { .json(["jsonrpc": "2.0", "id": object($0.body)["id"]!, "error": ["code": -32602, "message": ""]]) }),
+            ("an empty list reply", on("t3_pending_request") { content($0, [:]) }), ("a damaged list", on("t3_pending_request") { content($0, ["requestIds": [1]]) }),
+            ("a dropped list", on("t3_pending_request") { _ in nil }),
+            ("expired login", on("initialize") { _ in Reply(status: 401) }), ("dropped", on("t3_thread_read") { _ in nil }),
+        ]
+        for (label, change) in broken {
+            let (found, _, _) = await approvals([one], change)
+            check("linked: \(label)", found == nil, found ?? [:])
+        }
+
+        // Older pages, up to six. Each one must describe the same worker in the same state.
+        let work = item("c1", "command_execution", "running")
+        for depth in 1...7 {
+            let small = workerPage([work], earlier: 900)
+            let pages = [small] + (1..<depth).map { workerPage([work], earlier: 900 - $0) } + [workerPage([item("a1"), work], earlier: 1)]
+            let (found, steps, sent) = await approvals(pages)
+            check("approval on page \(depth)", found == (depth <= 6 ? ["a1": noon] : nil), "\(String(describing: found)) \(steps)")
+            check("page positions \(depth)", sent.filter { step($0) == "t3_thread_read" }.map { arguments($0)["beforePosition"] as? Int }
+                  == [nil, nil] + (1..<min(depth, 6)).map { 900 - $0 }, steps)
+        }
+        await checkApprovals("the last page has none", [workerPage([work], earlier: 9), workerPage([work], earlier: 8), workerPage([work])], [:])
+        await checkApprovals("one of two found in time", [workerPage([item("a1")], requests: 2, earlier: 9)], ["a1": noon])
+        await checkApprovals("the run changed between pages", [workerPage([work], earlier: 9), workerPage([work], earlier: 8),
+            workerPage([item("a1", run: "r2")], runs: [("r2", "waiting"), ("r1", "completed")], active: "r2")], nil)
+        await checkApprovals("the approval cleared between pages", [workerPage([work], earlier: 9), workerPage([work], earlier: 8), workerPage([work], requests: 0)], [:])
+
+        // The caller ran out of time. The read ends at once and still closes its session.
+        let slow = fakeT3 { name, _ in name == "t3_thread_read" ? .some(Reply(headers: ["Content-Type": "text/event-stream"], hold: 5)) : nil }
+        let began = Date()
+        let reading = Task { await MCPClient(origin: slow.origin, token: "tok").approvals(environment: "wsl", thread: "t2", home: "mac", lead: "lead", runs: ["r1"]) }
+        try await Task.sleep(for: .milliseconds(300))
+        reading.cancel()
+        let cut = await reading.value
+        check("linked: out of time", cut == nil && Date().timeIntervalSince(began) < 2 && slow.requests.map(step).last == "DELETE", slow.requests.map(step))
+        slow.stop()
+
         // Discovery trusts only the recorded process on the recorded port.
         let files = FileManager.default, home = files.temporaryDirectory.appendingPathComponent("transport-\(UUID().uuidString)")
         try files.createDirectory(at: home.appendingPathComponent(".t3/userdata"), withIntermediateDirectories: true)
@@ -317,6 +552,11 @@ struct TransportTests {
             check("untrusted runtime \(bad)", try origin(bad) == nil)
         }
         check("no T3", LocalT3.origin(home: home.path + "/none") == nil)
+        for (text, id) in [("mac-1\n", "mac-1"), (" \n", nil)] as [(String, String?)] {
+            try Data(text.utf8).write(to: home.appendingPathComponent(".t3/userdata/environment-id"))
+            check("this Mac's ID", LocalT3.environment(home: home.path) == id)
+        }
+        check("no ID", LocalT3.environment(home: home.path + "/none") == nil)
 
         // Keychain, in a temporary file.
         let keychain = home.appendingPathComponent("test.keychain-db").path
