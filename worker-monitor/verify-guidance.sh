@@ -1,12 +1,12 @@
 #!/bin/bash
 # Synthetic tests of guidance signals through the monitor command.
-# Usage: ./verify-guidance.sh [--only rules|background|judged|cache|repeated] [/absolute/path/to/monitor]
+# Usage: ./verify-guidance.sh [--only rules|background|leads|judged|cache|repeated] [/absolute/path/to/monitor]
 # Needs only macOS bash 3.2 and sqlite3 (3.38+). Reads no real sessions and calls no real model.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 only=all
 if [ "${1:-}" = --only ]; then only=${2:-}; shift 2 || exit 2; fi
-case $only in all|rules|background|judged|cache|repeated) ;; *) echo 'use --only rules, background, judged, cache or repeated' >&2; exit 2 ;; esac
+case $only in all|rules|background|leads|judged|cache|repeated) ;; *) echo 'use --only rules, background, leads, judged, cache or repeated' >&2; exit 2 ;; esac
 bin=${1:-$here/monitor}
 [ -x "$bin" ] || { echo "not executable: $bin" >&2; exit 2; }
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/worker-guidance.XXXXXX") || exit 2
@@ -403,6 +403,127 @@ scan 'replay ignores the list' --at "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
 parked gone ''; parked overdue background_slow
 }
 
+# left ID TEXT [STATUS]: a lead whose turn ended at 06:20, with a command still open that started at 06:19:20.
+left() {
+  thread "$1" '' 06:00:00 "project-$1"; run "$1" 1 06:00:00 06:00:01 06:20:00 "${3:-completed}"
+  cmd "$1" 1 running 06:19:20 '' "make $1" ''; msg "$1" 2 06:19:50 "$2"
+}
+# idle ID CODE: one report from a local rule about an idle lead's open command.
+idle() {
+  want "$1" "$2"; same "$1 idle lead" "$(field "$1" lead_wait)" 1; same "$1 source" "$(field "$1" source)" rule
+}
+
+# On 2027-01-01 a lead ended its turn to wait for a test that never ended. No scan showed it for more than three hours.
+leads() {
+db=$tmp/leads.sqlite label='lead fixture'; make_model; rm -f "$tmp/calls" "$saved"
+interim='Running the expanded suite. I will check the results once it finishes.'
+private='{"label":"PRIVATE-label","reason":"PRIVATE-reason","url":"PRIVATE-url"}'
+{
+  schema; echo 'BEGIN;'
+  for id in stalled long printed usual newer queued delegating delegated late settled later snoozed woken archived old stopped resumed approving asking sharing linking; do left $id "$interim"; done
+  for id in failed interrupted cancelled; do left $id "$interim" $id; done
+  left reported 'Done. The preview is ready on port 4947.'
+  left silent ''; left finished "$interim"
+  echo "UPDATE orchestration_v2_projection_turn_items SET updated_at=$(t 06:40:00),status='completed',
+    payload_json=json_set(payload_json,'\$.completedAt',$(t 06:40:00)) WHERE turn_item_id='finished-i1';"
+  # This command was open for the whole turn. That time does not count.
+  echo "UPDATE orchestration_v2_projection_turn_items SET updated_at=$(t 06:01:00),
+    payload_json=json_set(payload_json,'\$.startedAt',$(t 06:01:00)) WHERE turn_item_id='long-i1';
+    UPDATE orchestration_v2_projection_turn_items SET updated_at=$(t 06:30:00) WHERE turn_item_id='printed-i1';"
+  # This command usually takes ten minutes.
+  thread history '' 05:00:00 project-usual; run history 1 05:00:00 05:00:01 05:30:00 completed
+  cmd history 1 completed 05:10:00 05:20:00 'make usual' ok; msg history 2 05:29:00 Done.
+  run newer 2 06:25:00 06:25:01 06:26:00 completed; msg newer 3 06:25:50 "$interim" 2
+  run queued 2 06:25:00 '' '' queued
+  for id in delegating delegated late; do
+    case $id in delegating) state=running ended= ;; delegated) state=completed ended=06:10:00 ;; late) state=completed ended=06:30:00 ;; esac
+    item $id 3 subagent $state 06:05:00 "$ended" "{\"childThreadId\":\"$id-child\",\"title\":\"child\",\"prompt\":\"PRIVATE-task\"}"
+  done
+  put() { echo "UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'\$.$2',$3) WHERE thread_id='$1';"; }
+  for id in settled later; do put $id settledOverride "'settled'"; done
+  put settled settledAt "$(t 06:20:30)"; put later settledAt "$(t 07:30:00)"
+  put snoozed snoozedUntil "$(t 08:00:00)"; put woken snoozedUntil "$(t 06:21:00)"
+  echo "UPDATE orchestration_v2_projection_threads SET archived_at=$(t 06:20:30) WHERE thread_id='archived';
+    UPDATE orchestration_v2_projection_runs SET completed_at='2026-12-24T06:20:30.000Z' WHERE thread_id='old';"
+  # T3 keeps a turn as completed if the stop came after its end. An earlier turn's stop says nothing about this one.
+  item stopped 3 run_interrupt_request completed 06:36:00 06:36:00 '{"message":"PRIVATE-stop"}'
+  run resumed 0 05:50:00 05:50:01 05:55:00 interrupted
+  item resumed 3 run_interrupt_request completed 05:55:00 05:55:00 '{"message":"PRIVATE-stop"}' '' 0
+  # The turn ended while T3 waited for an approval, which came at 06:40, or for an answer, which never came.
+  approve approving 3 completed 06:19:55 06:40:00
+  item asking 3 user_input_request waiting 06:19:55 '' '{"requestId":"asking-q","questions":"PRIVATE-question"}'
+  # The same for a secret, which came at 06:40, and for a link.
+  item sharing 3 secret_request completed 06:19:55 06:40:00 "$private"
+  item linking 3 link_request waiting 06:19:55 '' "$private"
+  # A worker that ended the same way keeps its own rule.
+  thread child stalled 06:00:00 project-child; run child 1 06:00:00 06:00:01 06:20:00 completed
+  cmd child 1 running 06:19:20 '' 'make child' ''; msg child 2 06:19:50 "$interim"
+  busy_at() { thread "$1" '' 06:00:00 "project-$1"; run "$1" 1 06:00:00 06:00:01 '' running; msg "$1" 2 "$2" working; }
+  busy_at working 06:34:50
+  # Such a request changes nothing for a worker or an active lead.
+  item child 3 link_request waiting 06:19:55 '' "$private"; item working 3 secret_request waiting 06:34:55 '' "$private"
+  echo 'COMMIT;'
+} | load
+waiting='stalled long printed usual delegated later silent stopped resumed'
+hidden='reported settled snoozed archived old failed interrupted cancelled delegating'
+at 06:19:59; want stalled ''; same 'an active lead' "$(field stalled lead_wait)" 0
+# The open command shows from the end of the turn, without a signal.
+at 06:20:59; for id in $waiting newer queued finished; do idle $id ''; done
+for id in $hidden late woken; do want $id absent; done
+for id in approving asking sharing linking; do idle $id waiting_input; advised $id; same "$id age" "$(field $id approval_age)" 64; done
+at 06:22:00; idle woken ''; same 'quiet time' "$(field stalled quiet)" 120; same 'quiet since the turn' "$(field long quiet)" 120
+want child check_command; same 'worker rule' "$(field child lead_wait)" 0; same 'worker quiet' "$(field child quiet)" 160
+at 06:34:59; for id in $waiting late finished; do idle $id ''; done
+at 06:35:00
+for id in stalled long delegated later woken silent finished stopped resumed; do idle $id lead_command; advised $id; done
+# An open request comes first, however long the command has been quiet.
+for id in approving asking sharing linking; do idle $id waiting_input; done
+want working ''; same 'an active lead quiet' "$(field working quiet)" 10; same 'an active lead request' "$(field working approval_age)" 0
+for id in printed usual late; do idle $id ''; done
+for id in $hidden newer; do want $id absent; done
+want queued not_started; same 'queued turn' "$(field queued lead_wait)" 0
+clean
+scan 'no model for an idle lead' --at 2026-12-25T06:35:00.000Z --provider "$tmp/model" --model fake
+idle stalled lead_command; idle printed ''; idle asking waiting_input; idle linking waiting_input; called 'child working '
+at 06:35:59; idle stopped lead_command
+at 06:36:00; want stopped absent
+at 06:39:59; idle approving waiting_input; idle sharing waiting_input
+# The approval or the secret is activity, so the quiet time starts again.
+at 06:40:01; want finished absent
+for id in approving sharing; do idle $id ''; same "$id quiet" "$(field $id quiet)" 1; done
+at 06:54:59; for id in approving sharing; do idle $id ''; done
+at 06:55:00; for id in approving sharing; do idle $id lead_command; done
+for id in asking linking; do idle $id waiting_input; done; want stopped absent; clean
+# A worker's late result is activity too.
+at 06:44:59; idle printed ''; idle late ''; at 06:45:00; idle printed lead_command; idle late lead_command
+at 06:49:19; idle usual ''; at 06:49:20; idle usual lead_command
+
+# An answer about the active run does not outlive its turn, and repeated scans call no model.
+db=$tmp/leads-live.sqlite label='live lead fixture'; rm -f "$tmp/calls"
+# Nothing but the end of the turn changes in "steady", so only its state can retire the answer.
+{ schema; busy ended ''; busy steady ''; cmd steady 3 running -4 '' 'make steady' ''; msg steady 4 -2 "$interim"; } | load
+answer ended overbuild 0.95; answer steady overbuild 0.95
+rescan() { scan "$1" --provider "$tmp/model" --model fake --record; }
+rescan 'active lead'; want ended overbuild; want steady overbuild; called 'ended steady '
+{
+  echo "UPDATE orchestration_v2_projection_runs SET status='completed',completed_at=$(t -1);"
+  cmd ended 3 running -4 '' 'make ended' ''; msg ended 4 -2 "$interim"
+} | load
+for n in first second; do rescan "$n scan after the turn"; for id in ended steady; do idle $id ''; same 'streak' "$(field $id streak.steps)" 0; done; called ''; done
+
+# The same database as it changes: a long wait, then an open approval, its answer, and a stop.
+db=$tmp/leads-stop.sqlite label='stopped lead fixture'
+quiet() { thread "$1" '' -2000; run "$1" 1 -2000 -1999 -1000 completed; cmd "$1" 1 running -1100 '' "make $1" ''; msg "$1" 2 -1050 "$interim"; }
+{ schema; for id in halted blocked linked; do quiet $id; done; } | load
+rescan 'long waits'; for id in halted blocked linked; do idle $id lead_command; done
+{ approve blocked 3 waiting -5 ''; item linked 3 link_request waiting -5 '' "$private"; } | load
+rescan 'open requests'; idle halted lead_command; for id in blocked linked; do idle $id waiting_input; done
+echo "UPDATE orchestration_v2_projection_turn_items SET status='completed',updated_at=$(t -1),payload_json=json_set(payload_json,'\$.completedAt',$(t -1)) WHERE turn_item_id IN ('blocked-i3','linked-i3');" | load
+item halted 3 run_interrupt_request completed -1 -1 '{"message":"PRIVATE-stop"}' | load
+for n in first second; do rescan "$n scan after the stop"; want halted absent; for id in blocked linked; do idle $id ''; done; done
+called ''; clean
+}
+
 # A fake model. It answers from answers/TASK, logs each call and keeps the evidence it was given.
 make_model() {
   mkdir -p "$tmp/answers"
@@ -717,6 +838,7 @@ want match ''; same 'match source' "$(field match source)" fallback
 
 case $only in all|rules) rules ;; esac
 case $only in all|background) background ;; esac
+case $only in all|leads) leads ;; esac
 case $only in all|judged) judged ;; esac
 case $only in all|cache) cache ;; esac
 case $only in all|repeated) repeated ;; esac

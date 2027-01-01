@@ -18,6 +18,10 @@ priv const CLOSE_LIMIT: u64 = 60
 /// Seconds after a worker's turn ends by which its background work deserves a check.
 priv const BACKGROUND_LIMIT: u64 = 3600
 
+/// Silence, in seconds, before a command that a lead left open deserves a look. Much shorter waits are normal:
+/// releases, timers and test runs. It counts from the end of the lead's turn or any later activity.
+priv const LEAD_SILENCE: u64 = 900
+
 /// Seconds for which T3 must list no background work, so that a worker that T3 is about to wake raises no alert.
 priv const UNLISTED_LIMIT: u64 = 120
 
@@ -61,7 +65,7 @@ pub struct Sample {
     pub event: str = ""
     /// Newest command, edit, tool call or subagent ordinal plus one. Zero means no work step.
     pub step: u64 = 0
-    /// Age of the oldest open approval or question.
+    /// Age of the oldest open approval or question. For an idle lead, a secret or link request counts too.
     pub approval_age: u64 = 0
     /// Approval requests in the last ten minutes, answered or not.
     pub approvals: u64 = 0
@@ -81,6 +85,9 @@ pub struct Sample {
     pub background_age: u64 = 0
     /// Time for which T3 has listed no background work since then. Zero if it lists some, or if unknown.
     pub unlisted: u64 = 0
+    /// One if a lead ended its turn normally, without a result, and left a command open that nothing else follows
+    /// up. `quiet` then counts from the end of that turn or any later activity.
+    pub lead_wait: u64 = 0
 }
 
 /// Returns the most important diagnostic code, or "" when nothing needs attention.
@@ -92,6 +99,11 @@ pub fn diagnose(s: Sample) -> str {
     }
     if s.blocked > 0 {
         return "waiting_input"
+    }
+    if s.lead_wait > 0 {
+        // The usual duration of the command explains a wait. CPU use does not: a loop is busy too.
+        let usual = s.baseline > 0 && s.command_elapsed / s.baseline < SLOW_FACTOR
+        return if s.quiet >= LEAD_SILENCE && !usual { "lead_command" } else { "" }
     }
     if s.background > 0 {
         if s.unlisted >= UNLISTED_LIMIT { return "background_missing" }
@@ -141,6 +153,7 @@ pub fn explain(code: str) -> str {
         "reconcile" => "The worker's run ended, but its assignment is still open. Read its last result, then accept, resume or close the assignment."
         "background_missing" => "The worker waits for background work that T3 no longer lists. Check the work's log, process or result before you act."
         "background_slow" => "The worker has waited at least an hour for background work. Check its log or process before you act."
+        "lead_command" => "The turn ended with a command still open, and nothing has changed for 15 minutes. It may still be working. Check its log or process before you act."
         "slow" => "The command is silent and has run at least three times as long as it usually takes. Inspect its process and last output."
         "quiet" => "The active run has been quiet for three minutes. Check for a legitimate wait."
         _ => ""
@@ -203,6 +216,7 @@ priv fn draw_sample(mut t: std.Tape) -> Sample {
 test "decision: a reported result with pending commands is always a handoff" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let s = draw_sample(mut t)
+        s.lead_wait = t.pick(2)
         let expected = s.outcome != "" && s.pending > 0
         assert (diagnose(s) == "handoff") == expected
     }
@@ -211,6 +225,7 @@ test "decision: a reported result with pending commands is always a handoff" (se
 test "decision: a blocked thread waits for input unless a handoff is due" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let s = draw_sample(mut t)
+        s.lead_wait = t.pick(2)
         let code = diagnose(s)
         assert (code == "waiting_input") == (s.blocked == 1 && code != "handoff")
     }
@@ -239,6 +254,26 @@ test "decision: a background wait is healthy until it is an hour old or its work
         let expected = if s.unlisted >= 120 { "background_missing" } else if s.background_age >= 3600 { "background_slow" } else { "" }
         assert diagnose(s) == expected
     }
+}
+
+test "decision: a command that a lead left open needs 15 quiet minutes and three times its usual duration" (seed: u64, mut t: std.Tape) {
+    let times: Vec<u64> = [0, 1, 120, 299, 300, 899, 900, 901, 2699, 2700, 86400, std.u64.MAX]
+    let usual: Vec<u64> = [0, 100, 900]
+    let s = draw_sample(mut t)
+    s.lead_wait = 1
+    // The scan never marks a lead that gave a result.
+    s.outcome = ""
+    for _ in 0..200 {
+        s.blocked = t.pick(2)
+        s.quiet = times[t.pick(12)]
+        s.command_elapsed = times[t.pick(12)]
+        s.baseline = usual[t.pick(3)]
+        // Only an open request comes first. No other field counts, so a busy or repeated run gets the same answer.
+        let long_enough = s.baseline == 0 || (s.baseline == 100 && s.command_elapsed >= 300) || (s.baseline == 900 && s.command_elapsed >= 2700)
+        let due = if s.quiet >= 900 && long_enough { "lead_command" } else { "" }
+        assert diagnose(s) == (if s.blocked == 1 { "waiting_input" } else { due })
+    }
+    assert !explain("lead_command").is_empty()
 }
 
 test "decision: activity codes need open unreported work and their evidence" (seed: u64, mut t: std.Tape) {

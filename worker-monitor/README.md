@@ -71,15 +71,31 @@ Each sweep checks local facts even when a model decision is cached. It selects o
 | A worker is waiting for approval, on this Mac or on a [linked machine](#workers-on-linked-machines) | The lead hears on the first eligible sweep and every two minutes until the approval clears. |
 | A worker's question has waited a minute, or a run asked for three approvals in ten minutes, even if resolved | The lead checks for a path that is already allowed. A thread with an open request cannot receive a message. |
 | Identical pending commands under one lead, overlapping assignments, or review outside scope | The lead checks ownership, the original request, and whether the issue also occurs on the base version. |
+| A lead ended its turn without a result, and its command has been quiet for 15 minutes | The lead checks the command's log, process or result, once. |
 | Extra work, drift, or enough evidence to answer | The worker checks the latest request and whether another step could change the answer. A concrete safety risk goes directly to the lead to explain. |
 | Extra work suspected on several steps in a row | The lead decides which remaining step could change the outcome, then justifies it or wraps up. Required checks, real bug fixes, and safety work stay. |
 | Repeated failures, a setup problem, or a quiet command | The worker checks what actually started, its log, prerequisites, and the last result. The lead hears about an unresolved issue after two minutes without progress. |
 
-An active lead doing its own work gets guidance directly. Lookout can wake a normally finished lead for an outstanding assignment. It uses T3's steer mode for running threads and queues a turn only for an idle lead. It checks again before sending. T3 can change runs between the last check and receipt; a mismatched receipt is unconfirmed.
+An active lead doing its own work gets guidance directly. Lookout can wake a normally finished lead for an outstanding assignment or, once, for [its own open command](#a-command-left-open-by-a-lead). It uses T3's steer mode for running threads and queues a turn only for an idle lead. It checks again before sending. T3 can change runs between the last check and receipt; a mismatched receipt is unconfirmed.
 
 A command with two quiet minutes, a run with three quiet minutes, or three repeated commands can warrant a check. Lookout compares one outstanding command with recent successful runs in the same project. Three times the usual duration raises a stronger warning. The local process check includes child CPU use, so busy commands normally get more time. Missing matches, shell wrappers, and remote builds limit what it can tell. A gap in scans or several tasks going quiet together delays intervention.
 
 Run `lookout alerts` for the advice and delivery outcome. The menu marks unfamiliar signals with a general flag. In `latest.json`, `steered` means T3 accepted guidance during a run and `notified` means it accepted a new lead turn. Neither proves the recipient acted. A held message includes the reason. If delivery is unavailable, check T3 and the login. A refusal can mean the run changed or the login lacks access. An uncertain send is never blindly repeated. A local record in `steering.json` limits repeated messages, including across restarts.
+
+### A command left open by a lead
+
+A lead can start a command, end its turn and wait for the result. If that command never ends, nothing may wake the lead. The report and the menu show such a command from the end of the turn, with the time since its last activity. This is information only.
+
+After 15 quiet minutes, the report marks it as `lead_command`. With `--steer`, Lookout then starts one turn in that thread and asks the lead to check the log, process or result. This is not proof of a stall. The message says to leave the command alone if it is still making progress, and not to start a second copy.
+
+- **Quiet time:** It counts from the end of the turn, or from later output. If the same command has passed before in the project, it must also run for three times its usual duration. CPU use does not delay the check, because an endless loop is busy too. For a message, the Mac must have been awake, with Lookout running, for all 15 minutes.
+- **What counts:** Only the latest turn of a top-level thread, if it ended normally within the last day and its last message gives no result. A newer or queued turn, an open assignment, and a settled, snoozed or archived thread all rule it out. So does a stop, also one that came after the turn ended.
+- **Open requests:** If that turn still waits for an approval, an answer, a secret or a link from you, the report shows `waiting_input` instead. That request is yours, so Lookout sends nothing. The quiet time starts again once it is closed.
+- **Before the message:** Lookout reads T3's records again. It sends nothing if the command ended or printed something, the turn was stopped, a request is open, background work waits for you (such as a sign-in), or you wrote to the thread. Then it asks the running T3, and sends nothing if a newer turn exists, even one that already ended, or if a subagent is pending.
+- **Repeats:** A turn gets one message at most, also after a restart or an unconfirmed send. Only a send that certainly failed is tried again, up to three times.
+- **Limits:** T3 can start a turn of its own just after the last check, so the message can arrive late. A command from an older turn is not shown. Claude leads may not be covered, because T3 can record their background commands as finished.
+
+No model takes part, and the command does not affect the signals of other runs.
 
 ### Worker approvals
 

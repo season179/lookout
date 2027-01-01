@@ -19,6 +19,9 @@ enum Check {
     case background
     /// T3 has recorded no start for the run.
     case unstarted
+    /// A lead's own turn ended normally, and nothing has happened in it for the whole quiet time. Nothing else is due
+    /// to wake the lead. Only this check lets Lookout start a turn in the thread that the signal is about.
+    case idleLead
 }
 
 struct Rule {
@@ -53,6 +56,10 @@ let rules: [Rule] = [
     Rule(code: "background_slow", family: "background", leadFirst: true, solo: false, checks: [.silence, .endedRun, .background],
          what: "A worker ended its turn at least an hour ago to wait for background work. This can be a normal wait.",
          next: "Check the work's log, process or result. If it is still making progress, let it continue. Wake the worker only if the work finished or is stuck. Do not restart the work or interrupt the worker because of the time alone."),
+    // The family of a wait after a turn: one message for each run, whatever happens later.
+    Rule(code: "lead_command", family: "background", checks: [.openCommand, .idleLead],
+         what: "Your last turn ended with a command still open, and it has shown nothing new since. This can be a normal wait.",
+         next: "Check the command's log, process or result. If it is still making progress, leave it alone and say what you are waiting for. Do not start a second copy. Change course only if what you find shows that it finished or is stuck."),
     Rule(code: "quota", family: "quota", leadFirst: true, solo: false, checks: [.silence, .unstarted],
          what: "A delegated task has not started, and its provider recently reported a usage limit, possibly to another worker.",
          next: "Check the provider's limit and whether an account switch let this worker start. Account for this attempt before you use another account or provider that your instructions allow."),
@@ -149,6 +156,8 @@ enum Limit {
     /// Scans run every 15 seconds. A longer gap means sleep or a stopped monitor.
     static let gap = 90
     static let settle = 180
+    /// Before an idle lead hears about its own open command. The Mac must be awake for all of it.
+    static let leadQuiet = 900
     /// Runs that went quiet this close together share one cause, until `sharedPause`.
     static let together = 10
     static let sharedPause = 600
@@ -167,6 +176,8 @@ struct Row {
     let id, run, parent, code, signal, event, revision, cpu: String
     let quiet, pending, observed, checked, approvals, elapsed, baseline: Int
     let streakStart: Int
+    /// An idle lead that left a command open. It says nothing about the other runs.
+    let leadWait: Bool
     /// The scan counts from the oldest open request of any kind. For a worker, delivery counts from its oldest question.
     var approvalAge: Int
 
@@ -181,6 +192,7 @@ struct Row {
         streakStart = (json["streak"] as? [String: Any])?["first"] as? Int ?? 0
         approvalAge = count("approval_age"); approvals = count("approvals")
         elapsed = count("command_elapsed"); baseline = count("baseline")
+        leadWait = count("lead_wait") > 0
         guard !id.isEmpty, !run.isEmpty else { return nil }
     }
 
@@ -220,6 +232,8 @@ struct RemoteCheck: Codable {
 struct State: Codable {
     var last = 0
     var resumed = 0
+    /// When this history began. Lookout cannot know about a pause before that. Absent in the history of an older version.
+    var since: Int?
     var incidents: [String: Incident] = [:]
     /// Absent in the history of a version that did not watch linked machines.
     var remote: [String: RemoteCheck]?
@@ -288,6 +302,13 @@ final class T3 {
         if rule.checks.contains(.endedRun) {
             if try active || hasOpenCommand(row.run) { throw Hold.resolved }
             if try hasActiveWorker(row.id) { throw Hold.delegates }
+        } else if rule.checks.contains(.idleLead) {
+            guard parent.isEmpty, thread == row.id, own.status == "completed" else { throw Hold.resolved }
+            if try isPutAway(row.id, at: row.observed) { throw Hold.closed }
+            if try hasActiveWorker(row.id) { throw Hold.delegates }
+            if try backgroundTasks(row)?.needsUser == true { throw Hold.needsUser }
+            // The quiet time is read again here, because a slow scan can miss output or the end of a command.
+            if try hasActivity(row.run, after: row.observed - Limit.leadQuiet + 1, orRequests: true) { throw Hold.activity }
         } else if !active, thread == row.id || !rule.checks.contains(.openCommand) {
             // An ended run cannot be steered, but its lead can still act on a command that it left open.
             throw Hold.ended
@@ -316,7 +337,7 @@ final class T3 {
             let run = try leadRun(parent, root: root(of: row.id), for: rule, after: evidence) { try isOpenTask(parent, child: row.id, rule) }
             if thread == parent { goal = run }
         }
-        return try reachable(thread, goal, canWake: thread != row.id)
+        return try reachable(thread, goal, canWake: thread != row.id || rule.checks.contains(.idleLead))
     }
 
     /// The lead's run to steer for a worker on a linked machine, or nil to wake the lead. Its assignments must be the
@@ -380,6 +401,14 @@ final class T3 {
               THEN json_extract(payload_json,'$.lineage.parentThreadId') END
             FROM orchestration_v2_projection_threads WHERE thread_id=? AND archived_at IS NULL AND deleted_at IS NULL
             """, thread)?[0]
+    }
+
+    /// The user settled the thread, or snoozed it until later.
+    private func isPutAway(_ thread: String, at time: Int) throws -> Bool {
+        try value("""
+            SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id=?
+              AND (json_extract(payload_json,'$.settledOverride')='settled' OR json_extract(payload_json,'$.snoozedUntil')>?)
+            """, thread, stamp(time)) != nil
     }
 
     /// The top lead, where the user gives direction to nested workers.
@@ -491,12 +520,14 @@ final class T3 {
         return start
     }
 
-    private func hasActivity(_ run: String, after time: Int) throws -> Bool {
+    /// With `orRequests`, a secret or link request counts too. The scan reads those only for an idle lead.
+    private func hasActivity(_ run: String, after time: Int, orRequests: Bool = false) throws -> Bool {
         try value("""
             SELECT 1 FROM orchestration_v2_projection_turn_items WHERE run_id=? AND updated_at>?
-              AND type IN ('command_execution','assistant_message','reasoning','file_change','file_search','web_search',
-                'dynamic_tool','tool_call','subagent','todo_list','approval_request','user_input_request') LIMIT 1
-            """, run, stamp(time)) != nil
+              AND (type IN ('command_execution','assistant_message','reasoning','file_change','file_search','web_search',
+                'dynamic_tool','tool_call','subagent','todo_list','approval_request','user_input_request')
+                OR ?='requests' AND type IN ('secret_request','link_request')) LIMIT 1
+            """, run, stamp(time), orRequests ? "requests" : "") != nil
     }
 
     /// A new message from the user or another agent. Lookout's own messages and T3's notices do not count.
@@ -578,8 +609,9 @@ private func facts(_ row: Row, now: Int) -> String {
     case "duplicate": return "the same command is open in a related run"
     case "repeat": return "the same command ran at least 3 times in a row"
     case "quota", "not_started": return "no visible activity for \(duration(row.quiet))"
-    case "check_command", "slow", "quiet":
+    case "check_command", "slow", "quiet", "lead_command":
         var parts = ["no visible activity for \(duration(row.quiet))"]
+        if row.code == "lead_command" { parts.insert("turn ended", at: 0) }
         if row.pending > 0 { parts.append(open) }
         if row.pending > 0, row.elapsed > 0 { parts.append("running for \(duration(row.elapsed))") }
         if row.pending > 0, row.baseline > 0 { parts.append("similar runs take about \(duration(row.baseline))") }
@@ -608,8 +640,8 @@ struct Steering {
     let folder: URL
     let database: String
     let now: () -> Int
-    /// Thread, run, message and request ID. Returns the outcome.
-    let send: (String, String?, String, String) async -> String
+    /// Thread, run to steer, completed run that a new turn must directly follow, message and request ID. Returns the outcome.
+    let send: (String, String?, String?, String, String) async -> String
     /// The worker's open approvals on its linked machine, as item ID and start time, or nil when they are not known.
     let approvals: (RemoteWorker) async -> [String: Int]?
     /// The most that linked machines can delay the messages to their own leads. Other approvals do not wait for them.
@@ -657,6 +689,7 @@ struct Steering {
         var state = FileManager.default.fileExists(atPath: stateFile.path)
             ? try JSONDecoder().decode(State.self, from: Data(contentsOf: stateFile)) : State()
         let start = now()
+        if state.last == 0 { state.since = start }
         if state.last > 0, abs(start - state.last) > Limit.gap { state.resumed = start }
         state.last = start
 
@@ -697,7 +730,7 @@ struct Steering {
                 let key = key(row, rule)
                 track(row, step(row, rule), key, start, &state)
                 do {
-                    guard let (stage, target) = try plan(row, rule, state.incidents[key], start, resumed: state.resumed) else { continue }
+                    guard let (stage, target) = try plan(row, rule, state.incidents[key], start, resumed: state.resumed, since: state.since ?? 0) else { continue }
                     if rule.checks.contains(.silence), pausedTogether(row, rows) { throw Hold.sharedPause }
                     if let group = groups.firstIndex(where: { $0.rule.code == rule.code && $0.target == target }) {
                         groups[group].rows.append((index, stage))
@@ -858,7 +891,9 @@ struct Steering {
 
         let text = message(group.rule, to: group.target, ready.map { ($0.row, state.incidents[key($0.row, group.rule)]) }, now: time)
         let issues = ready.map { _, stage, row in (key: key(row, group.rule), stage: stage, event: step(row, group.rule), revision: row.revision) }
-        if await !transmit(text, to: group.target, run: run, issues, time, &state) {
+        // T3 can start a turn between the checks above and the send, so the sender checks for this run again.
+        let after = group.rule.checks.contains(.idleLead) ? ready.first?.row.run : nil
+        if await !transmit(text, to: group.target, run: run, after: after, issues, time, &state) {
             for (index, _, _) in ready { held[index] = .unreadable }
         }
     }
@@ -870,8 +905,8 @@ struct Steering {
     }
 
     /// Records the message, sends it and records the outcome. Returns false when nothing was sent for lack of a record.
-    private func transmit(_ text: String, to target: String, run: String?, _ issues: [(key: String, stage: Stage, event: String, revision: String)],
-                          _ time: Int, _ state: inout State) async -> Bool {
+    private func transmit(_ text: String, to target: String, run: String?, after: String? = nil,
+                          _ issues: [(key: String, stage: Stage, event: String, revision: String)], _ time: Int, _ state: inout State) async -> Bool {
         let request = "lookout-\(UUID().uuidString.lowercased())"
         var reserved = state
         for (key, stage, event, revision) in issues {
@@ -883,7 +918,7 @@ struct Steering {
         // No record, no message. The reservation then must not reach a later save, or it would count as a send.
         do { try save(reserved) } catch { return false }
         state = reserved
-        let answer = await send(target, run, text, request)
+        let answer = await send(target, run, after, text, request)
         let outcome = ["steered", "notified", "unavailable", "refused"].contains(answer) ? answer : "uncertain"
         for issue in issues { state.incidents[issue.key]?.outcome = outcome }
         // If this write fails, the reservation stays on disk and counts as uncertain.
@@ -939,7 +974,7 @@ struct Steering {
     }
 
     /// The next message for this signal, or nil when it has had its message.
-    private func plan(_ row: Row, _ rule: Rule, _ incident: Incident?, _ time: Int, resumed: Int) throws -> (Stage, String)? {
+    private func plan(_ row: Row, _ rule: Rule, _ incident: Incident?, _ time: Int, resumed: Int, since: Int) throws -> (Stage, String)? {
         if row.code == "waiting_input", row.approvalAge < Limit.request { throw Hold.early }
         if row.code == "permissions", row.approvals < Limit.approvals { throw Hold.early }
         // A busy process is working. Only a run far beyond its usual time is worth a look.
@@ -947,6 +982,7 @@ struct Steering {
         if row.parent.isEmpty, !rule.solo { throw Hold.needsUser }
         // Time asleep is no evidence about a worker.
         if !rule.leadFirst || rule.code == "repeated_overbuild" || rule.checks.contains(.silence), time - resumed < Limit.settle { throw Hold.resumed }
+        if rule.checks.contains(.idleLead), time - max(resumed, since) < Limit.leadQuiet { throw Hold.resumed }
         let first: (Stage, String) = row.parent.isEmpty ? (.solo, row.id) : rule.leadFirst ? (.lead, row.parent) : (.worker, row.id)
         guard let incident else { return first }
         // New steps are part of a repeated pattern, so they do not restart the wait for the lead.
@@ -963,7 +999,7 @@ struct Steering {
     /// Sleep, a lost connection or a provider outage quiets several runs at the same moment.
     private func pausedTogether(_ row: Row, _ rows: [Row?]) -> Bool {
         row.quiet < Limit.sharedPause && rows.compactMap { $0 }.filter {
-            $0.quiet >= Limit.cleared && abs(($0.observed - $0.quiet) - (row.observed - row.quiet)) <= Limit.together
+            !$0.leadWait && $0.quiet >= Limit.cleared && abs(($0.observed - $0.quiet) - (row.observed - row.quiet)) <= Limit.together
         }.count >= 3
     }
 

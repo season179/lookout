@@ -1,7 +1,8 @@
-// Run: swiftc -parse-as-library -warnings-as-errors Transport.swift TransportTests.swift -o /tmp/transport-tests && /tmp/transport-tests
+// Run: swiftc -parse-as-library -warnings-as-errors -D STEERING_TESTS Transport.swift Steering.swift TransportTests.swift -o /tmp/transport-tests && /tmp/transport-tests
 // Uses a fake T3 server on 127.0.0.1 and a temporary keychain file. Never contacts T3 or the login keychain.
 import CryptoKit
 import Foundation
+import SQLite3
 
 private struct Request { let method: String, path: String, headers: [String: String], body: Data }
 private struct Reply {
@@ -174,7 +175,7 @@ struct TransportTests {
                      _ change: @escaping (String, Request) -> Reply?? = { _, _ in nil }) async -> (String, [String], [Request]) {
             let server = fakeT3(idle: run == nil, change)
             defer { server.stop() }
-            let outcome = await MCPClient(origin: server.origin, token: "tok").deliver(thread: "t1", run: run, message: message, requestID: id)
+            let outcome = await MCPClient(origin: server.origin, token: "tok").deliver(thread: "t1", run: run, after: nil, message: message, requestID: id)
             return (outcome, server.requests.map(step), server.requests)
         }
         func on(_ name: String, _ reply: @escaping (Request) -> Reply?) -> (String, Request) -> Reply?? {
@@ -305,6 +306,90 @@ struct TransportTests {
             }
         }
 
+        // The whole path of a signal about an idle lead's own command: a report, the real policy with its own read of T3's
+        // database, and the real check of the live thread. The database always ends with r1, and has no open assignment. So
+        // the live thread is the only one to know what T3 did after that read.
+        // `records` changes the database before the sweep.
+        func wake(_ page: [String: Any], records: String = "") async throws -> (String, [Request]) {
+            let folder = FileManager.default.temporaryDirectory.appending(path: "transport-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let now = Int(Date().timeIntervalSince1970), database = folder.appending(path: "t3.sqlite").path, report = folder.appending(path: "latest.json")
+            var db: OpaquePointer?
+            sqlite3_open(database, &db)
+            let made = sqlite3_exec(db, """
+                CREATE TABLE orchestration_v2_projection_threads(thread_id, archived_at, deleted_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_runs(run_id, thread_id, ordinal, status, completed_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id, thread_id, last_run_ordinal, updated_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_turn_items(thread_id, run_id, type, status, updated_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_messages(thread_id, role, created_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_subagents(thread_id, child_thread_id, subagent_id, origin, status, started_at, updated_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id, thread_id, status, created_at);
+                INSERT INTO orchestration_v2_projection_threads VALUES('t1',NULL,NULL,'{}');
+                INSERT INTO orchestration_v2_projection_runs VALUES('r0','t1',1,'failed',NULL,'{}'),('r1','t1',2,'completed','2026-12-31T07:18:00.000Z','{"providerThreadId":"p1"}');
+                INSERT INTO orchestration_v2_projection_turn_items VALUES('t1','r1','command_execution','running','2026-12-31T07:17:00.000Z','{}');
+                \(records)
+                """, nil, nil, nil)
+            sqlite3_close(db)
+            check("synthetic database", made == SQLITE_OK)
+            try JSONEncoder().encode(State(last: now - 15)).write(to: folder.appending(path: "steering.json"))
+            try JSONSerialization.data(withJSONObject: [["id": "t1", "parent": "", "run": "r1", "code": "lead_command", "signal": "lead_command", "advice": "x",
+                                                         "quiet": 900, "pending": 1, "observed": now, "checked": now, "lead_wait": 1] as [String: Any]]).write(to: report)
+            let server = fakeT3(idle: true, on("t3_thread_read") { content($0, page) })
+            defer { server.stop() }
+            try await Steering(folder: folder, database: database, now: { now }, send: { thread, run, after, message, id in
+                await MCPClient(origin: server.origin, token: "tok").deliver(thread: thread, run: run, after: after, message: message, requestID: id)
+            }, approvals: { _ in nil }).deliver()
+            let rows = try JSONSerialization.jsonObject(with: Data(contentsOf: report)) as? [[String: Any]]
+            return (rows?.first?["delivery"] as? String ?? "none", server.requests)
+        }
+        func tasks(_ kinds: String...) -> [[String: Any]] { kinds.map { ["taskId": "n-\($0)", "kind": $0] } }
+        let signIn: [String: Any] = ["taskId": "n-sign-in", "kind": "command", "awaited": true, "needsUserAction": true]
+        let newer = [("r2", "completed"), ("r1", "completed"), ("r0", "failed")]
+        let wakes: [(label: String, page: [String: Any], expected: String)] = [
+            ("the open command", threadPage(idle: true, ["pendingBackgroundTasks": tasks("command")]), "notified"),
+            ("other background work", threadPage(idle: true, ["pendingBackgroundTasks": tasks("command", "monitor", "background_task")]), "notified"),
+            ("no list of background work", threadPage(idle: true, ["pendingBackgroundTasks": nil]), "notified"),
+            ("no list in a completed thread", threadPage(idle: true, ["status": "completed", "pendingBackgroundTasks": nil]), "notified"),
+            ("a newer turn that ended", threadPage(idle: true, runs: newer, ["status": "completed", "latestRunId": "r2", "pendingBackgroundTasks": nil]), "refused"),
+            ("a newer turn that left a command", threadPage(idle: true, runs: newer, ["latestRunId": "r2", "pendingBackgroundTasks": tasks("command")]), "refused"),
+            ("a pending subagent", threadPage(idle: true, ["pendingBackgroundTasks": tasks("subagent")]), "refused"),
+            ("a subagent beside the command", threadPage(idle: true, ["pendingBackgroundTasks": tasks("command", "subagent")]), "refused"),
+            ("work that waits for the user", threadPage(idle: true, ["pendingBackgroundTasks": [signIn]]), "refused"),
+            ("the command beside work that waits for the user", threadPage(idle: true, ["pendingBackgroundTasks": tasks("command", "monitor") + [signIn]]), "refused"),
+            ("work that no longer waits for the user", threadPage(idle: true, ["pendingBackgroundTasks": [signIn.merging(["needsUserAction": false]) { $1 }]]), "notified"),
+        ] + ([NSNull(), "x", [1], [["taskId": "n1"]], [["taskId": "n1", "kind": 1]], [["taskId": "n1", "kind": "command", "needsUserAction": "x"]]] as [Any]).map { wrong in
+            ("a damaged list \(wrong)", threadPage(idle: true, ["pendingBackgroundTasks": wrong]), "unavailable")
+        }
+        for (label, page, expected) in wakes {
+            let (outcome, requests) = try await wake(page), steps = requests.map(step), sends = requests.filter { step($0) == "t3_thread_send" }.map(arguments)
+            check("idle lead's command: \(label)", outcome == expected && steps.contains("t3_thread_read") && sends.count == (expected == "notified" ? 1 : 0), "\(outcome) \(steps)")
+            check("idle lead's command: message for \(label)", sends.allSatisfy { $0["threadId"] as? String == "t1" && $0["mode"] as? String == "queue"
+                && ($0["message"] as? String)?.hasPrefix("[Lookout]\nYour last turn ended with a command still open") == true }, sends)
+            // Any other new turn is about a worker or an approval, so a later run or a pending subagent does not matter.
+            await checkRead("other new turn, \(label)", idle: true, page, "notified")
+        }
+        // What only T3's database shows. T3 0.1.18 tells an outside client neither that work waits for the user, nor that a
+        // secret or a link was requested. The live thread therefore looks ready in each case.
+        func list(_ tasks: String) -> String {
+            "INSERT INTO orchestration_v2_projection_provider_threads VALUES('p1','t1',2,'2026-12-31T07:18:00.000Z','{\"pendingBackgroundTasks\":[\(tasks)]}');"
+        }
+        func request(_ type: String, _ status: String, _ age: Int) -> String {
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES('t1','r1','\(type)','\(status)',strftime('%Y-%m-%dT%H:%M:%fZ','now','-\(age) seconds'),'{}');"
+        }
+        let plain = #"{"taskId":"b1","kind":"command","awaited":true}"#, forUser = #"{"taskId":"b2","kind":"command","awaited":true,"needsUserAction":true}"#
+        let stored: [(label: String, records: String, expected: String)] = [
+            ("an ordinary command in the list", list(plain), "notified"), ("work that waits for the user", list(forUser), "held"),
+            ("the command beside work that waits for the user", list("\(plain),\(forUser)"), "held"),
+        ] + ["secret_request", "link_request"].flatMap { type in [
+            ("an open \(type)", request(type, "waiting", 950), "held"), ("a \(type) that closed a second ago", request(type, "completed", 1), "held"),
+            ("a \(type) that closed before the quiet time", request(type, "completed", 950), "notified"),
+        ] }
+        for (label, records, expected) in stored {
+            let (outcome, requests) = try await wake(threadPage(idle: true, ["pendingBackgroundTasks": tasks("command")]), records: records)
+            check("idle lead's command, stored: \(label)", outcome == expected && requests.contains { step($0) == "t3_thread_send" } == (expected == "notified"), "\(outcome) \(requests.map(step))")
+        }
+
         // Rejections before the send. Nothing may reach the send tool.
         let early: [(String, String, (String, Request) -> Reply??)] = [
             ("no access", "refused", on("t3_thread_read") { content($0, ["code": "capability_denied", "message": ""], isError: true) }),
@@ -365,7 +450,7 @@ struct TransportTests {
             check("redirect \(name)", outcome == (name == "initialize" ? "unavailable" : "uncertain") && other.requests.isEmpty, outcome)
         }
         other.stop()
-        let stopped = await MCPClient(origin: other.origin, token: "tok").deliver(thread: "t1", run: "r1", message: "x", requestID: "q1")
+        let stopped = await MCPClient(origin: other.origin, token: "tok").deliver(thread: "t1", run: "r1", after: nil, message: "x", requestID: "q1")
         check("stopped server", stopped == "unavailable", stopped)
 
         // The approvals of a worker on a linked machine. `pages` answers each read in turn, and then its last page repeats.
