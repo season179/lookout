@@ -156,7 +156,11 @@ priv fn query(at: str) -> str {
     ),
     runs AS MATERIALIZED (
      SELECT r.run_id, r.thread_id, r.ordinal, c.ts, c.ten_ago, c.minute_ago, r.requested_at,
-            coalesce(r.completed_at <= c.ts,0) AS ended,
+            coalesce(r.completed_at <= c.ts,0) AS ended, r.completed_at,
+            -- A turn that ended normally within a day, in a thread that its user has not settled or snoozed.
+            r.status='completed' AND r.completed_at>c.day_ago
+              AND (json_extract(t.payload_json,'$.settledOverride') IS NOT 'settled' OR json_extract(t.payload_json,'$.settledAt')>c.ts)
+              AND (json_extract(t.payload_json,'$.snoozedUntil')>c.ts AND coalesce(json_extract(t.payload_json,'$.snoozedAt')<=c.ts,1)) IS NOT 1 AS resumable,
             substr(t.title,1,140) AS name,
             CASE WHEN json_extract(t.payload_json,'$.lineage.relationshipToParent')='subagent'
                  THEN coalesce(json_extract(t.payload_json,'$.lineage.parentThreadId'),'') ELSE '' END AS parent,
@@ -267,11 +271,22 @@ priv fn query(at: str) -> str {
          OR ends GLOB '*next i *' OR ends GLOB '*next, i *' AS busy
      FROM (SELECT *,substr(msg,1,600)||' ' AS head,substr(msg,1,600)||' '||substr(msg,-600)||' ' AS ends FROM closing)
     ),
-    results AS (
+    results AS MATERIALIZED (
      SELECT m.run_id,max(m.finished) AS finished FROM messages m
      WHERE CASE WHEN m.ended THEN m.verdict OR (NOT m.interim AND m.phase IS NOT 'commentary')
                 ELSE (m.verdict AND m.harmless) OR ((m.verdict OR m.phase='final_answer') AND NOT m.interim AND NOT m.busy) END
      GROUP BY m.run_id
+    ),
+    -- Leads that ended their turn without a result and left a command open. A later turn or an open assignment
+    -- means that something else follows up, so those do not count.
+    lead_waits AS MATERIALIZED (
+     SELECT r.run_id FROM runs r JOIN waits w ON w.run_id=r.run_id
+     WHERE r.parent='' AND r.ended AND r.resumable AND NOT EXISTS(SELECT 1 FROM results o WHERE o.run_id=r.run_id)
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=r.ts)
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.thread_id=r.thread_id AND i.type='subagent'
+         AND (i.status IN ('pending','running','waiting') OR i.updated_at>r.ts)
+         AND coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at)<=r.ts
+         AND (i.status IN ('pending','running','waiting') OR json_extract(i.payload_json,'$.completedAt')>r.ts))
     ),
     commands AS (
      SELECT run_id,cmd,open,ordinal,item,status,code,started,finished,
@@ -370,7 +385,7 @@ priv fn query(at: str) -> str {
            CASE WHEN o.finished IS NOT NULL AND (r.ended OR (r.parent<>'' AND s.pending>0)) THEN 'reported' ELSE '' END AS outcome,
            CASE WHEN r.parent='' THEN 'lead' ELSE 'worker' END AS role,
            max(0,unixepoch(r.ts)-unixepoch(r.requested_at)) AS age,
-           max(0,unixepoch(r.ts)-unixepoch(coalesce(s.seen,r.requested_at))) AS quiet,
+           max(0,unixepoch(r.ts)-unixepoch(CASE WHEN q.run_id IS NULL THEN coalesce(s.seen,r.requested_at) ELSE max(s.seen,r.completed_at) END)) AS quiet,
            coalesce(unixepoch(r.ts)-unixepoch(s.cmd_seen),0) AS command_age,
            max(0,coalesce(unixepoch(r.ts)-unixepoch(w.started),0)) AS command_elapsed,
            coalesce((SELECT seconds FROM typical WHERE run_id=r.run_id),0) AS baseline,
@@ -385,6 +400,7 @@ priv fn query(at: str) -> str {
            NOT r.started AND NOT coalesce(s.worked,0) AND r.provider IN (SELECT provider FROM limits) IS 1 AS quota,
            coalesce((SELECT max(0,unixepoch(r.ts)-unixepoch(p.completed_at)) FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL)),0) AS unclosed,
            k.run_id IS NOT NULL AS background,coalesce(k.age,0) AS background_age,coalesce(k.unlisted,0) AS unlisted,
+           q.run_id IS NOT NULL AS lead_wait,
            1-r.ended AS running
     FROM (
       SELECT r.*,
@@ -430,8 +446,9 @@ priv fn query(at: str) -> str {
       FROM runs r
     ) r LEFT JOIN summary s ON r.run_id=s.run_id LEFT JOIN last_cmd l ON l.run_id=r.run_id
       LEFT JOIN waits w ON w.run_id=r.run_id LEFT JOIN results o ON o.run_id=r.run_id LEFT JOIN parked k ON k.run_id=r.run_id
+      LEFT JOIN lead_waits q ON q.run_id=r.run_id
     WHERE (NOT r.ended AND (r.started OR s.worked OR NOT r.queued)) OR (r.parent<>'' AND s.pending>0)
-       OR k.run_id IS NOT NULL OR EXISTS(SELECT 1 FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL))
+       OR k.run_id IS NOT NULL OR q.run_id IS NOT NULL OR EXISTS(SELECT 1 FROM lapsed p WHERE p.run_id=r.run_id AND (p.broke OR o.finished IS NOT NULL))
     ORDER BY id,run;
     """
 }

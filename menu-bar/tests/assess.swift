@@ -225,7 +225,7 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
 
         // Every code and Drex estimate has its own words. An unknown one never reads as progress.
         func state(_ row: [String: Any]) -> String { look([row]).tasks.first?.state(now: now) ?? "" }
-        let codes = ["waiting_input", "investigate", "handoff", "repeat", "duplicate", "check_command", "background_missing", "background_slow", "quiet", "LEAK"]
+        let codes = ["waiting_input", "investigate", "handoff", "repeat", "duplicate", "check_command", "background_missing", "background_slow", "lead_command", "quiet", "LEAK"]
         let told = [""] + codes.map { state(task("T", "rule", code: $0)) } + ["advancing", "waiting", "looping", "blocked", "unknown"].map { state(task("T", progress: $0)) }
         check("each condition has its own words: \(told)", Set(told).count == told.count)
         check("a new estimate counts as not enough evidence", state(task("T", progress: "LEAK")) == told.last)
@@ -248,6 +248,16 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         ])
         checkMenu("background attention", waits.tasks.filter(\.needsAttention).map(\.title), ["Missing", "Slow"])
         check("background waits claim no Drex view", waits.health == .waiting && waits.tasks.allSatisfy { $0.progress == nil })
+        // An idle lead shows its open command and how long it has been quiet. Only a long silence is flagged.
+        func left(_ name: String, _ quiet: Int, code: String = "") -> [String: Any] {
+            task(name, "rule", code: code, pending: 1, quiet: quiet, parent: "").merging(["lead_wait": 1]) { $1 }
+        }
+        let leads = look([left("Recent", 120), left("Long", 900, code: "lead_command")])
+        checkMenu("idle leads", tasks(leads), [
+            "Long | Main | Turn ended, 1 open command quiet for 15+ min · active 15 min ago",
+            "Recent | Main | Turn ended · 1 open command · active 2 min ago",
+        ])
+        checkMenu("idle lead attention", leads.tasks.filter(\.needsAttention).map(\.title), ["Long"])
         let detail = look([task("T", progress: "unknown", pending: 1)]).tasks.first?
             .explanation(TimeText(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))) ?? ""
         for part in ["T\n", "Not enough evidence", "07:59:55", "1 open command", "may no longer be running"] { check("explanation has \(part)", detail.contains(part)) }

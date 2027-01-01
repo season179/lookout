@@ -44,6 +44,7 @@ priv struct Report {
     permissions_sent: u64 = 0
     streak: Streak = Streak {}
     background: u64 = 0
+    lead_wait: u64 = 0
 }
 
 priv fn state_path(home: str) -> str {
@@ -89,10 +90,11 @@ priv fn record(home: str, body: str, failures: Vec<Fallback>) needs { std.sys.Fs
 }
 
 priv fn duplicate(s: Sample, all: Vec<Sample>) -> bool {
-    if s.pending == 0 || s.command.len() < 8 || s.command.len() >= 1024 { return false }
+    // A command that an idle lead left open has its own rule, so it is not evidence about other runs.
+    if s.pending == 0 || s.lead_wait > 0 || s.command.len() < 8 || s.command.len() >= 1024 { return false }
     let root = if s.parent.is_empty() { s.id } else { s.parent }
     for other in all {
-        if other.run != s.run && other.pending > 0 && other.command == s.command &&
+        if other.run != s.run && other.pending > 0 && other.lead_wait == 0 && other.command == s.command &&
             (other.parent == root || other.id == root) { return true }
     }
     false
@@ -253,8 +255,8 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
         let streak = Streak {}
         let moved = false
         for p in prev {
-            // Only local rules judge a background wait, so an earlier answer about the run does not apply.
-            if p.run == s.run && s.background == 0 {
+            // Only local rules judge a wait after the turn, so an earlier answer about the run does not apply.
+            if p.run == s.run && s.background == 0 && s.lead_wait == 0 {
                 if p.source == "deferred" && p.provider == o.provider && p.model == o.model && p.signal == signal {
                     original_due = std.num.min(now, p.due)
                 }
@@ -315,7 +317,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
         let source = o.provider.clone()
         let reason = ""
         let j = local_decision(e)
-        if code == "waiting_input" || code == "handoff" || code == "reconcile" || code == "permissions" || s.started == 0 || s.background > 0 ||
+        if code == "waiting_input" || code == "handoff" || code == "reconcile" || code == "permissions" || s.started == 0 || s.background > 0 || s.lead_wait > 0 ||
             (o.provider == "drex" && (!code.is_empty() || s.activity.is_empty() || unchanged)) {
             source = "rule"
         } else if std.sys.Clock.now() - started >= 7000000000 {
@@ -347,7 +349,7 @@ priv fn analyze(rows: Vec<Sample>, o: Options, home: str, mut failures: Vec<Fall
             source: source, fallback_reason: reason, judgment: j, observed: now, checked: now, due: due, signal: signal,
             revision: s.revision.clone(), event: s.event.clone(), assessed_event: s.event.clone(), approvals: s.approvals, approval_age: s.approval_age,
             command_elapsed: s.command_elapsed, baseline: s.baseline, cpu: probe.cpu.clone(), permissions_sent: permissions_sent,
-            streak: streak, background: s.background
+            streak: streak, background: s.background, lead_wait: s.lead_wait
         })
     }
     results
@@ -400,6 +402,11 @@ test "only pending commands under the same lead suggest duplicate work" {
     other.parent = s.parent.clone()
     other.pending = 0
     assert !duplicate(s, [other.clone()])
+    // The same command, left open by an idle lead, changes nothing for a worker, and the other way round.
+    other.pending = 1
+    assert duplicate(s, [other.clone()]) && duplicate(other, [s.clone()])
+    other.lead_wait = 1
+    assert !duplicate(s, [other.clone()]) && !duplicate(other, [s.clone()])
 }
 
 test "an unchanged Drex assessment does not need another call at expiry" {

@@ -225,12 +225,19 @@ final class World {
 }
 
 let leadFirst = ["waiting_input", "handoff", "reconcile", "background_missing", "background_slow", "quota", "not_started", "permissions", "duplicate", "risk", "delegation", "review_scope", "repeated_overbuild"]
+/// Only an idle lead hears this, about its own open command.
+let selfWake = "lead_command"
 let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "check_command", "slow", "quiet"]
 
 @main
 struct SteeringTests {
     static func main() async {
         setvbuf(stdout, nil, _IOLBF, 0)
+        if CommandLine.arguments.dropFirst().first == "leads" {
+            await idleLeads()
+            await idleLeadSequences()
+            finish()
+        }
         if CommandLine.arguments.dropFirst().first == "approvals" {
             await approvals()
             await approvalRecovery()
@@ -246,6 +253,8 @@ struct SteeringTests {
         await routes()
         await escalates()
         await backgroundWaits()
+        await idleLeads()
+        await idleLeadSequences()
         await repeats()
         await vetoes()
         await leads()
@@ -307,7 +316,7 @@ struct SteeringTests {
     }
 
     static func routes() async {
-        expect(Set(rules.map(\.code)) == Set(leadFirst + workerFirst), "every code has one rule")
+        expect(rules.map(\.code).sorted() == (leadFirst + workerFirst + [selfWake]).sorted(), "every code has one rule")
         for code in leadFirst + workerFirst {
             let w = world(for: code), target = leadFirst.contains(code) ? "lead" : "w1"
             await w.scan([w.row(code)])
@@ -355,6 +364,221 @@ struct SteeringTests {
         w.sql(#"UPDATE orchestration_v2_projection_provider_threads SET payload_json='{"pendingBackgroundTasks":[]}'"#)
         await w.pass(300) { [w.row("background_missing", "w1", ["background": true, "pending": 0, "event": "e2"])] }
         expect(w.sent.count == 1, "one check for each wait: \(w.sent.count)")
+    }
+
+    /// A lead that ended its turn 15 minutes ago and left a command open. Nothing else is due to wake it.
+    static func idleLead() -> World {
+        let w = World()
+        w.sql("DELETE FROM orchestration_v2_projection_subagents")
+        w.run("lead", is: "completed")
+        w.answer = "notified"
+        watched(w)
+        return w
+    }
+
+    /// An earlier sweep just ran, and nothing suggests a pause since.
+    static func watched(_ w: World) { try! JSONEncoder().encode(State(last: w.clock - 15)).write(to: w.state) }
+
+    static func waiting(_ w: World, _ extra: [String: Any] = [:]) -> [String: Any] {
+        w.row(selfWake, "lead", ["lead_wait": 1, "quiet": 900, "source": "rule"].merging(extra) { $1 })
+    }
+
+    static func idleLeads() async {
+        // CPU use proves nothing: the command behind this rule was an endless loop.
+        for cpu in ["active", "idle", "unknown"] {
+            let w = idleLead()
+            await w.scan([waiting(w, ["cpu": cpu, "command_elapsed": 938, "baseline": 0])])
+            expect(w.sent.map(\.thread) == ["lead"] && w.sent.first?.run == nil && w.status() == "notified", "\(cpu): \(w.advice())")
+            expect(w.text().contains("- This run: turn ended, no visible activity for 15m 0s, 1 open command, running for 15m 38s"), w.text())
+            let text = w.text().lowercased()
+            for part in ["can be a normal wait", "log, process or result", "leave it alone", "do not start a second copy", "do not stop, retry"] {
+                expect(text.contains(part), "the message lacks '\(part)': \(text)")
+            }
+            expect(!text.contains("canary"), text)
+        }
+
+        // T3 changed after the scan, or the scan missed something.
+        typealias Case = (note: String, change: (World) -> Void)
+        let threads = "orchestration_v2_projection_threads", items = "orchestration_v2_projection_turn_items", lead = "WHERE thread_id='lead'"
+        let newer = { (status: String) in { (w: World) in w.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('lead-r2','lead',2,'\(status)')") } }
+        let thread = { (key: String, value: String) in { (w: World) in w.sql("UPDATE \(threads) SET payload_json=json_set(payload_json,'$.\(key)',\(value)) \(lead)") } }
+        let vetoes: [Case] = ["queued", "starting", "running", "waiting", "completed", "failed", "interrupted", "cancelled"].map { ("a newer \($0) run", newer($0)) }
+            + ["running", "waiting", "failed", "interrupted", "cancelled", "rolled_back"].map { status in ("the run is \(status)", { $0.run("lead", is: status) }) } + [
+            ("the user stopped the turn", { $0.item("lead", "run_interrupt_request", "completed", at: -950) }),
+            ("the command finished now", { $0.sql("UPDATE \(items) SET status='completed',updated_at='\($0.iso())' \(lead)") }),
+            ("the command finished earlier", { $0.sql("UPDATE \(items) SET status='completed' \(lead)") }),
+            ("new output", { $0.sql("UPDATE \(items) SET updated_at='\($0.iso())' \(lead)") }),
+            ("output that a slow scan missed", { $0.sql("UPDATE \(items) SET updated_at='\($0.iso(-30))' \(lead)") }),
+            ("one of two commands finished", { $0.item("lead", "command_execution", "completed", at: -30) }),
+            ("an open approval", { $0.request("a1", in: "lead", at: -950) }),
+            ("an open question", { $0.question("q1", in: "lead", at: -950) }),
+            ("the user wrote", { $0.say("lead", "wait") }),
+            ("another agent wrote", { $0.say("lead", "wait", by: "agent", via: "mcp") }),
+            ("an open assignment", { $0.sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','w1','running','x',NULL,'x',NULL)") }),
+            ("an open assignment on a linked machine", { $0.assign("r1") }),
+            ("settled", thread("settledOverride", "'settled'")),
+            ("archived", { $0.sql("UPDATE \(threads) SET archived_at='x' \(lead)") }),
+            ("deleted", { $0.sql("UPDATE \(threads) SET deleted_at='x' \(lead)") }),
+            ("snoozed", { thread("snoozedUntil", "'\($0.iso(60))'")($0) }),
+            ("now a worker", thread("lineage", "json('{\"parentThreadId\":\"w1\",\"relationshipToParent\":\"subagent\"}')")),
+        ]
+        for (note, change) in vetoes {
+            let w = idleLead()
+            change(w)
+            await w.scan([waiting(w)])
+            expect(w.sent.isEmpty && w.status() == "held", "\(note): \(w.advice())")
+        }
+        let harmless: [Case] = [
+            ("kept active", thread("settledOverride", "'active'")),
+            ("the snooze is over", { thread("snoozedUntil", "'\($0.iso(-60))'")($0) }),
+            ("a finished worker", { $0.sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','w1','completed','x','x','x','acknowledged')") }),
+            ("Lookout's own message", { $0.say("lead", "[Lookout]\nx", via: "mcp") }),
+        ]
+        for (note, change) in harmless {
+            let w = idleLead()
+            change(w)
+            await w.scan([waiting(w)])
+            expect(w.sent.count == 1, "\(note): \(w.advice())")
+        }
+        // A worker never gets a turn this way, and neither does its lead.
+        var w = idleLead()
+        w.run("w1", is: "completed")
+        await w.scan([w.row(selfWake, "w1", ["lead_wait": 1, "quiet": 900])])
+        expect(w.sent.isEmpty, "a worker row: \(w.sent)")
+
+        // One message for each run: after output, new instructions, a signal that clears, long sleep and restarts.
+        for answer in ["notified", "uncertain", "surprise"] {
+            w = idleLead()
+            w.answer = answer
+            await w.scan([waiting(w)])
+            for hour in 1...30 {
+                await w.pass(75) { [waiting(w, ["code": "", "quiet": 5, "event": "e\(hour)"])] }
+                w.clock += 3600
+                await w.pass(960) { [waiting(w, ["event": "e\(hour)", "revision": "v\(hour)"])] }
+            }
+            w.clock += 2 * Limit.keep
+            await w.pass(960) { [waiting(w, ["event": "late"])] }
+            expect(w.sent.count == 1, "\(answer): \(w.sent.count) messages for one run")
+        }
+        for answer in ["unavailable", "refused"] {
+            w = idleLead()
+            w.answer = answer
+            await w.scan([waiting(w)])
+            await w.pass(1800) { [waiting(w)] }
+            expect(w.sent.map { $0.time - (w.sent.first?.time ?? 0) } == [0, 120, 240] && w.status() == answer, "\(answer): \(w.sent.map(\.time))")
+        }
+
+        // Time asleep does not count towards the 15 minutes.
+        w = idleLead()
+        await w.scan([waiting(w, ["code": "", "quiet": 300])])
+        w.clock += 7200
+        await w.scan([waiting(w, ["quiet": 7500])])
+        await w.pass(885) { [waiting(w, ["quiet": 7500])] }
+        expect(w.sent.isEmpty && w.advice().hasSuffix("[Delivery: held, after a pause]"), "asleep: \(w.advice())")
+        await w.pass(15) { [waiting(w, ["quiet": 8400])] }
+        expect(w.sent.count == 1, "awake for 15 minutes")
+        // Without a history, a pause could have gone unseen.
+        w = idleLead()
+        try! FileManager.default.removeItem(at: w.state)
+        await w.scan([waiting(w)])
+        await w.pass(885) { [waiting(w)] }
+        expect(w.sent.isEmpty, "a new history: \(w.sent.map(\.time))")
+        await w.pass(15) { [waiting(w)] }
+        expect(w.sent.count == 1, "15 minutes of history")
+
+        // The row is no evidence about workers that went quiet at the same moment, whether it is due or not.
+        for code in ["", selfWake] {
+            w = World()
+            w.thread("lead2")
+            await w.scan([w.row("quiet", "w1", ["quiet": 401]), w.row("quiet", "w2", ["quiet": 402]), w.row(code, "lead2", ["lead_wait": 1, "quiet": 403])])
+            expect(w.sent.map(\.thread) == ["w1", "w2"], "shared pause with '\(code)': \(w.sent.map(\.thread))")
+        }
+    }
+
+    /// Every order of four events around the scan. Each event falls between a scan and its delivery, so the report is
+    /// always one event behind T3. T3 never starts the turn that it confirmed, so only the history prevents a repeat.
+    static func idleLeadSequences() async {
+        enum Step: String, CaseIterable { case wait, quiet, sleep, output, finish, turn, assign, unconfirmed, refused, crash }
+        let steps = Step.allCases, length = 4, shards = 8
+        let count = (0..<length).reduce(1) { total, _ in total * steps.count }
+        let results = await withTaskGroup(of: (wrong: [String], sent: Int).self) { group in
+            for shard in 0..<shards {
+                group.addTask {
+                    let w = idleLead()
+                    defer { try? FileManager.default.removeItem(at: w.folder) }
+                    var wrong: [String] = [], sent = 0
+                    for number in stride(from: shard, to: count, by: shards) {
+                        var path: [Step] = [], rest = number
+                        for _ in 0..<length { path.append(steps[rest % steps.count]); rest /= steps.count }
+                        if let note = await sequence(path, w) { wrong.append(note) }
+                        sent += w.sent.count
+                        w.sent = []
+                    }
+                    return (wrong, sent)
+                }
+            }
+            return await group.reduce(into: (wrong: [String](), sent: 0)) { $0.wrong += $1.wrong; $0.sent += $1.sent }
+        }
+        for note in results.wrong.sorted().prefix(3) { print("  \(note)") }
+        expect(results.wrong.isEmpty && results.sent > 400, "\(results.wrong.count) wrong orders of \(count), \(results.sent) messages")
+
+        /// What went wrong, or nil.
+        @Sendable func sequence(_ path: [Step], _ w: World) async -> String? {
+            // The requirements alone say when a message is due. Times count from the first scan.
+            struct Tick { let time: Int, step: Step, listed: Bool, quiet: Int }
+            var active = -840, awake = -900, open = true, alone = true, done = false, tries: [Int] = [], expected: [Int] = [], ticks: [Tick] = [], time = 0
+            for step in path {
+                if step == .sleep { time += 900; awake = time }
+                var matters = [.wait, .quiet, .sleep].contains(step)
+                for turn in 0...(step == .quiet ? 10 : 0) {
+                    if turn > 0 { time += 90 }
+                    let quiet = time - active
+                    ticks.append(Tick(time: time, step: step, listed: open && alone, quiet: quiet))
+                    switch step {
+                    case .output where open && alone: active = time; matters = true
+                    case .finish where open && alone: open = false; matters = true
+                    case .turn where open && alone, .assign where open && alone: alone = false; matters = true
+                    default: break
+                    }
+                    if open, alone, time - active >= 900, time - awake >= 900, !done, tries.count < 3, tries.last.map({ time - $0 >= 120 }) ?? true {
+                        expected.append(time)
+                        matters = true
+                        if step == .refused { tries.append(time) } else { done = true }
+                    }
+                }
+                if !matters { return nil }  // The same as waiting.
+                time += 60
+            }
+
+            w.clock += 100_000
+            let start = w.clock
+            watched(w)
+            w.sql("""
+                DELETE FROM orchestration_v2_projection_subagents;
+                DELETE FROM orchestration_v2_projection_runs WHERE run_id='lead-r2';
+                UPDATE orchestration_v2_projection_turn_items SET status='running',updated_at='\(w.iso(-840))' WHERE thread_id='lead';
+                """)
+            for tick in ticks {
+                w.clock = start + tick.time
+                let code = tick.quiet >= 900 ? selfWake : ""
+                let rows = tick.listed ? [waiting(w, ["code": code, "quiet": tick.quiet, "event": "e\(tick.time - tick.quiet)"])] : []
+                switch tick.step {
+                case .output: w.sql("UPDATE orchestration_v2_projection_turn_items SET updated_at='\(w.iso())' WHERE thread_id='lead'")
+                case .finish: w.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed',updated_at='\(w.iso())' WHERE thread_id='lead'")
+                case .turn: w.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('lead-r2','lead',2,'completed')")
+                case .assign: w.sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','w1','running','x',NULL,'x',NULL)")
+                default: break
+                }
+                w.answer = tick.step == .unconfirmed ? "uncertain" : tick.step == .refused ? "refused" : "notified"
+                var reserved: Data?
+                w.duringSend = { reserved = try? Data(contentsOf: w.state) }
+                await w.scan(rows)
+                if tick.step == .crash, let reserved { try! reserved.write(to: w.state) }
+            }
+            let got = w.sent.map { $0.time - start }
+            return got == expected && w.sent.allSatisfy { $0.thread == "lead" && $0.run == nil } ? nil
+                : "\(path.map(\.rawValue)): messages at \(got), not \(expected)"
+        }
     }
 
     static func escalates() async {
