@@ -5,17 +5,18 @@ import Foundation
 /// Sends one message to a thread on this Mac's T3 Code server through its MCP tool `t3_thread_send`.
 /// The `t3 thread send` command is not an alternative: it can queue a turn or answer an open question.
 struct SteeringTransport {
-    /// With `run`, steers that run only. Without it, starts a new turn on an idle lead.
-    /// Both first check the thread in T3 again, because the caller's view can be old.
+    /// With `run`, steers that run only. Without it, starts a new turn on an idle lead. With `after`, that turn must
+    /// directly follow this completed run, and no subagent may be pending that would wake the lead by itself.
+    /// Each one first checks the thread in T3 again, because the caller's view can be old.
     /// - steered: T3 confirmed delivery into `run`.
     /// - notified: T3 started or queued the new turn.
     /// - unavailable: not sent. T3 is not running, its reply is not valid, or the login is missing or expired.
     /// - refused: not sent. The thread is no longer ready for the message, or T3 rejected it.
     /// - uncertain: possibly sent. Repeating the call with the same `requestID` cannot deliver it twice.
-    static func send(thread: String, run: String?, message: String, requestID: String) async -> String {
+    static func send(thread: String, run: String?, after: String?, message: String, requestID: String) async -> String {
         guard let origin = LocalT3.origin(), let token = LocalT3.token(for: origin) else { return "unavailable" }
         return await MCPClient(origin: origin, token: token)
-            .deliver(thread: thread, run: run, message: message, requestID: requestID)
+            .deliver(thread: thread, run: run, after: after, message: message, requestID: requestID)
     }
 
     /// The open approvals of a worker on a linked machine, as item ID and start time, or nil when they are not known.
@@ -180,13 +181,13 @@ final class MCPClient {
         self.token = token
     }
 
-    func deliver(thread: String, run: String?, message: String, requestID: String) async -> String {
+    func deliver(thread: String, run: String?, after: String?, message: String, requestID: String) async -> String {
         guard !thread.isEmpty, !message.allSatisfy(\.isWhitespace), message.utf16.count <= 120_000,
               !requestID.isEmpty, requestID.utf16.count <= 256 else { return "refused" }
         let outcome: String
         do {
             try await open()
-            if try await isReady(thread, run: run) {
+            if try await isReady(thread, run: run, after: after) {
                 outcome = await dispatch(thread: thread, run: run, message: message, requestID: requestID)
             } else {
                 outcome = "refused"
@@ -233,7 +234,7 @@ final class MCPClient {
 
     /// The send tool steers whichever run is active and queues behind a busy one, so the expected state is checked here.
     /// Throws when any field is missing or has another type.
-    private func isReady(_ thread: String, run: String?) async throws -> Bool {
+    private func isReady(_ thread: String, run: String?, after: String?) async throws -> Bool {
         let page = try await tool("t3_thread_read", ["threadId": thread, "limit": 1, "maxCharsPerItem": 1, "runLimit": 50])
         guard let state = page["thread"] as? [String: Any], state["threadId"] as? String == thread,
               let status = state["status"] as? String, let active = state["activeRunId"], active is String || active is NSNull,
@@ -249,9 +250,22 @@ final class MCPClient {
             return status == "running" && active as? String == run && runs.first { $0.status == "running" }?.id == run
         }
         // A lead whose worker still runs has the status "waiting" after its own run completes. Its runs show that it is idle.
-        return ["completed", "waiting"].contains(status) && active is NSNull
-            && newest?.status == "completed" && newest?.id == latest as? String
-            && runs.allSatisfy { ["completed", "failed", "interrupted", "cancelled", "rolled_back"].contains($0.status) }
+        guard ["completed", "waiting"].contains(status), active is NSNull,
+              newest?.status == "completed", newest?.id == latest as? String,
+              runs.allSatisfy({ ["completed", "failed", "interrupted", "cancelled", "rolled_back"].contains($0.status) }) else { return false }
+        guard let after else { return true }
+        return try newest?.id == after && !hasPendingSubagent(state)
+    }
+
+    /// T3 wakes a lead when its subagent ends. Other background work, such as an open command, is no reason to hold back.
+    /// T3 omits the list when it is empty.
+    private func hasPendingSubagent(_ state: [String: Any]) throws -> Bool {
+        guard let tasks = (state["pendingBackgroundTasks"] ?? [Any]()) as? [[String: Any]] else { throw Failure.invalidReply }
+        let kinds = try tasks.map { task in
+            guard let kind = task["kind"] as? String else { throw Failure.invalidReply }
+            return kind
+        }
+        return kinds.contains("subagent")
     }
 
     /// The runs that T3 lists: newest first, with queued runs. A run is withdrawn if it was cancelled in the queue while an

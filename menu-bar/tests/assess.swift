@@ -252,12 +252,13 @@ private func checkMenu(_ name: String, _ got: [String], _ want: [String]) {
         func left(_ name: String, _ quiet: Int, code: String = "") -> [String: Any] {
             task(name, "rule", code: code, pending: 1, quiet: quiet, parent: "").merging(["lead_wait": 1]) { $1 }
         }
-        let leads = look([left("Recent", 120), left("Long", 900, code: "lead_command")])
+        let leads = look([left("Recent", 120), left("Long", 900, code: "lead_command"), left("Asking", 900, code: "waiting_input")])
         checkMenu("idle leads", tasks(leads), [
+            "Asking | Main | Needs your input · 1 open command · active 15 min ago",
             "Long | Main | Turn ended, 1 open command quiet for 15+ min · active 15 min ago",
             "Recent | Main | Turn ended · 1 open command · active 2 min ago",
         ])
-        checkMenu("idle lead attention", leads.tasks.filter(\.needsAttention).map(\.title), ["Long"])
+        checkMenu("idle lead attention", leads.tasks.filter(\.needsAttention).map(\.title), ["Asking", "Long"])
         let detail = look([task("T", progress: "unknown", pending: 1)]).tasks.first?
             .explanation(TimeText(now: now, timeZone: .gmt, locale: Locale(identifier: "en_GB"))) ?? ""
         for part in ["T\n", "Not enough evidence", "07:59:55", "1 open command", "may no longer be running"] { check("explanation has \(part)", detail.contains(part)) }

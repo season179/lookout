@@ -637,8 +637,8 @@ struct Steering {
     let folder: URL
     let database: String
     let now: () -> Int
-    /// Thread, run, message and request ID. Returns the outcome.
-    let send: (String, String?, String, String) async -> String
+    /// Thread, run to steer, completed run that a new turn must directly follow, message and request ID. Returns the outcome.
+    let send: (String, String?, String?, String, String) async -> String
     /// The worker's open approvals on its linked machine, as item ID and start time, or nil when they are not known.
     let approvals: (RemoteWorker) async -> [String: Int]?
     /// The most that linked machines can delay the messages to their own leads. Other approvals do not wait for them.
@@ -888,7 +888,9 @@ struct Steering {
 
         let text = message(group.rule, to: group.target, ready.map { ($0.row, state.incidents[key($0.row, group.rule)]) }, now: time)
         let issues = ready.map { _, stage, row in (key: key(row, group.rule), stage: stage, event: step(row, group.rule), revision: row.revision) }
-        if await !transmit(text, to: group.target, run: run, issues, time, &state) {
+        // T3 can start a turn between the checks above and the send, so the sender checks for this run again.
+        let after = group.rule.checks.contains(.idleLead) ? ready.first?.row.run : nil
+        if await !transmit(text, to: group.target, run: run, after: after, issues, time, &state) {
             for (index, _, _) in ready { held[index] = .unreadable }
         }
     }
@@ -900,8 +902,8 @@ struct Steering {
     }
 
     /// Records the message, sends it and records the outcome. Returns false when nothing was sent for lack of a record.
-    private func transmit(_ text: String, to target: String, run: String?, _ issues: [(key: String, stage: Stage, event: String, revision: String)],
-                          _ time: Int, _ state: inout State) async -> Bool {
+    private func transmit(_ text: String, to target: String, run: String?, after: String? = nil,
+                          _ issues: [(key: String, stage: Stage, event: String, revision: String)], _ time: Int, _ state: inout State) async -> Bool {
         let request = "lookout-\(UUID().uuidString.lowercased())"
         var reserved = state
         for (key, stage, event, revision) in issues {
@@ -913,7 +915,7 @@ struct Steering {
         // No record, no message. The reservation then must not reach a later save, or it would count as a send.
         do { try save(reserved) } catch { return false }
         state = reserved
-        let answer = await send(target, run, text, request)
+        let answer = await send(target, run, after, text, request)
         let outcome = ["steered", "notified", "unavailable", "refused"].contains(answer) ? answer : "uncertain"
         for issue in issues { state.incidents[issue.key]?.outcome = outcome }
         // If this write fails, the reservation stays on disk and counts as uncertain.

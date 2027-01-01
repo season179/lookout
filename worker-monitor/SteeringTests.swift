@@ -9,7 +9,8 @@ func expect(_ ok: Bool, _ note: String = "", line: Int = #line) {
     if !ok { failures += 1; print("FAIL line \(line): \(note)") }
 }
 
-struct Sent: Equatable { let thread: String, run: String?, text: String, request: String, time: Int }
+/// `after` is the completed run that a new turn must directly follow.
+struct Sent: Equatable { let thread: String, run: String?, after: String?, text: String, request: String, time: Int }
 
 /// A synthetic T3 database, a scan report and a clock.
 final class World {
@@ -211,8 +212,8 @@ final class World {
     }
 
     func deliver() async throws {
-        try await Steering(folder: folder, database: database, now: { self.onClock(); return self.clock }, send: { thread, run, text, request in
-            self.sent.append(Sent(thread: thread, run: run, text: text, request: request, time: self.clock))
+        try await Steering(folder: folder, database: database, now: { self.onClock(); return self.clock }, send: { thread, run, after, text, request in
+            self.sent.append(Sent(thread: thread, run: run, after: after, text: text, request: request, time: self.clock))
             self.duringSend()
             return self.answer
         }, approvals: { await self.ask($0) }, remoteTime: remoteTime).deliver()
@@ -320,7 +321,7 @@ struct SteeringTests {
         for code in leadFirst + workerFirst {
             let w = world(for: code), target = leadFirst.contains(code) ? "lead" : "w1"
             await w.scan([w.row(code)])
-            expect(w.sent.map(\.thread) == [target] && w.sent.first?.run == "\(target)-r1", "\(code) goes to \(target)")
+            expect(w.sent.map(\.thread) == [target] && w.sent.first?.run == "\(target)-r1" && w.sent.first?.after == nil, "\(code) goes to \(target)")
             expect(w.status() == "steered", code)
             guard let text = w.sent.first?.text else { continue }
             expect(text.hasPrefix("[Lookout]\n") && text.contains("\nNext: ") && !text.contains("CANARY"), text)
@@ -357,7 +358,7 @@ struct SteeringTests {
         await w.pass(45, rows)
         expect(w.sent.isEmpty, "a healthy wait sends nothing")
         await w.pass(1800, rows)
-        expect(w.sent.map(\.thread) == ["lead"] && w.sent.first?.run == nil, "one check through the lead: \(w.sent.map(\.thread))")
+        expect(w.sent.map(\.thread) == ["lead"] && w.sent.first?.run == nil && w.sent.first?.after == nil, "one check through the lead: \(w.sent)")
         expect(w.text().contains("- Worker w1: ") && !w.text().contains("CANARY"), w.text())
         // The wait clears and then looks lost. It is still the same wait.
         await w.pass(120) { [w.row("", "w1", ["background": true, "pending": 0])] }
@@ -388,7 +389,7 @@ struct SteeringTests {
         for cpu in ["active", "idle", "unknown"] {
             let w = idleLead()
             await w.scan([waiting(w, ["cpu": cpu, "command_elapsed": 938, "baseline": 0])])
-            expect(w.sent.map(\.thread) == ["lead"] && w.sent.first?.run == nil && w.status() == "notified", "\(cpu): \(w.advice())")
+            expect(w.sent.map(\.thread) == ["lead"] && w.sent.first?.run == nil && w.sent.first?.after == "lead-r1" && w.status() == "notified", "\(cpu): \(w.advice())")
             expect(w.text().contains("- This run: turn ended, no visible activity for 15m 0s, 1 open command, running for 15m 38s"), w.text())
             let text = w.text().lowercased()
             for part in ["can be a normal wait", "log, process or result", "leave it alone", "do not start a second copy", "do not stop, retry"] {
@@ -405,6 +406,7 @@ struct SteeringTests {
         let vetoes: [Case] = ["queued", "starting", "running", "waiting", "completed", "failed", "interrupted", "cancelled"].map { ("a newer \($0) run", newer($0)) }
             + ["running", "waiting", "failed", "interrupted", "cancelled", "rolled_back"].map { status in ("the run is \(status)", { $0.run("lead", is: status) }) } + [
             ("the user stopped the turn", { $0.item("lead", "run_interrupt_request", "completed", at: -950) }),
+            ("the user stopped the command", { $0.item("lead", "run_interrupt_request", "completed", at: -30) }),
             ("the command finished now", { $0.sql("UPDATE \(items) SET status='completed',updated_at='\($0.iso())' \(lead)") }),
             ("the command finished earlier", { $0.sql("UPDATE \(items) SET status='completed' \(lead)") }),
             ("new output", { $0.sql("UPDATE \(items) SET updated_at='\($0.iso())' \(lead)") }),
@@ -439,6 +441,18 @@ struct SteeringTests {
             change(w)
             await w.scan([waiting(w)])
             expect(w.sent.count == 1, "\(note): \(w.advice())")
+        }
+        // An open request needs the user. Lookout never wakes the lead for it, also if the request closed after the scan.
+        for (kind, type) in [("command", "approval_request"), ("user-input", "user_input_request")] {
+            for closed in [false, true] {
+                let w = idleLead()
+                w.request("a1", in: "lead", kind: kind, type: type, at: -950)
+                if closed { w.close("a1") }
+                for age in [30, 950] {
+                    await w.scan([waiting(w, ["code": "waiting_input", "signal": "waiting_input", "approval_age": age])])
+                    expect(w.sent.isEmpty && w.advice().hasSuffix("[Delivery: held, \(age < 60 ? "too early" : "needs you")]"), "\(type), closed \(closed): \(w.advice())")
+                }
+            }
         }
         // A worker never gets a turn this way, and neither does its lead.
         var w = idleLead()
@@ -498,7 +512,7 @@ struct SteeringTests {
     /// Every order of four events around the scan. Each event falls between a scan and its delivery, so the report is
     /// always one event behind T3. T3 never starts the turn that it confirmed, so only the history prevents a repeat.
     static func idleLeadSequences() async {
-        enum Step: String, CaseIterable { case wait, quiet, sleep, output, finish, turn, assign, unconfirmed, refused, crash }
+        enum Step: String, CaseIterable { case wait, quiet, sleep, output, finish, turn, assign, stop, ask, unconfirmed, refused, crash }
         let steps = Step.allCases, length = 4, shards = 8
         let count = (0..<length).reduce(1) { total, _ in total * steps.count }
         let results = await withTaskGroup(of: (wrong: [String], sent: Int).self) { group in
@@ -525,22 +539,24 @@ struct SteeringTests {
         /// What went wrong, or nil.
         @Sendable func sequence(_ path: [Step], _ w: World) async -> String? {
             // The requirements alone say when a message is due. Times count from the first scan.
-            struct Tick { let time: Int, step: Step, listed: Bool, quiet: Int }
-            var active = -840, awake = -900, open = true, alone = true, done = false, tries: [Int] = [], expected: [Int] = [], ticks: [Tick] = [], time = 0
+            struct Tick { let time: Int, step: Step, listed: Bool, quiet: Int, asked: Bool }
+            var active = -840, awake = -900, open = true, alone = true, asked = false
+            var done = false, tries: [Int] = [], expected: [Int] = [], ticks: [Tick] = [], time = 0
             for step in path {
                 if step == .sleep { time += 900; awake = time }
                 var matters = [.wait, .quiet, .sleep].contains(step)
                 for turn in 0...(step == .quiet ? 10 : 0) {
                     if turn > 0 { time += 90 }
                     let quiet = time - active
-                    ticks.append(Tick(time: time, step: step, listed: open && alone, quiet: quiet))
+                    ticks.append(Tick(time: time, step: step, listed: open && alone, quiet: quiet, asked: asked))
                     switch step {
                     case .output where open && alone: active = time; matters = true
                     case .finish where open && alone: open = false; matters = true
-                    case .turn where open && alone, .assign where open && alone: alone = false; matters = true
+                    case .turn where open && alone, .assign where open && alone, .stop where open && alone: alone = false; matters = true
+                    case .ask where open && alone && !asked: active = time; asked = true; matters = true
                     default: break
                     }
-                    if open, alone, time - active >= 900, time - awake >= 900, !done, tries.count < 3, tries.last.map({ time - $0 >= 120 }) ?? true {
+                    if open, alone, !asked, time - active >= 900, time - awake >= 900, !done, tries.count < 3, tries.last.map({ time - $0 >= 120 }) ?? true {
                         expected.append(time)
                         matters = true
                         if step == .refused { tries.append(time) } else { done = true }
@@ -556,17 +572,21 @@ struct SteeringTests {
             w.sql("""
                 DELETE FROM orchestration_v2_projection_subagents;
                 DELETE FROM orchestration_v2_projection_runs WHERE run_id='lead-r2';
+                DELETE FROM orchestration_v2_projection_runtime_requests;
+                DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='lead' AND type<>'command_execution';
                 UPDATE orchestration_v2_projection_turn_items SET status='running',updated_at='\(w.iso(-840))' WHERE thread_id='lead';
                 """)
             for tick in ticks {
                 w.clock = start + tick.time
-                let code = tick.quiet >= 900 ? selfWake : ""
+                let code = tick.asked ? "waiting_input" : tick.quiet >= 900 ? selfWake : ""
                 let rows = tick.listed ? [waiting(w, ["code": code, "quiet": tick.quiet, "event": "e\(tick.time - tick.quiet)"])] : []
                 switch tick.step {
-                case .output: w.sql("UPDATE orchestration_v2_projection_turn_items SET updated_at='\(w.iso())' WHERE thread_id='lead'")
-                case .finish: w.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed',updated_at='\(w.iso())' WHERE thread_id='lead'")
+                case .output: w.sql("UPDATE orchestration_v2_projection_turn_items SET updated_at='\(w.iso())' WHERE thread_id='lead' AND type='command_execution'")
+                case .finish: w.sql("UPDATE orchestration_v2_projection_turn_items SET status='completed',updated_at='\(w.iso())' WHERE thread_id='lead' AND type='command_execution'")
                 case .turn: w.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('lead-r2','lead',2,'completed')")
                 case .assign: w.sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','w1','running','x',NULL,'x',NULL)")
+                case .stop: w.item("lead", "run_interrupt_request", "completed")
+                case .ask where !tick.asked: w.question("q-\(tick.time)", in: "lead")
                 default: break
                 }
                 w.answer = tick.step == .unconfirmed ? "uncertain" : tick.step == .refused ? "refused" : "notified"
@@ -576,7 +596,7 @@ struct SteeringTests {
                 if tick.step == .crash, let reserved { try! reserved.write(to: w.state) }
             }
             let got = w.sent.map { $0.time - start }
-            return got == expected && w.sent.allSatisfy { $0.thread == "lead" && $0.run == nil } ? nil
+            return got == expected && w.sent.allSatisfy { $0.thread == "lead" && $0.run == nil && $0.after == "lead-r1" } ? nil
                 : "\(path.map(\.rawValue)): messages at \(got), not \(expected)"
         }
     }
@@ -1900,7 +1920,7 @@ struct SteeringTests {
                 let to = message.thread, note = "seed \(seed): \(message)"
                 expect(!pending.contains(to), "open request, \(note)")
                 expect(!stopped.contains(to), "interrupted, \(note)")
-                expect(idle.contains(to) ? to == "lead" && message.run == nil : message.run == "\(to)-r1", "run, \(note)")
+                expect((idle.contains(to) ? to == "lead" && message.run == nil : message.run == "\(to)-r1") && message.after == nil, "run, \(note)")
                 expect(message.time - last[to, default: 0] >= 120, "cooldown, \(note)")
                 expect(!message.text.contains("CANARY") && message.text.hasPrefix("[Lookout]\n"), "text, \(note)")
                 last[to] = message.time

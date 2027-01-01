@@ -278,11 +278,14 @@ priv fn query(at: str) -> str {
      GROUP BY m.run_id
     ),
     -- Leads that ended their turn without a result and left a command open. A later turn or an open assignment
-    -- means that something else follows up, so those do not count.
+    -- means that something else follows up, so those do not count. Neither does a stopped turn. T3 keeps it as
+    -- completed if the stop came after its end.
     lead_waits AS MATERIALIZED (
      SELECT r.run_id FROM runs r JOIN waits w ON w.run_id=r.run_id
      WHERE r.parent='' AND r.ended AND r.resumable AND NOT EXISTS(SELECT 1 FROM results o WHERE o.run_id=r.run_id)
        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_runs n WHERE n.thread_id=r.thread_id AND n.ordinal>r.ordinal AND n.requested_at<=r.ts)
+       AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.thread_id=r.thread_id AND i.run_id=r.run_id
+         AND i.type='run_interrupt_request' AND coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at)<=r.ts)
        AND NOT EXISTS(SELECT 1 FROM orchestration_v2_projection_turn_items i WHERE i.thread_id=r.thread_id AND i.type='subagent'
          AND (i.status IN ('pending','running','waiting') OR i.updated_at>r.ts)
          AND coalesce(json_extract(i.payload_json,'$.startedAt'),i.updated_at)<=r.ts

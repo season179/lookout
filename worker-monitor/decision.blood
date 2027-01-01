@@ -93,17 +93,17 @@ pub struct Sample {
 /// Returns the most important diagnostic code, or "" when nothing needs attention.
 /// The codes say what was observed. None of them proves that a worker is stuck.
 pub fn diagnose(s: Sample) -> str {
-    if s.lead_wait > 0 {
-        // The usual duration of the command explains a wait. CPU use does not: a loop is busy too.
-        let usual = s.baseline > 0 && s.command_elapsed / s.baseline < SLOW_FACTOR
-        return if s.quiet >= LEAD_SILENCE && !usual { "lead_command" } else { "" }
-    }
     let reported = !s.outcome.is_empty()
     if reported && s.pending > 0 {
         return "handoff"
     }
     if s.blocked > 0 {
         return "waiting_input"
+    }
+    if s.lead_wait > 0 {
+        // The usual duration of the command explains a wait. CPU use does not: a loop is busy too.
+        let usual = s.baseline > 0 && s.command_elapsed / s.baseline < SLOW_FACTOR
+        return if s.quiet >= LEAD_SILENCE && !usual { "lead_command" } else { "" }
     }
     if s.background > 0 {
         if s.unlisted >= UNLISTED_LIMIT { return "background_missing" }
@@ -216,6 +216,7 @@ priv fn draw_sample(mut t: std.Tape) -> Sample {
 test "decision: a reported result with pending commands is always a handoff" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let s = draw_sample(mut t)
+        s.lead_wait = t.pick(2)
         let expected = s.outcome != "" && s.pending > 0
         assert (diagnose(s) == "handoff") == expected
     }
@@ -224,6 +225,7 @@ test "decision: a reported result with pending commands is always a handoff" (se
 test "decision: a blocked thread waits for input unless a handoff is due" (seed: u64, mut t: std.Tape) {
     for _ in 0..200 {
         let s = draw_sample(mut t)
+        s.lead_wait = t.pick(2)
         let code = diagnose(s)
         assert (code == "waiting_input") == (s.blocked == 1 && code != "handoff")
     }
@@ -259,13 +261,17 @@ test "decision: a command that a lead left open needs 15 quiet minutes and three
     let usual: Vec<u64> = [0, 100, 900]
     let s = draw_sample(mut t)
     s.lead_wait = 1
+    // The scan never marks a lead that gave a result.
+    s.outcome = ""
     for _ in 0..200 {
+        s.blocked = t.pick(2)
         s.quiet = times[t.pick(12)]
         s.command_elapsed = times[t.pick(12)]
         s.baseline = usual[t.pick(3)]
-        // No other field counts, so a busy, repeated or blocked run gets the same answer.
+        // Only an open request comes first. No other field counts, so a busy or repeated run gets the same answer.
         let long_enough = s.baseline == 0 || (s.baseline == 100 && s.command_elapsed >= 300) || (s.baseline == 900 && s.command_elapsed >= 2700)
-        assert diagnose(s) == (if s.quiet >= 900 && long_enough { "lead_command" } else { "" })
+        let due = if s.quiet >= 900 && long_enough { "lead_command" } else { "" }
+        assert diagnose(s) == (if s.blocked == 1 { "waiting_input" } else { due })
     }
     assert !explain("lead_command").is_empty()
 }

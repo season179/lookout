@@ -15,6 +15,6 @@ code=0
 "$tmp/lookout-steer" send 2>/dev/null || code=$?
 [[ $code == 2 ]] || { echo 'FAIL: an unknown argument must stop with exit code 2' >&2; exit 1; }
 echo 'Steering build passed'
-swiftc -parse-as-library -warnings-as-errors Transport.swift TransportTests.swift -o "$tmp/transport-tests"
+swiftc -parse-as-library -warnings-as-errors -D STEERING_TESTS Transport.swift Steering.swift TransportTests.swift -o "$tmp/transport-tests"
 "$tmp/transport-tests"
 exit "$result"
