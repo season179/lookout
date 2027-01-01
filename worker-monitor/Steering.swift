@@ -306,8 +306,9 @@ final class T3 {
             guard parent.isEmpty, thread == row.id, own.status == "completed" else { throw Hold.resolved }
             if try isPutAway(row.id, at: row.observed) { throw Hold.closed }
             if try hasActiveWorker(row.id) { throw Hold.delegates }
+            if try backgroundTasks(row)?.needsUser == true { throw Hold.needsUser }
             // The quiet time is read again here, because a slow scan can miss output or the end of a command.
-            if try hasActivity(row.run, after: row.observed - Limit.leadQuiet + 1) { throw Hold.activity }
+            if try hasActivity(row.run, after: row.observed - Limit.leadQuiet + 1, orRequests: true) { throw Hold.activity }
         } else if !active, thread == row.id || !rule.checks.contains(.openCommand) {
             // An ended run cannot be steered, but its lead can still act on a command that it left open.
             throw Hold.ended
@@ -519,12 +520,14 @@ final class T3 {
         return start
     }
 
-    private func hasActivity(_ run: String, after time: Int) throws -> Bool {
+    /// With `orRequests`, a secret or link request counts too. The scan reads those only for an idle lead.
+    private func hasActivity(_ run: String, after time: Int, orRequests: Bool = false) throws -> Bool {
         try value("""
             SELECT 1 FROM orchestration_v2_projection_turn_items WHERE run_id=? AND updated_at>?
-              AND type IN ('command_execution','assistant_message','reasoning','file_change','file_search','web_search',
-                'dynamic_tool','tool_call','subagent','todo_list','approval_request','user_input_request') LIMIT 1
-            """, run, stamp(time)) != nil
+              AND (type IN ('command_execution','assistant_message','reasoning','file_change','file_search','web_search',
+                'dynamic_tool','tool_call','subagent','todo_list','approval_request','user_input_request')
+                OR ?='requests' AND type IN ('secret_request','link_request')) LIMIT 1
+            """, run, stamp(time), orRequests ? "requests" : "") != nil
     }
 
     /// A new message from the user or another agent. Lookout's own messages and T3's notices do not count.

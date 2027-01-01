@@ -6,7 +6,7 @@ import Foundation
 /// The `t3 thread send` command is not an alternative: it can queue a turn or answer an open question.
 struct SteeringTransport {
     /// With `run`, steers that run only. Without it, starts a new turn on an idle lead. With `after`, that turn must
-    /// directly follow this completed run, and no subagent may be pending that would wake the lead by itself.
+    /// directly follow this completed run, and no pending work may wait for a subagent or the user.
     /// Each one first checks the thread in T3 again, because the caller's view can be old.
     /// - steered: T3 confirmed delivery into `run`.
     /// - notified: T3 started or queued the new turn.
@@ -254,18 +254,19 @@ final class MCPClient {
               newest?.status == "completed", newest?.id == latest as? String,
               runs.allSatisfy({ ["completed", "failed", "interrupted", "cancelled", "rolled_back"].contains($0.status) }) else { return false }
         guard let after else { return true }
-        return try newest?.id == after && !hasPendingSubagent(state)
+        return try newest?.id == after && !waitsForOthers(state)
     }
 
-    /// T3 wakes a lead when its subagent ends. Other background work, such as an open command, is no reason to hold back.
-    /// T3 omits the list when it is empty.
-    private func hasPendingSubagent(_ state: [String: Any]) throws -> Bool {
+    /// T3 wakes a lead when its subagent ends, and only the user can end some work, such as a sign-in. Other background
+    /// work, such as an open command, is no reason to hold back. T3 omits the list when it is empty. T3 0.1.18 leaves
+    /// `needsUserAction` out of this reply, so the policy reads it from T3's database as well.
+    private func waitsForOthers(_ state: [String: Any]) throws -> Bool {
         guard let tasks = (state["pendingBackgroundTasks"] ?? [Any]()) as? [[String: Any]] else { throw Failure.invalidReply }
-        let kinds = try tasks.map { task in
-            guard let kind = task["kind"] as? String else { throw Failure.invalidReply }
-            return kind
+        let waits = try tasks.map { task in
+            guard let kind = task["kind"] as? String, let needsUser = (task["needsUserAction"] ?? false) as? Bool else { throw Failure.invalidReply }
+            return kind == "subagent" || needsUser
         }
-        return kinds.contains("subagent")
+        return waits.contains(true)
     }
 
     /// The runs that T3 lists: newest first, with queued runs. A run is withdrawn if it was cancelled in the queue while an

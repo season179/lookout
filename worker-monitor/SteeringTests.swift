@@ -39,7 +39,7 @@ final class World {
         sql("""
             PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;
             CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
-            CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, payload_json TEXT DEFAULT '{}');
+            CREATE TABLE orchestration_v2_projection_runs(run_id TEXT, thread_id TEXT, ordinal INTEGER, status TEXT, payload_json TEXT DEFAULT '{}', completed_at TEXT);
             CREATE TABLE orchestration_v2_projection_turn_items(thread_id TEXT, run_id TEXT, type TEXT, status TEXT, updated_at TEXT,
               payload_json TEXT NOT NULL DEFAULT '{}', turn_item_id TEXT, ordinal INTEGER);
             CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, node_id TEXT NOT NULL,
@@ -82,7 +82,7 @@ final class World {
         let lineage = lead.map { #"{"lineage":{"parentThreadId":"\#($0)","relationshipToParent":"subagent","rootThreadId":"\#(root)"}}"# } ?? #"{"lineage":{"parentThreadId":null}}"#
         sql("""
             INSERT INTO orchestration_v2_projection_threads VALUES('\(id)',NULL,NULL,'\(lineage)');
-            INSERT INTO orchestration_v2_projection_runs VALUES('\(id)-r1','\(id)',1,'running','{"startedAt":"\(iso(-1000))"}');
+            INSERT INTO orchestration_v2_projection_runs VALUES('\(id)-r1','\(id)',1,'running','{"startedAt":"\(iso(-1000))"}',NULL);
             """)
         item(id, "command_execution", "running", at: -900)
         if let lead {
@@ -303,7 +303,6 @@ struct SteeringTests {
                 """)
             w.run("w1", is: "completed")
             w.sql("""
-                ALTER TABLE orchestration_v2_projection_runs ADD COLUMN completed_at TEXT;
                 UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.providerThreadId','pt-1'),completed_at='\(w.iso(-3700))' WHERE run_id='w1-r1';
                 INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt-1','w1',1,
                   '{"pendingBackgroundTasks":\(code == "background_slow" ? #"[{"taskId":"b1","kind":"command","awaited":true}]"# : "[]")}','\(w.iso(-3700))');
@@ -403,6 +402,12 @@ struct SteeringTests {
         let threads = "orchestration_v2_projection_threads", items = "orchestration_v2_projection_turn_items", lead = "WHERE thread_id='lead'"
         let newer = { (status: String) in { (w: World) in w.sql("INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,status) VALUES('lead-r2','lead',2,'\(status)')") } }
         let thread = { (key: String, value: String) in { (w: World) in w.sql("UPDATE \(threads) SET payload_json=json_set(payload_json,'$.\(key)',\(value)) \(lead)") } }
+        // T3's list of background tasks for the lead's turn.
+        let listed = { (tasks: String) in { (w: World) in w.sql("""
+            UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.providerThreadId','pt-lead'),completed_at='\(w.iso(-900))' WHERE run_id='lead-r1';
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt-lead','lead',1,'{"pendingBackgroundTasks":[\(tasks)]}','\(w.iso(-900))');
+            """) } }
+        let command = #"{"taskId":"b1","kind":"command","awaited":true}"#, signIn = #"{"taskId":"b2","kind":"command","awaited":true,"needsUserAction":true}"#
         let vetoes: [Case] = ["queued", "starting", "running", "waiting", "completed", "failed", "interrupted", "cancelled"].map { ("a newer \($0) run", newer($0)) }
             + ["running", "waiting", "failed", "interrupted", "cancelled", "rolled_back"].map { status in ("the run is \(status)", { $0.run("lead", is: status) }) } + [
             ("the user stopped the turn", { $0.item("lead", "run_interrupt_request", "completed", at: -950) }),
@@ -414,6 +419,8 @@ struct SteeringTests {
             ("one of two commands finished", { $0.item("lead", "command_execution", "completed", at: -30) }),
             ("an open approval", { $0.request("a1", in: "lead", at: -950) }),
             ("an open question", { $0.question("q1", in: "lead", at: -950) }),
+            ("work that waits for the user", listed(signIn)),
+            ("a command beside work that waits for the user", listed("\(command),\(signIn)")),
             ("the user wrote", { $0.say("lead", "wait") }),
             ("another agent wrote", { $0.say("lead", "wait", by: "agent", via: "mcp") }),
             ("an open assignment", { $0.sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','w1','running','x',NULL,'x',NULL)") }),
@@ -424,7 +431,12 @@ struct SteeringTests {
             ("snoozed", { thread("snoozedUntil", "'\($0.iso(60))'")($0) }),
             ("now a worker", thread("lineage", "json('{\"parentThreadId\":\"w1\",\"relationshipToParent\":\"subagent\"}')")),
         ]
-        for (note, change) in vetoes {
+        let requests: [Case] = ["secret_request", "link_request"].flatMap { type -> [Case] in [
+            ("an open \(type)", { $0.item("lead", type, "waiting", at: -950) }),
+            ("a \(type) that closed a second ago", { $0.item("lead", type, "completed", at: -1) }),
+            ("a \(type) that closed less than 15 minutes ago", { $0.item("lead", type, "cancelled", at: -890) }),
+        ] }
+        for (note, change) in vetoes + requests {
             let w = idleLead()
             change(w)
             await w.scan([waiting(w)])
@@ -435,6 +447,9 @@ struct SteeringTests {
             ("the snooze is over", { thread("snoozedUntil", "'\($0.iso(-60))'")($0) }),
             ("a finished worker", { $0.sql("INSERT INTO orchestration_v2_projection_subagents VALUES('lead','w1','completed','x','x','x','acknowledged')") }),
             ("Lookout's own message", { $0.say("lead", "[Lookout]\nx", via: "mcp") }),
+            ("an ordinary command in T3's list", listed(command)),
+            ("a secret request that closed before", { $0.item("lead", "secret_request", "completed", at: -950) }),
+            ("a link request that closed before", { $0.item("lead", "link_request", "completed", at: -950) }),
         ]
         for (note, change) in harmless {
             let w = idleLead()
@@ -452,6 +467,21 @@ struct SteeringTests {
                     await w.scan([waiting(w, ["code": "waiting_input", "signal": "waiting_input", "approval_age": age])])
                     expect(w.sent.isEmpty && w.advice().hasSuffix("[Delivery: held, \(age < 60 ? "too early" : "needs you")]"), "\(type), closed \(closed): \(w.advice())")
                 }
+            }
+        }
+        // None of this changes what an active lead or a worker hears about its own work.
+        for thread in ["lead", "w1"] {
+            for code in ["quiet", "check_command"] {
+                let w = World()
+                w.sql("DELETE FROM orchestration_v2_projection_subagents WHERE child_thread_id<>'\(thread)'")
+                for type in ["secret_request", "link_request"] { w.item(thread, type, "completed", at: -1) }
+                w.sql("""
+                    UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.providerThreadId','pt-1') WHERE run_id='\(thread)-r1';
+                    INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt-1','\(thread)',1,'{"pendingBackgroundTasks":[\(signIn)]}','\(w.iso())');
+                    """)
+                if thread == "lead" { w.sql("DELETE FROM orchestration_v2_projection_subagents") }
+                await w.scan([w.row(code, thread)])
+                expect(w.sent.map(\.run) == ["\(thread)-r1"], "\(code) in \(thread): \(w.advice())")
             }
         }
         // A worker never gets a turn this way, and neither does its lead.

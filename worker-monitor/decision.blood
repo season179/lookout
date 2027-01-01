@@ -65,7 +65,7 @@ pub struct Sample {
     pub event: str = ""
     /// Newest command, edit, tool call or subagent ordinal plus one. Zero means no work step.
     pub step: u64 = 0
-    /// Age of the oldest open approval or question.
+    /// Age of the oldest open approval or question. For an idle lead, a secret or link request counts too.
     pub approval_age: u64 = 0
     /// Approval requests in the last ten minutes, answered or not.
     pub approvals: u64 = 0
