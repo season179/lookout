@@ -215,7 +215,7 @@ final class MCPClient {
             } else {
                 // One page answers both questions. Each answer stands on its own, so an unknown detail in one leaves the other.
                 let page = try await read(worker)
-                let approvals = try? await openApprovals(worker, page), activity = try? activity([page], worker)
+                let approvals = try? await openApprovals(worker, page), activity = try? activity(page, worker)
                 if approvals != nil || activity != nil { reading = RemoteReading(approvals: approvals, activity: activity) }
             }
         } catch {}
@@ -387,22 +387,37 @@ final class MCPClient {
 
     // MARK: Activity on a linked machine
 
-    /// Up to three pages, so that an open command or wait further back is not missed. What happens meanwhile is only on the
-    /// first page, so that one is read again at the end.
+    /// Up to three pages back, so that an open command or wait further back is not missed. What happens meanwhile is only on
+    /// the newest page, so that one is read again at the end. T3 numbers the items by their place in the thread, and ends a
+    /// page after a number of bytes, so both can move between two reads. Only an item that two pages show at the same place
+    /// proves that nothing between them is missing. Without one, nothing is known.
     private func deepLook(_ worker: Worker) async throws -> RemoteActivity {
-        var pages = [try await read(worker, limit: 100)]
-        while try !activity(pages, worker).complete, pages.count < 3, let position = pages[0]["earlierPosition"] as? Int {
-            pages.insert(try await read(worker, before: position, limit: 100), at: 0)
+        struct Place: Equatable { let id: String, position: Int }
+        func items(_ page: [String: Any]) throws -> [(place: Place, item: [String: Any])] {
+            guard let items = page["items"] as? [[String: Any]] else { throw Failure.invalidReply }
+            return try items.map {
+                guard let id = $0["itemId"] as? String, let position = $0["position"] as? Int else { throw Failure.invalidReply }
+                return (Place(id: id, position: position), $0)
+            }
         }
-        if pages.count > 1 { pages[pages.count - 1] = try await read(worker, limit: 100) }
-        return try activity(pages, worker)
+        var page = try await read(worker, limit: 100), all = try items(page), pages = 1
+        while pages < 3, try !activity(page, worker).complete, let first = all.first?.place {
+            let older = try await read(worker, before: first.position + 1, limit: 100), found = try items(older)
+            _ = try thread(older, worker)
+            guard found.last?.place == first else { throw Failure.invalidReply }
+            (all, pages) = (found + all.dropFirst(), pages + 1)
+            (page["items"], page["earlierPosition"]) = (all.map(\.item), older["earlierPosition"])
+        }
+        guard pages > 1 else { return try activity(page, worker) }
+        var latest = try await read(worker, limit: 100)
+        let found = try items(latest)
+        guard let first = found.first?.place, let index = all.firstIndex(where: { $0.place == first }) else { throw Failure.invalidReply }
+        (latest["items"], latest["earlierPosition"]) = ((all[..<index] + found).map(\.item), page["earlierPosition"])
+        return try activity(latest, worker)
     }
 
-    /// What the worker does, from pages in T3's order. The newest page is the last one that T3 sent, so the state and the runs
-    /// come from there. Throws when a field that matters is missing or has another type, or when the parts do not agree.
-    private func activity(_ pages: [[String: Any]], _ worker: Worker) throws -> RemoteActivity {
-        guard let page = pages.last else { throw Failure.invalidReply }
-        for page in pages.dropLast() { _ = try thread(page, worker) }
+    /// What the worker does. Throws when a field that matters is missing or has another type, or when the parts do not agree.
+    private func activity(_ page: [String: Any], _ worker: Worker) throws -> RemoteActivity {
         let state = try thread(page, worker), history = try history(page)
         guard let archived = state["archived"] as? Bool, let snoozed = state["snoozed"] as? Bool, let settled = state["settled"] as? Bool,
               let requests = state["pendingRequestCount"] as? Int, let active = state["activeRunId"], active is String || active is NSNull,
@@ -442,52 +457,49 @@ final class MCPClient {
             if !worker.known.contains(run) { waits = waits ?? .unclear } else if over, list.isEmpty { waits = waits ?? .newerRun }
         }
 
-        var items: [RemoteActivity.Item] = [], places: [String: Int] = [:], complete = false, signIn = false, others = false
-        for (index, page) in pages.enumerated() {
-            guard let list = page["items"] as? [[String: Any]] else { throw Failure.invalidReply }
-            if index == 0 { complete = page["earlierPosition"] as? Int == nil }
-            for item in list {
-                guard let id = item["itemId"] as? String, let position = item["position"] as? Int, let type = item["type"] as? String,
-                      let status = item["status"] as? String, let visibility = item["visibility"] as? String, let source = item["sourceThreadId"] as? String,
-                      let updated = (item["updatedAt"] as? String).flatMap(time) else { throw Failure.invalidReply }
-                let owner = item["runId"] as? String ?? ""
-                // The run began on this page if an item of an earlier run comes first.
-                if index == 0, items.isEmpty, !owner.isEmpty, owner != run, history.dropFirst(current + 1).contains(where: { $0.id == owner }) { complete = true }
-                // A thread also shows what it inherited from another one.
-                guard visibility == "local", source == worker.thread else { continue }
-                let text = item["text"] as? String ?? "", whole = item["textTruncated"] as? Bool == false
-                let open = ["pending", "running", "waiting"].contains(status), here = owner == run
-                var kind = RemoteActivity.Kind.work, command: String?
-                switch type {
-                case "command_execution":
-                    kind = .command
-                    // T3 adds the output only if the whole command fits.
-                    if whole || item["commandOutput"] is String { command = item["commandInput"] as? String }
-                case "assistant_message", "reasoning", "todo_list": kind = .talk
-                case "user_message": kind = .direction
-                case "dynamic_tool":
-                    let name = Self.toolName(text)
-                    guard Self.waitingTools.contains(name) else { break }
-                    kind = .talk
-                    if name == "t3_background_wait" {
-                        // The latest call counts. If T3 cut it off before its output, it may have asked for the user.
-                        if here { signIn = text.contains(#""needsUserAction":true"#) || !whole && !text.contains(#""output":"#) }
-                    } else if here, open {
-                        others = true
-                    }
-                case "subagent": if here, open { others = true }
-                case "secret_request", "link_request", "handoff_request", "feedback_request":
-                    if here, open { waits = waits ?? .needsUser }
-                case "run_interrupt_request": if here { waits = waits ?? .interrupted }
-                // T3 counts its open requests above, and an item can outlive its request.
-                case "approval_request", "user_input_request", "run_interrupt_result", "checkpoint", "notification", "system_notice", "error", "handoff", "fork": continue
-                default: break
+        guard let raw = page["items"] as? [[String: Any]] else { throw Failure.invalidReply }
+        var items: [RemoteActivity.Item] = [], range: (first: Int, last: Int)?, signIn = false, others = false
+        var complete = page["earlierPosition"] as? Int == nil
+        for item in raw {
+            guard let id = item["itemId"] as? String, let position = item["position"] as? Int, let type = item["type"] as? String,
+                  let status = item["status"] as? String, let visibility = item["visibility"] as? String, let source = item["sourceThreadId"] as? String,
+                  let updated = (item["updatedAt"] as? String).flatMap(time) else { throw Failure.invalidReply }
+            range = (range?.first ?? position, position)
+            let owner = item["runId"] as? String ?? ""
+            // The run began on this page if an item of an earlier run comes first.
+            if items.isEmpty, !owner.isEmpty, owner != run, history.dropFirst(current + 1).contains(where: { $0.id == owner }) { complete = true }
+            // A thread also shows what it inherited from another one.
+            guard visibility == "local", source == worker.thread else { continue }
+            let text = item["text"] as? String ?? "", whole = item["textTruncated"] as? Bool == false
+            let open = ["pending", "running", "waiting"].contains(status), here = owner == run
+            var kind = RemoteActivity.Kind.work, command: String?
+            switch type {
+            case "command_execution":
+                kind = .command
+                // T3 adds the output only if the whole command fits.
+                if whole || item["commandOutput"] is String { command = item["commandInput"] as? String }
+            case "assistant_message", "reasoning", "todo_list": kind = .talk
+            case "user_message": kind = .direction
+            case "dynamic_tool":
+                let name = Self.toolName(text)
+                guard Self.waitingTools.contains(name) else { break }
+                kind = .talk
+                if name == "t3_background_wait" {
+                    // The latest call counts. If T3 cut it off before its output, it may have asked for the user.
+                    if here { signIn = text.contains(#""needsUserAction":true"#) || !whole && !text.contains(#""output":"#) }
+                } else if here, open {
+                    others = true
                 }
-                let found = RemoteActivity.Item(id: id, run: owner, position: position, kind: kind, status: status,
-                                                updated: Int((updated.timeIntervalSince1970 * 1000).rounded()), command: command)
-                // Two pages can show the same item if T3 cut them at another place.
-                if let place = places[id] { items[place] = found } else { places[id] = items.count; items.append(found) }
+            case "subagent": if here, open { others = true }
+            case "secret_request", "link_request", "handoff_request", "feedback_request":
+                if here, open { waits = waits ?? .needsUser }
+            case "run_interrupt_request": if here { waits = waits ?? .interrupted }
+            // T3 counts its open requests above, and an item can outlive its request.
+            case "approval_request", "user_input_request", "run_interrupt_result", "checkpoint", "notification", "system_notice", "error", "handoff", "fork": continue
+            default: break
             }
+            items.append(.init(id: id, run: owner, position: position, kind: kind, status: status,
+                               updated: Int((updated.timeIntervalSince1970 * 1000).rounded()), command: command))
         }
 
         var tasks: [RemoteActivity.Task] = [], kinds: Set<String> = []
@@ -503,7 +515,8 @@ final class MCPClient {
         if kinds.contains("subagent") || others || blocked { waits = waits ?? .delegates }
         if kinds.contains("monitor") { waits = waits ?? .monitor }
         if !kinds.subtracting(["command"]).isEmpty { waits = waits ?? .otherWork }
-        return RemoteActivity(project: state["projectId"] as? String ?? "", run: run, phase: phase, waits: waits, items: items, complete: complete, tasks: tasks)
+        return RemoteActivity(project: state["projectId"] as? String ?? "", run: run, phase: phase, waits: waits, items: items, complete: complete,
+                              first: range?.first ?? 0, last: range?.last ?? -1, tasks: tasks)
     }
 
     /// Tools that only wait for other work or look at it, without the prefix of their server.

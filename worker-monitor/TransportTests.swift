@@ -144,6 +144,18 @@ private func item(_ id: String, _ type: String = "approval_request", _ status: S
     return item
 }
 
+/// The same numbers in every run (SplitMix64).
+private struct Dice: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ z >> 30) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ z >> 27) &* 0x94D0_49BB_1331_11EB
+        return z ^ z >> 31
+    }
+}
+
 /// An error of a T3 tool as T3 0.1.18 sends it.
 private func toolError(_ code: String, _ message: String) -> [String: Any] {
     let tag = "OrchestratorMcpFailure", text = try! JSONSerialization.data(withJSONObject: ["_tag": tag, "code": code, "message": message])
@@ -692,7 +704,7 @@ struct TransportTests {
         check("activity: the incident", incident?.activity == RemoteActivity(project: "p", run: "r1", phase: .completed, items: [
             .init(id: long, run: "r1", position: 1, kind: .command, status: "running", updated: (noon + 26) * 1000 + 60),
             .init(id: "m1", run: "r1", position: 1, kind: .talk, status: "completed", updated: (noon + 50) * 1000 + 60),
-        ], tasks: [.init(id: "call_7f", run: "r1", awaited: true)]), show(incident?.activity))
+        ], first: 1, last: 1, tasks: [.init(id: "call_7f", run: "r1", awaited: true)]), show(incident?.activity))
         check("activity: no extra request for it", incident?.approvals == [:] && incidentSteps == ["initialize", "notifications/initialized", "t3_thread_read", "DELETE"], incidentSteps)
         check("activity: one bounded page", incidentReads.filter { step($0) == "t3_thread_read" }.allSatisfy { arguments($0)["limit"] as? Int == 40 }, incidentSteps)
 
@@ -835,34 +847,119 @@ struct TransportTests {
         let unnamed = await activity(page(tasks: [["kind": "command", "taskId": "b1"]], with: ["projectId": nil]))
         check("activity: a task without a run, no project", unnamed?.tasks == [.init(id: "b1", run: nil, awaited: false)] && unnamed?.project == "", show(unnamed))
 
-        // The second look: no approvals, and up to three pages. Then the newest page again, because only that one shows what
-        // happened meanwhile.
-        func more(_ pages: [[String: Any]]) async -> (RemoteActivity?, [String], [Request]) {
-            let (found, steps, requests) = await look(pages, again: true)
-            check("second look: no approvals", found?.approvals == nil && !steps.contains("t3_pending_request"), steps)
-            return (found?.activity, steps, requests)
+        // The second look: no approvals, and up to three pages back. Then the newest page again, because only that one shows
+        // what happened meanwhile. This thread answers as T3 does: a position is the place of an item among all items, and a
+        // page also ends after a number of bytes. `sizes` has the items that fit, for each read.
+        struct Thread { var items: [[String: Any]], runs = [("r1", "running")], tasks: [[String: Any]] = [], changes: [String: Any?] = [:] }
+        func more(_ thread: Thread, _ sizes: [Int], then: [Int: (inout Thread) -> Void] = [:]) async -> (found: RemoteActivity?, last: Thread, reads: [[String: Any]]) {
+            final class Live: @unchecked Sendable { var thread: Thread, count = 0; let lock = NSLock(); init(_ thread: Thread) { self.thread = thread } }
+            let live = Live(thread)
+            let (found, steps, sent) = await look([], again: true) { name, request in
+                guard name == "t3_thread_read" else { return nil }
+                return live.lock.withLock {
+                    then[live.count]?(&live.thread)
+                    live.count += 1
+                    let now = live.thread, all = now.items.enumerated().map { $1.merging(["position": $0]) { $1 } }, arguments = arguments(request)
+                    let before = all.prefix(arguments["beforePosition"] as? Int ?? all.count)
+                    let shown = before.suffix(min(arguments["limit"] as! Int, sizes[min(live.count, sizes.count) - 1]))
+                    return content(request, page(Array(shown), now.runs, tasks: now.tasks, earlier: shown.count < before.count ? shown.startIndex : nil, with: now.changes))
+                }
+            }
+            let reads = sent.filter { step($0) == "t3_thread_read" }.map(arguments)
+            check("second look: only bounded reads", found?.approvals == nil && !steps.contains("t3_pending_request") && reads.count <= 4 && reads.allSatisfy { $0["limit"] as? Int == 100 }, steps)
+            return (found?.activity, live.thread, reads)
         }
-        for depth in 1...4 {
-            let pages = (1..<depth).map { page([item("f\($0)", "file_change", "completed", at: 50 - $0, ["position": 900 - $0])], earlier: 900 - $0) } + [page([stuck])]
-            let read = min(depth, 3), (found, steps, sent) = await more(Array(pages.prefix(read)) + [pages[0]])
-            let ids = [long] + (1..<depth).reversed().map { "f\($0)" }, reads = sent.filter { step($0) == "t3_thread_read" }.map(arguments)
-            check("second look: \(depth) pages", found?.complete == (depth <= 3) && found?.items.map(\.id) == (depth <= 3 ? ids : Array(ids.dropFirst())), show(found))
-            check("second look: positions \(depth)", reads.map { $0["beforePosition"] as? Int } == [nil] + (1..<read).map { 900 - $0 } + (depth > 1 ? [nil] : []) && reads.allSatisfy { $0["limit"] as? Int == 100 }, steps)
+        func edits(_ range: ClosedRange<Int>) -> [[String: Any]] { range.map { item("f\($0)", "file_change", "completed", at: 30) } }
+        func ids(_ found: RemoteActivity?) -> [String] { found?.items.map(\.id) ?? [] }
+        func at(_ reads: [[String: Any]]) -> [Int?] { reads.map { $0["beforePosition"] as? Int } }
+
+        // Pages of ten items. Two pages share one item, so the second page brings nine more.
+        for (count, before, complete) in [(10, [nil], true), (11, [nil, 2, nil], true), (19, [nil, 10, nil], true), (20, [nil, 11, 2, nil], true),
+                                          (28, [nil, 19, 10, nil], true), (29, [nil, 20, 11, nil], false)] as [(Int, [Int?], Bool)] {
+            let whole = [stuck] + edits(1...count - 1), (found, _, reads) = await more(Thread(items: whole), [10])
+            check("second look: \(count) items", found?.complete == complete && ids(found) == whole.suffix(28).map { $0["itemId"] as! String } && found?.last == count - 1
+                  && found?.first == count - min(count, 28), show(found))
+            check("second look: positions for \(count) items", at(reads) == before, reads)
         }
-        let edited = item("f1", "file_change", "completed", at: 40, ["position": 9]), newest = page([edited], earlier: 9)
-        let done = item(long, "command_execution", "completed", at: 45, ["commandInput": "CANARY command that T3 cut sho"])
-        let (moved, _, _) = await more([newest, page([stuck]), page([edited], [("r1", "completed")], earlier: 9)])
-        check("second look: the run ended between pages", moved?.phase == .completed && moved?.items.count == 2, show(moved))
-        let (cleared, _, _) = await more([page([edited], tasks: [waiting], earlier: 9), page([stuck]), newest])
+
+        // What happens between the reads is in the answer.
+        let fifteen = Thread(items: [stuck] + edits(1...14))
+        let (moved, _, _) = await more(fifteen, [10], then: [2: { $0.runs = [("r1", "completed")] }])
+        check("second look: the run ended between pages", moved?.phase == .completed && moved?.items.count == 15, show(moved))
+        var counted = fifteen
+        counted.tasks = [waiting]
+        let (cleared, _, _) = await more(counted, [10], then: [2: { $0.tasks = [] }])
         check("second look: the background command ended between pages", cleared?.tasks.isEmpty == true, show(cleared))
-        let (asked2, _, _) = await more([newest, page([stuck]), page([edited], earlier: 9, with: ["pendingRequestCount": 1])])
+        let (asked2, _, _) = await more(fifteen, [10], then: [2: { $0.changes["pendingRequestCount"] = 1 }])
         check("second look: a request came between pages", asked2?.waits == .request, show(asked2))
-        let (added, _, _) = await more([newest, page([stuck]), page([edited, item("f2", "file_change", "completed", at: 50, ["position": 10])], earlier: 9)])
-        check("second look: a step came between pages", added?.items.map(\.id) == [long, "f1", "f2"], show(added))
-        let (twice, _, _) = await more([newest, page([stuck]), page([done, edited], earlier: 1)])
-        check("second look: two pages with the same item", twice?.items.map(\.id) == [long, "f1"] && twice?.items.first?.status == "completed", show(twice))
-        let (other2, _, _) = await more([newest, page([stuck]), page([edited], earlier: 9, with: ["delegatedFrom": NSNull()])])
-        check("second look: another lead between pages", other2 == nil, show(other2))
+        for read in 0...2 {
+            let (other, _, _) = await more(fifteen, [10], then: [read: { $0.changes["delegatedFrom"] = NSNull() }, read + 1: { $0.changes = [:] }])
+            check("second look: another lead on page \(read)", other == nil, show(other))
+        }
+        let (fresh, _, _) = await more(fifteen, [10], then: [2: { $0.items[14] = item("f14", "command_execution", "failed", at: 50); $0.items += edits(15...15) }])
+        check("second look: the newest page shows the latest state", fresh?.items.suffix(2).map(\.status) == ["failed", "completed"] && fresh?.items.count == 16, show(fresh))
+
+        // A hundred items, with one that matters at place 50. New items or longer output move the start of the newest page past it.
+        let stop = item("i50", "run_interrupt_request", "completed", at: 30), known = item("i50", "command_execution", "running", at: 30, ["commandInput": "pnpm check", "textTruncated": false])
+        for (note, at, seen) in [("a stop", stop, { $0?.waits == .interrupted }), ("a command", known, { $0?.items.contains { $0.id == "i50" && $0.command == "pnpm check" } == true })] as [(String, [String: Any], (RemoteActivity?) -> Bool)] {
+            let whole = Thread(items: [stuck] + edits(1...49) + [at] + edits(51...99))
+            for grown in [0, 1, 2, 20, 49] {
+                for sizes in [[50], [50, 50, 49 - grown / 2]] {
+                    for read in [1, 2, 3] {
+                        let (found, last, _) = await more(whole, sizes, then: [read: { $0.items += edits(100...100 + grown) }])
+                        check("second look: \(note) at the edge, \(grown + 1) more before read \(read), \(sizes)", seen(found) && found?.complete == true && found?.items.count == last.items.count || grown == 49 && found == nil, show(found))
+                    }
+                }
+            }
+            // Without a shared item, something between two pages can be missing.
+            let breaks: [(String, [Int], [Int: (inout Thread) -> Void])] = [
+                ("more than a page is new", [50], [2: { $0.items += edits(100...160) }]),
+                ("an older run got an item", [50], [1: { $0.items.insert(item("late", "file_change", "completed", at: 50), at: 20) }]),
+                ("an older run got an item at the end", [50], [2: { $0.items.insert(item("late", "file_change", "completed", at: 50), at: 20) }]),
+                ("the user took the last turn back", [50], [1: { $0.items.removeLast(60) }]),
+                ("an item disappeared", [50], [2: { $0.items.remove(at: 20) }]),
+                ("nothing is left", [50], [2: { $0.items = [] }]),
+            ]
+            for (why, sizes, then) in breaks {
+                let (found, _, _) = await more(whole, sizes, then: then)
+                check("second look: \(note), \(why)", found == nil, show(found))
+            }
+        }
+
+        // Any growth, any cuts: the answer is nothing, or every item of the final thread from some place on.
+        var dice = Dice(state: 20_270_102), nothing = 0
+        for round in 1...150 {
+            let count = Int.random(in: 1...60, using: &dice), sizes = (0...4).map { _ in Int.random(in: 2...25, using: &dice) }
+            func some(_ id: String) -> [String: Any] {
+                [item(id, "file_change", "completed"), item(id, "checkpoint", "completed"), item(id, "assistant_message", "completed"), item(id, "command_execution", "running"),
+                 item(id, "run_interrupt_request", "completed")][[0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4].randomElement(using: &dice)!]
+            }
+            var then: [Int: (inout Thread) -> Void] = [:], grown = 0, mixed = false
+            for read in 1...3 where Bool.random(using: &dice) {
+                let new = (0..<Int.random(in: 0...6, using: &dice)).map { some("n\(read)-\($0)") }, late = Int.random(in: 0..<12, using: &dice), spot = Int.random(in: 0..<count, using: &dice)
+                grown += new.count
+                if late < 2 { mixed = true }
+                then[read] = { thread in
+                    thread.items += new
+                    if late == 0 { thread.items.insert(item("late\(read)", "file_change", "completed"), at: spot) }
+                    if late == 1 { thread.items.remove(at: min(spot, thread.items.count - 1)) }
+                }
+            }
+            let (found, last, reads) = await more(Thread(items: (0..<count).map { some("s\($0)") }), sizes, then: then)
+            let note = "second look, seed 20270102, round \(round)"
+            guard let found else {
+                // The last page must begin with an item that an earlier page showed.
+                let size = sizes[reads.count - 1], shown = sizes.prefix(reads.count - 1).reduce(2 - reads.count, +)
+                nothing += 1
+                check("\(note): nothing without a reason", mixed || size <= grown || size > grown + shown, "\(count) \(sizes) \(grown) \(at(reads))")
+                continue
+            }
+            let tail = last.items.enumerated().dropFirst(found.first), skipped = ["checkpoint"]
+            let expected = tail.filter { !skipped.contains($0.element["type"] as! String) }
+            check("\(note): a gap", found.last == last.items.count - 1 && found.items.map(\.id) == expected.map { $0.element["itemId"] as! String } && found.items.map(\.position) == expected.map(\.offset)
+                  && found.complete == (found.first == 0) && (found.waits == .interrupted) == tail.contains { $0.element["type"] as! String == "run_interrupt_request" }, "\(count) \(sizes) \(at(reads)) \(show(found))")
+        }
+        check("second look: most rounds have an answer", (1..<75).contains(nothing), nothing)
 
         // The whole path on 2 January 2027: T3's answers as they were, the real reads, the real policy and the real send. The
         // worker's command hung at 07:38:26, and its turn ended at 07:38:50 to wait for it. The lead resumed by itself at 07:44:41.

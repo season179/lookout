@@ -309,6 +309,7 @@ struct SteeringTests {
             group.addTask { await stallLimits() }
             group.addTask { await stallPages() }
             group.addTask { await stallEvidence() }
+            group.addTask { await stallGaps() }
             for seed in seeds { group.addTask { await stallSplits(seed) } }
             for seed in seeds { group.addTask { await stallSequence(seed) } }
         }
@@ -2061,8 +2062,9 @@ final class Remote {
 
     func show() {
         func page(_ count: Int?) -> RemoteActivity {
-            RemoteActivity(project: project, run: run, phase: phase, waits: waits, items: items.suffix(count ?? items.count),
-                           complete: complete && count ?? .max >= items.count, tasks: tasks)
+            let whole = count ?? .max >= items.count, shown = items.suffix(count ?? items.count)
+            return RemoteActivity(project: project, run: run, phase: phase, waits: waits, items: Array(shown), complete: complete && whole,
+                                  first: whole ? 0 : shown.first!.position, last: next, tasks: tasks)
         }
         w.doing[key] = page(first)
         w.deeper[key] = page(second)
@@ -2642,10 +2644,11 @@ extension SteeringTests {
                 r.step("c4", .command, "failed", command: "CANARY make")
                 await w.pass(1200) { [] }
             }
-            expect(w.stalls(since: start) == [after] && w.text().contains(fact) && w.confirmed.count == (after == 300 ? 1 : 2), "\(note) on the next page: \(w.stalls(since: start)) \(w.text()) \(String(describing: r.watch))")
+            expect(w.stalls(since: start) == [after] && w.text().contains(fact) && w.confirmed.count <= (after == 300 ? 1 : 2) + (fact.hasPrefix("a command") ? 3 : 0), "\(note) on the next page: \(w.stalls(since: start)) \(w.text()) \(String(describing: r.watch))")
         }
 
-        // Real changes that only the second look can see count from their own time, give or take one scan.
+        // Real changes that only the second look can see. For a command that Lookout knows, the change can be a moment ago. For
+        // one that it finds only now, the linked machine's own times tell.
         let changes: [(note: String, fact: String, change: (Remote) -> Void)] = [
             ("new output", "a command open", { $0.step("c1", .command, "running") }), ("its end", "run active, no new step", { $0.step("c1", .command) }),
             ("its failure", "run active, no new step", { $0.step("c1", .command, "failed") }),
@@ -2659,7 +2662,7 @@ extension SteeringTests {
                 await w.pass(210) { [] }
                 change(r)
                 await w.pass(1200) { [] }
-                expect(w.stalls(since: start) == [known ? 525 : 510] && w.text().contains(fact) && w.confirmed.count == 2, "\(note) on the next page, known \(known): \(w.stalls(since: start)) \(w.confirmed.count) \(w.text())")
+                expect(w.stalls(since: start) == [known ? 615 : 510] && w.text().contains(fact) && w.confirmed.count <= 2 + (fact.hasPrefix("a command") ? 3 : 0), "\(note) on the next page, known \(known): \(w.stalls(since: start)) \(w.confirmed.count) \(w.text())")
             }
         }
         var (w, r) = world(40) { _, r in r.step("c1", .command, "running"); talk(r); r.step("f1", .work) }
@@ -2774,6 +2777,183 @@ extension SteeringTests {
         expect(w.stalls(since: found) == [300] && w.confirmed.count == 1, "an item that only the second look finds: \(w.stalls(since: found)) \(w.confirmed.count)")
     }
 
+    /// Each of these once made Lookout speak too early, too often or never, because of items that no page showed.
+    static func stallGaps() async {
+        func page(_ r: Remote, _ count: Int? = 40) { r.first = count; r.show() }
+        func talk(_ r: Remote, _ count: Int = 40) { for _ in 1...count { r.step("t\(r.next)", .talk) } }
+
+        // The reported command of an earlier run is off the page, and the next run is silent. That is the same wait.
+        for (note, run) in [("the same run", "r1"), ("the next run", "r2")] {
+            let w = World(), r = Remote(w)
+            r.step("c1", .command, "running")
+            await w.scan([])
+            await w.pass(300) { [] }
+            expect(w.stalls.count == 1, "the first message: \(w.sent)")
+            if run == "r2" { w.assign("x1", run: "r2", task: "task-new"); r.turn("r2"); r.step("u2", .direction) }
+            r.step("f2", .work)
+            page(r, 1)
+            await w.pass(300) { [] }
+            for minutes in [5, 60] {
+                let before = w.confirmed.count
+                await w.pass(minutes * 60) { [] }
+                expect(w.stalls.count == 1 && (1...(minutes / 5 + 2)).contains(w.confirmed.count - before), "\(note), hidden for \(minutes) minutes: \(w.stalls.count) \(w.confirmed.count - before)")
+            }
+            // Then it ends where no page shows it. The silence after that is a new case.
+            if run == "r2" { r.run = "r1"; r.step("c1", .command); r.turn("r2") } else { r.step("c1", .command) }
+            let ended = w.clock
+            await w.pass(3600) { [] }
+            expect(w.stalls.count == 2 && w.stalls[1].time - ended <= 615 && w.text(1).contains("run active, no new step"), "\(note), after its end: \(w.stalls(since: ended)) \(w.text(1))")
+        }
+        // The same with new work at the end, which the page shows.
+        var w = World(), r = Remote(w)
+        r.step("c1", .command, "running")
+        await w.scan([])
+        await w.pass(300) { [] }
+        w.assign("x1", run: "r2", task: "task-new"); r.turn("r2"); r.step("f2", .work); page(r, 1)
+        await w.pass(1200) { [] }
+        r.run = "r1"; r.step("c1", .command); r.turn("r2"); r.step("f3", .work)
+        var start = w.clock + 15
+        await w.pass(900) { [] }
+        expect(w.stalls.count == 2 && w.stalls(since: start)[1] == 300, "new work after the end of the old command: \(w.stalls(since: start))")
+
+        // A known command changes off the page, but its time does not show that: it stays, or that machine's clock went back.
+        for (note, status, time) in [("ended with the same time", "completed", -285), ("ended, clock set back", "completed", -600), ("failed, clock set back", "failed", -600),
+                                     ("printed, clock set back", "running", -600)] {
+            for background in [false, true] where !background || status == "running" {
+                w = World(); r = Remote(w)
+                r.step("c1", .command, "running")
+                if background { r.end(waiting: "c1") }
+                start = w.clock
+                await w.scan([])
+                r.step("m1", .talk); page(r, 1)
+                await w.pass(285) { [] }
+                r.put("CANARY%3Aitem%3Ac1", .command, status, at: w.clock - 2220 + time)
+                await w.pass(300) { [] }
+                expect(w.sent.isEmpty, "\(note), background \(background): \(w.stalls(since: start))")
+                await w.pass(60) { [] }
+                expect(w.stalls.count == 1, "\(note), background \(background), then silence: \(w.stalls(since: start))")
+            }
+        }
+
+        // More items at once than a page shows. Whatever the page hides may be work.
+        let bursts: [(note: String, step: (Remote) -> Void)] = [
+            ("an edit", { $0.step("f2", .work) }), ("instructions", { $0.step("u2", .direction) }), ("a finished command", { $0.step("c2", .command) }), ("only talk", { $0.step("m1", .talk) }),
+        ]
+        for (note, step) in bursts {
+            for open in [true, false] {
+                w = World(); r = Remote(w)
+                if open { r.step("c0", .command, "running") }
+                page(r)
+                start = w.clock
+                await w.scan([])
+                await w.pass(270) { [] }
+                step(r); talk(r)
+                await w.pass(300) { [] }
+                expect(w.sent.isEmpty, "\(note) before 40 messages, command \(open): \(w.stalls(since: start))")
+                await w.pass(900) { [] }
+                expect(w.stalls(since: start) == [585], "\(note) before 40 messages, command \(open), then silence: \(w.stalls(since: start))")
+            }
+        }
+        // Forty messages that the page shows completely hide no work.
+        w = World(); r = Remote(w)
+        r.step("c0", .command, "running"); page(r)
+        start = w.clock
+        await w.scan([])
+        await w.pass(270) { [] }
+        talk(r)
+        await w.pass(600) { [] }
+        expect(w.stalls(since: start) == [300], "40 messages with no gap: \(w.stalls(since: start))")
+        // A command that starts there has its usual time from then on, and not from the last work before it.
+        w = World(); r = Remote(w)
+        page(r)
+        await w.scan([])
+        r.step("p1", .command, "running", command: "CANARY test")
+        await w.pass(420) { [] }
+        r.step("p1", .command, command: "CANARY test")
+        await w.pass(15) { [] }
+        expect(w.saved.passes?.values.map(\.times) == [[435]], "the usual time: \(String(describing: w.saved.passes))")
+        for _ in 1...15 { await w.pass(60) { [] }; r.step("m\(r.next)", .talk) }
+        let count = w.stalls.count
+        r.step("c1", .command, "running", command: "CANARY test"); talk(r)
+        start = w.clock
+        await w.pass(435 * 3) { [] }
+        expect(w.stalls.count == count, "within three times the usual time: \(w.stalls(since: start))")
+        await w.pass(300) { [] }
+        expect(w.stalls.count == count + 1 && w.text(count).contains("a command open, no new output or step seen for 21m") && w.text(count).contains("earlier passes took about 7m"), "after it: \(w.stalls(since: start)) \(w.text(count))")
+        // The reported command still hangs, and another one that hangs too came with the burst.
+        w = World(); r = Remote(w)
+        r.step("c0", .command, "running"); page(r)
+        await w.scan([])
+        await w.pass(300) { [] }
+        r.step("c1", .command, "running"); talk(r)
+        start = w.clock + 15
+        await w.pass(1200) { [] }
+        expect(w.stalls.count == 2 && w.stalls(since: start)[1] == 300 && w.text(1).contains("2 commands open"), "a second command behind the page: \(w.stalls(since: start)) \(w.text(1))")
+        // The same when T3 still lists the reported command, or when the page shows only messages to the worker after it.
+        for (note, listed, next, text) in [("the next run", true, true, "a command open"), ("the same run", true, false, "2 commands open"), ("only instructions", false, false, "a command open")] {
+            w = World(); r = Remote(w)
+            if listed { r.step("c0", .command, "running"); r.end(next ? .completed : .active, waiting: "c0") }
+            page(r)
+            await w.scan([])
+            await w.pass(300) { [] }
+            if next { w.assign("x1", run: "r2", task: "task-new"); r.turn("r2") }
+            r.step("c1", .command, "running")
+            for _ in 1...41 { r.step("u\(r.next)", listed ? .talk : .direction) }
+            start = w.clock + 15
+            await w.pass(1200) { [] }
+            expect(w.stalls.count == 2 && w.stalls(since: start)[1] == 300 && w.text(1).contains(text), "a hidden command after another message, \(note): \(w.stalls(since: start)) \(w.text(1))")
+        }
+        // Items that T3 removed, such as a turn that the user took back.
+        w = World(); r = Remote(w)
+        r.step("f1", .work); r.step("f2", .work)
+        await w.scan([])
+        await w.pass(270) { [] }
+        r.items.removeLast(); r.next -= 1; r.show()
+        start = w.clock + 15
+        await w.pass(600) { [] }
+        expect(w.stalls(since: start) == [300], "a removed item: \(w.stalls(since: start))")
+
+        // A command that the first look could not show printed something later, and then the worker talked.
+        for quiet in [0, 3600] { // How long the worker was silent before the first look.
+            w = World(); r = Remote(w)
+            r.items = []; r.step("c1", .command, "running", ago: quiet + 20); r.step("f1", .work, ago: quiet + 10); page(r, 1)
+            start = w.clock
+            await w.scan([])
+            await w.pass(195) { [] }
+            r.step("c1", .command, "running"); r.step("m1", .talk, ago: -5)
+            await w.pass(1200) { [] }
+            expect(w.stalls.count == 1 && (495...615).contains(w.stalls(since: start)[0]), "hidden output before a message, \(quiet) s: \(w.stalls(since: start))")
+        }
+
+        // The Mac's clock can go back too. An old wait for a second look then ends, and so does one for new work.
+        w = World(); r = Remote(w)
+        r.step("c1", .command, "running")
+        w.deaf = [r.key]
+        await w.scan([])
+        await w.pass(1500) { [] }
+        w.deaf = []
+        w.clock -= 600
+        start = w.clock + 15
+        await w.pass(600) { [] }
+        expect(w.stalls(since: start) == [300], "this Mac's clock went back: \(w.stalls(since: start))")
+        w = World(); r = Remote(w)
+        r.step("c1", .command, "running")
+        await w.scan([])
+        await w.pass(300) { [] }
+        w.clock -= 600
+        r.step("c1", .command); r.step("c2", .command, "running")
+        start = w.clock + 15
+        await w.pass(600) { [] }
+        expect(w.stalls.count == 2 && w.stalls(since: start)[1] == 300, "this Mac's clock went back after a message: \(w.stalls(since: start))")
+
+        // The history stays small, however many commands newer items hide.
+        w = World(); r = Remote(w)
+        page(r, 5)
+        for n in 1...120 { r.step("c\(n)", .command, "running"); if n % 4 == 0 { await w.pass(15) { [] } } }
+        let kept = r.watch?.commands.values.compactMap(\.position) ?? []
+        expect(kept.sorted() == Array((r.next - 44)...r.next), "many open commands: \(kept.sorted())")
+    }
+
     /// Nothing changes in these histories. So the lead hears once, 300 s after the first look, wherever T3 cuts the pages.
     static func stallSplits(_ seed: UInt64) async {
         var random = Random(state: seed &* 7919)
@@ -2800,7 +2980,7 @@ extension SteeringTests {
             let start = w.clock
             await w.scan([])
             await w.pass(1500) { [] }
-            expect(w.stalls.count == 1 && (300...(300 + (later + 14) / 15 * 15)).contains(w.stalls(since: start)[0]) && w.confirmed.count <= (later == 0 ? 1 : 2), "seed \(seed), history \(round), \(r.first!) and \(r.second!) of \(count) items: \(w.stalls(since: start)) \(w.confirmed.count) \(String(describing: r.watch))")
+            expect(w.stalls.count == 1 && (300...(300 + (later + 14) / 15 * 15)).contains(w.stalls(since: start)[0]) && w.confirmed.count <= (later == 0 ? 1 : 2) + (r.items.contains(where: \.isOpen) ? 4 : 0), "seed \(seed), history \(round), \(r.first!) and \(r.second!) of \(count) items: \(w.stalls(since: start)) \(w.confirmed.count) \(String(describing: r.watch))")
         }
     }
 
@@ -2937,9 +3117,10 @@ extension SteeringTests {
                         expect(!excused && w.clock - changed >= 300, "seed \(seed): a message after \(w.clock - changed) s, excused \(excused): \(log.suffix(8))")
                         told[subject, default: 0] += 1
                     }
-                    if !excused, w.clock - changed >= 345, told[subject] == nil {
+                    // With short pages, only a second look finds the end of a command. It then counts as a moment ago.
+                    if !excused, w.clock - changed >= (short ? 660 : 345), told[subject] == nil {
                         // Silence of the same run re-arms only ten minutes after the last message.
-                        let recent = w.stalls.last.map { w.clock - $0.time < 660 } ?? false
+                        let recent = w.stalls.last.map { w.clock - $0.time < (short ? 960 : 660) } ?? false
                         expect(recent, "seed \(seed): no message after \(w.clock - changed) s: \(log.suffix(8)) \(String(describing: r.watch))")
                     }
                 }
@@ -2947,7 +3128,7 @@ extension SteeringTests {
             expect(told.values.allSatisfy { $0 == 1 } && told.values.reduce(0, +) == w.stalls.count, "seed \(seed): one message for one piece of work: \(told)")
             expect(!w.stalls.isEmpty || seeds.count == 1, "seed \(seed) sent nothing")
             // With short pages, a command can end where only the second look finds it.
-            expect(short ? w.confirmed.count <= w.stalls.count * 2 + 5 : w.confirmed.count == w.stalls.count, "seed \(seed): a second look only for a message: \(w.confirmed.count) \(w.stalls.count)")
+            expect(short ? w.confirmed.count <= (w.clock - 1_800_000_000) / 300 : w.confirmed.count == w.stalls.count, "seed \(seed): a second look only for a message: \(w.confirmed.count) \(w.stalls.count)")
         }
     }
 }
