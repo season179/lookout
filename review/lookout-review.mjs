@@ -475,6 +475,7 @@ function release(ctx, options) {
   if (store.read(`${turn}.result`)) refuse(ended(store, turn));
   if (life === 'alive') refuse(`${value.check} still runs here as process ${value.pid}. A release never stops work. Wait for its result, or stop it yourself with "kill ${value.pid}". Then it saves its result as cancelled.`);
   if (life === 'its process ended, but a child still runs') refuse(`The worker of ${value.check} ended, but a child still runs in process group ${value.pid}. Wait until it ends. Then the work is free without a release.`);
+  if (life.startsWith('unclear')) refuse(`Process ${value.pid} has the number of the worker of ${value.check}, but another start time. Look at it with "ps -o pid,lstart,command -p ${value.pid}". If it is this check, wait until it ends. If it is another program, delete ${store.path('')} to free the work.`);
   if (!store.create(`${turn}.result`, { state: 'released', why: reason, check: value.check, task: ctx.task, turn, finishedAt: Date.now(), life })) refuse(ended(store, turn));
   return { data: { released: options.job }, text: `Released ${value.check} (${life}).` };
 }

@@ -56,6 +56,12 @@ test('the content of a caller counts, not only its name', (t) => {
     assert.equal(result.scope, 'full', line);
     assert.match(result.reasons, new RegExp(`is used in src/page\\.js, which touches ${risk}`));
   }
+  // An attribute or a stray zero byte makes a file binary for Git. It is still a user of the change.
+  for (const files of [{ '.gitattributes': 'src/other.js -diff\n', 'src/other.js': PAGE }, { 'src/other.js': `${PAGE}// \0\n` }]) {
+    const hidden = second(t, { files, repair: label });
+    assert.equal(hidden.scope, 'full');
+    assert.match(hidden.reasons, /src\/label\.js is used outside its area, for example in src\/other\.js/);
+  }
   const own = second(t, { files: { 'src/label.js': `${FILES['src/label.js']}${'// space\n'.repeat(9)}export const late = () => setTimeout(() => label, 9);\n` }, repair: { 'src/label.js': `${label['src/label.js']}${'// space\n'.repeat(9)}export const late = () => setTimeout(() => label, 9);\n` } });
   assert.match(own.reasons, /src\/label\.js touches timing/, 'the rest of the changed file uses the change too');
 

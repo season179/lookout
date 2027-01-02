@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { byId, make, sha } from './project.mjs';
+import { byId, make, relabel, reviewed, sha } from './project.mjs';
 import { until } from './sandbox.mjs';
 
 test('a candidate goes from edits to ready through the public commands', async (t) => {
@@ -67,6 +68,8 @@ test('a candidate goes from edits to ready through the public commands', async (
   assert.equal(box.git('count-objects', '-v'), objects, 'the helper adds nothing to the object store');
 });
 
+const ODD = [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.relative', 'true'], ['diff.odd.textconv', 'false'], ['diff.odd.xfuncname', '^export.*$'], ['diff.odd.binary', 'true'], ['diff.algorithm', 'patience'], ['diff.context', '9'], ['core.quotepath', 'true'], ['color.ui', 'always']];
+
 test('a diff does not change with the settings of a user or repository', (t) => {
   const box = make(t);
   box.commit({ 'src/b.js': 'export const b = 2;\n', '.gitattributes': '*.js diff=odd\n' });
@@ -74,9 +77,37 @@ test('a diff does not change with the settings of a user or repository', (t) => 
   box.cli('run');
   const before = box.handoff();
   writeFileSync(box.at('attributes'), '*.js diff=odd\n* -text\n');
-  for (const [name, value] of [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.odd.textconv', 'false'], ['diff.odd.xfuncname', '^export.*$'], ['diff.odd.binary', 'true'], ['core.attributesFile', box.at('attributes')], ['diff.algorithm', 'patience'], ['diff.context', '9'], ['core.fsmonitor', box.at('bin/check')]]) box.git('config', name, value);
+  for (const [name, value] of [...ODD, ['core.attributesFile', box.at('attributes')], ['core.fsmonitor', box.at('bin/check')]]) box.git('config', name, value);
   assert.equal(plain.code, 2, 'the changed shared file needs its checks first');
-  assert.equal(box.cli('verify', '--bundle', before.data.folder).code, 0);
+  const verify = () => box.cli('verify', '--bundle', before.data.folder);
+  assert.equal(verify().code, 0, verify().data?.problems.join('\n'));
+
+  // Git always reads this file, so a driver in it can change the bytes. Then a good handoff is refused, as the guide says.
+  const own = join(box.repo, '.git/info/attributes');
+  mkdirSync(dirname(own), { recursive: true });
+  writeFileSync(own, '*.js diff=odd\n');
+  assert.deepEqual([verify().code, verify().data.fresh], [3, false]);
+  assert.match(verify().data.problems.join(), /The repository gives another diff/);
+  rmSync(own);
+  assert.equal(verify().code, 0);
+});
+
+test('the commands in a brief give the hashed bytes in any folder and with any settings', (t) => {
+  const { box } = reviewed(t);
+  box.commit(Object.fromEntries(['src/with space é.js', 'src/日本.js', 'src/it\'s "x" \\.js', '-dash $HOME.js'].map((name) => [name, 'export {};\n'])));
+  box.write('.gitattributes', '*.js diff=odd\n');
+  const wide = relabel(box, 'three');
+  assert.equal(wide.scope, 'full');
+  box.record(wide);
+  const small = relabel(box, 'four');
+  assert.equal(small.scope, 'delta', small.reasons.join('\n'));
+  for (const [name, value] of ODD) box.git('config', name, value);
+  for (const item of [wide, small]) {
+    const commands = [...readFileSync(item.brief, 'utf8').matchAll(/```sh\n(.+) \| shasum -a 256\n```/g)].map((match) => match[1]);
+    const expected = [...(item.scope === 'delta' ? [item.deltaSha256] : []), item.patchSha256];
+    for (const cwd of [box.repo, join(box.repo, 'src')])
+      assert.deepEqual(commands.map((command) => sha(execSync(command, { cwd, env: box.env, maxBuffer: 1e8 }))).sort(), [...expected].sort(), `${item.scope} in ${cwd}`);
+  }
 });
 
 test('a handoff is fresh only for a clean worktree and an unchanged folder', (t) => {

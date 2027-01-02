@@ -5,28 +5,33 @@ import { basename, join, resolve } from 'node:path';
 import { realPath, refuse, sha256 } from './util.mjs';
 
 // Settings of the user or the repository must not change the diff or run a program.
-const SAFE = ['--no-pager', '-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', '-c', 'color.ui=false'];
+const ENV = { LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' };
+const commandIn = (folder, args) => ['--no-pager', '-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', '-c', 'color.ui=false', '-C', folder, ...args];
+// Git reads .gitattributes from its work tree. A diff runs inside the Git folder, where there is none, so a local diff
+// driver cannot change it. This works in every Git version. Only .git/info/attributes still counts.
+const DIFF_ENV = { GIT_ATTR_NOSYSTEM: '1' };
 const DIFF = [
-  '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.algorithm=myers',
+  '--git-dir=.', '--work-tree=.', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.algorithm=myers',
   '-c', 'diff.indentHeuristic=true', '-c', 'diff.context=3', '-c', 'diff.interHunkContext=0',
   '-c', 'diff.suppressBlankEmpty=false', '-c', 'diff.submodule=short',
-  // An empty tree instead of .gitattributes, so a local diff driver cannot change the header of a hunk (Git 2.43 or newer).
-  '-c', 'attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-c', 'core.attributesFile=/dev/null',
   'diff', '-O/dev/null', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
   '--src-prefix=a/', '--dst-prefix=b/', '--ignore-submodules=none',
 ];
-/** The command that a reviewer runs to get the same bytes. */
-export const diffCommand = (base, head) =>
-  ['git', ...DIFF, base, head].map((part) => (/^[\w./=:-]+$/.test(part) ? part : `'${part}'`)).join(' ');
+/** The command that a reviewer runs, in any folder of the repository. It has every setting that `diffOf` uses. */
+export const diffCommand = (base, head) => {
+  const folder = '"$(git rev-parse --git-dir)"';
+  const args = commandIn(folder, [...DIFF, base, head, '--']).map((part) => (part === folder || /^[\w./=:-]+$/.test(part) ? part : `'${part}'`));
+  return [...Object.entries({ ...ENV, ...DIFF_ENV }).map((pair) => pair.join('=')), 'git', ...args].join(' ');
+};
 
 const cleanEnv = () =>
   Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_')));
 
 export function git(repo, args, { input, env, codes = [0], raw = false } = {}) {
-  const run = spawnSync('git', [...SAFE, '-C', repo, ...args], {
+  const run = spawnSync('git', commandIn(repo, args), {
     input,
     maxBuffer: 2 ** 30,
-    env: { ...cleanEnv(), LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1', ...env },
+    env: { ...cleanEnv(), ...ENV, ...env },
   });
   if (run.error) throw run.error;
   if (!codes.includes(run.status))
@@ -37,10 +42,10 @@ const split = (text) => text.split('\0').filter(Boolean);
 
 /** The worktree, and an ID that all worktrees of one repository share. */
 export function openRepo(path) {
-  const [top, folder] = git(path, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir']).split('\n');
-  const common = realPath(folder);
+  const [top, own, shared] = git(path, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir']).split('\n');
+  const common = realPath(shared);
   const name = basename(common) === '.git' ? basename(resolve(common, '..')) : basename(common);
-  return { top: realPath(top), common, id: `${name.replace(/[^\w.-]/g, '_')}-${sha256(common).slice(0, 12)}` };
+  return { top: realPath(top), own, common, id: `${name.replace(/[^\w.-]/g, '_')}-${sha256(common).slice(0, 12)}` };
 }
 
 /** The full SHA of a commit. Branch names move, so only a SHA or HEAD is accepted. */
@@ -66,7 +71,7 @@ export const distance = (repo, older, newer) =>
 
 /** With `path`, only that file. */
 export const diffOf = (repo, from, to, path) =>
-  git(repo.top, [...DIFF, from, to, ...(path ? ['--', `:(literal)${path}`] : [])], { raw: true });
+  git(repo.own, [...DIFF, from, to, '--', ...(path ? [`:(literal)${path}`] : [])], { raw: true, env: DIFF_ENV });
 /** Changed paths with their status and modes. A rename is a deletion and an addition. */
 export function changesOf(repo, from, to) {
   const parts = split(git(repo.top, ['diff-tree', '-r', '-z', '--no-renames', '--ignore-submodules=none', from, to]));
@@ -154,16 +159,11 @@ export function blobsOf(run, ids) {
   });
 }
 
-/** Lines that contain one of `words`, from a commit or from a snapshot. */
-export function search(run, words, { at, paths = [] } = {}) {
-  if (words.length === 0) return [];
-  const out = run(
-    ['grep', '-nIzi', '--full-name', '-F', ...words.flatMap((word) => ['-e', word]),
-      ...(at ? [at] : ['--cached']), '--', ...(paths.length ? paths : ['.'])],
-    { codes: [0, 1] },
-  );
+/** Lines of a commit that contain `word`. Every file counts as text, because an attribute such as `-diff` would hide it. */
+export function search(repo, word, at) {
+  const out = git(repo.top, ['grep', '--text', '-n', '-z', '-i', '--full-name', '-F', '-e', word, at, '--', '.'], { codes: [0, 1] });
   return out.split('\n').filter(Boolean).flatMap((row) => {
     const [name, line, ...text] = row.split('\0');
-    return line === undefined ? [] : [{ path: at ? name.slice(at.length + 1) : name, line: Number(line), text: text.join('\0') }];
+    return line === undefined ? [] : [{ path: name.slice(at.length + 1), line: Number(line), text: text.join('\0') }];
   });
 }

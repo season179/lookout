@@ -14,7 +14,7 @@ function referencesTo(repo, at, path) {
   const word = CODE.test(file) || file.endsWith('.json') ? file.replace(/\.[^.]+$/, '') : file;
   if (word.length < 4 || GENERIC.test(word)) return { rows: [], why: `"${word}" is too general to search for` };
   const exact = new RegExp(`(?<![\\w-])${escape(word)}(?:\\.(?:[mc]?[jt]sx?|d\\.ts|json))?(?![\\w-]|\\.\\w)`, 'i');
-  const rows = search((args, options) => git(repo.top, args, options), [word], { at })
+  const rows = search(repo, word, at)
     .filter((row) => row.path !== path && !row.path.endsWith('.md') && exact.test(row.text))
     .map(({ path: from, line }) => ({ path: from, line }));
   return { rows, why: null };

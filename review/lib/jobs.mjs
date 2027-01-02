@@ -58,7 +58,13 @@ export const environmentChange = (before, after) =>
   [...new Set([...Object.keys(before), ...Object.keys(after)])].find((name) => before[name] !== after[name]);
 
 // Liveness. A worker leads its own process group, so a child that outlives it still counts.
-const startOf = (pid) => spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', TZ: 'UTC' } }).stdout?.trim() || null;
+// Linux counts the start of a process from the boot. Its `ps` turns that into a time, which moves with the clock.
+const startOf = (pid) => {
+  try {
+    return `tick ${readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[19]}`;
+  } catch {}
+  return spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', TZ: 'UTC' } }).stdout?.trim() || null;
+};
 const signalable = (pid) => {
   try {
     process.kill(pid, 0);
@@ -69,11 +75,11 @@ const signalable = (pid) => {
 };
 export function lifeOf(claim) {
   if (claim.worker) return 'reported elsewhere';
-  // The name of a machine can change while a check runs, so the process counts first.
-  const start = signalable(claim.pid) ? startOf(claim.pid) : null;
-  if (start && start === claim.started) return 'alive';
-  if (!start && signalable(-claim.pid)) return 'its process ended, but a child still runs';
-  return claim.host === hostname() ? 'dead' : `unknown: started on ${claim.host}`;
+  // The name of a machine can change while a check runs, so the process group counts first. Only its end proves that the
+  // work ended. Another start time proves nothing: a clock can change, and another program can have the same number.
+  if (!signalable(-claim.pid)) return claim.host === hostname() ? 'dead' : `unknown: started on ${claim.host}`;
+  if (!signalable(claim.pid)) return 'its process ended, but a child still runs';
+  return startOf(claim.pid) === claim.started ? 'alive' : 'unclear: its process number is in use, but with another start time';
 }
 
 /** One folder per run identity. Files are only added, so a number has one owner for ever. */

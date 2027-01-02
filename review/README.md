@@ -6,7 +6,7 @@ Example: a reviewer asks for one fix in a 19-file change, and the fix touches tw
 
 It works on this machine only. It never approves a change, cancels a review, pushes, or sends a message. It runs only the commands in your plan, and never one from the candidate, a log or a saved case. It is not part of the install or the release archive.
 
-**Needs:** Git and Node.js, with no packages to install. Tested with Node 24 on macOS. It should work on Linux and WSL, but nobody has tested that yet.
+**Needs:** Git and Node.js, with no packages to install. Tested on macOS with Node 24 and Git 2.54, and in a Linux arm64 sandbox with Node 26.15.1 and Git 2.39.5. Nobody has tried it on a live WSL machine yet.
 
 ## Use it
 
@@ -143,7 +143,7 @@ A result belongs to a command, the content of its inputs, and its environment. A
 - **One owner:** if several agents ask for the same work in one task, one runs it and the others see `already running`.
 - **Failures:** a failed check does not run again on the same inputs unless you give `--retry REASON`. A passed check repeats only if you also name it with `--only`.
 - **Faults:** the helper compares faults one by one. A lost fault blocks the change even if the total is better. Exit code 0 from `oracle-gaps` does not count as a pass, and a failed or incomplete run adds nothing to the known faults.
-- **Crashes:** if a worker dies, the work is free again after its last child process ends. `release` refuses work that still runs and shows its process id. It never stops a process.
+- **Crashes:** if a worker dies, the work is free again after its last child process ends. `release` refuses work that still runs, or that could still run, and shows its process id. It never stops a process.
 
 For a check on another machine, `claim --check ID --worker LABEL` reserves it and prints the command and an answer form. `finish --job JOB --result FILE` saves the answer, and `release` gives the reservation back. The helper trusts that answer and marks it as reported. It counts only for exactly the same commit content, because this machine cannot see what changed on the other one. You cannot reserve a check that uses `--gaps-of` or fault positions.
 
@@ -172,7 +172,8 @@ Both cases come from real work. Their paths, checks and findings are selected, r
 - A targeted fault check that skips known faults leads to a full review.
 - Work that started on another machine stays reserved until you save its answer or release it.
 - The helper cannot see programs that a check starts by itself, or files that it reads outside the repository. Declare them in `environment`.
-- A diff driver in `.git/info/attributes`, or Git before 2.43, can change the hash of a patch. `verify` then refuses a good handoff, and never accepts a bad one.
+- A diff driver in `.git/info/attributes` can change the hash of a patch. `verify` then refuses a good handoff, and never accepts a bad one. Remove the driver and run it again. A `.gitattributes` file has no effect.
+- After a crash, another program can get the process number of the worker. The work then stays reserved, because the helper cannot be sure that it ended. `release` tells you what to look at and how to free it.
 - A key with `~2` counts equal faults, so it can also move after an edit.
 
 State is in `~/.local/state/lookout-review`, or in `LOOKOUT_REVIEW_STATE`. It holds briefs, patches and logs, and only your user can read it. Delete a task folder when you no longer need it.

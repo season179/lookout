@@ -5,6 +5,35 @@ import test from 'node:test';
 import { FILES, byId, make } from './project.mjs';
 import { until } from './sandbox.mjs';
 
+test('another start time never frees work that can still run', async (t) => {
+  const box = make(t);
+  box.commit({ 'src/b.js': 'export const b = 2;\n' });
+  box.env.HOLD = box.at('hold');
+  writeFileSync(box.at('hold'), '');
+  box.write('src/a.js', FILES['src/a.js'] + '// clock\n');
+  const run = () => box.cli('run', '--only', 'a', '--background').data.results[0];
+  const { job } = run();
+  const [key] = job.split('/');
+  await until(() => box.runs('a') === 1, 'the check to start');
+  const file = execSync(`find '${box.at('state')}' -path '*${key}/1.claim.json'`, { encoding: 'utf8' }).trim();
+  const claim = JSON.parse(readFileSync(file, 'utf8'));
+  // After a clock change, `ps` on Linux gives another start time for the same process.
+  for (const started of ['Sat Jan  2 11:17:44 2027', null, `${claim.started}1`]) {
+    writeFileSync(file, JSON.stringify({ ...claim, started }));
+    assert.equal(run().action, 'already running', String(started));
+    const { state, why } = byId(box.cli('status').data.focused, 'a');
+    assert.equal(state, 'running');
+    assert.match(why, /another start time/);
+    const refused = box.cli('release', '--job', job, '--reason', 'it looks gone');
+    assert.equal(refused.code, 2);
+    assert.match(refused.err, new RegExp(`ps -o pid,lstart,command -p ${claim.pid}"`));
+  }
+  assert.equal(box.runs('a'), 1, 'the check never ran twice');
+  rmSync(box.at('hold'));
+  await until(() => byId(box.cli('status').data.focused, 'a').ok, 'the first run to finish');
+  assert.equal(run().action, 'reused');
+});
+
 test('a killed worker blocks a repeat while its child runs, and then frees the work', async (t) => {
   const box = make(t);
   box.commit({ 'src/b.js': 'export const b = 2;\n' });
