@@ -1,0 +1,751 @@
+{
+ "schema": 1,
+ "name": "Dashboard redesign with repeated recovery repairs",
+ "clock": "Times run from the dispatch on the Mac to the saved result from WSL. They are elapsed times, not computing time.",
+ "selection": "Paths, checks, findings and revisions are selected, renamed and incomplete. They show what the rules need, not everything that happened.",
+ "startKnown": false,
+ "base": "base",
+ "contributors": [
+  "anthropic:claude"
+ ],
+ "finals": [
+  "full suite"
+ ],
+ "areas": [],
+ "revisions": [
+  {
+   "id": "r1",
+   "parent": "base",
+   "delta": []
+  },
+  {
+   "id": "r2",
+   "parent": "r1",
+   "delta": [
+    {
+     "path": "src/guide.ts",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r3",
+   "parent": "r2",
+   "delta": [
+    {
+     "path": "src/routes/dashboard.tsx",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/components/filters.tsx",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/components/result.tsx",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r4",
+   "parent": "r3",
+   "delta": [
+    {
+     "path": "src/components/overview.tsx",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r5",
+   "parent": "r4",
+   "delta": [
+    {
+     "path": "src/lib/load-failure.ts",
+     "area": null,
+     "risks": [
+      "recovery",
+      "permissions"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/routes/marketing.tsx",
+     "area": null,
+     "risks": [
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r6",
+   "parent": "r5",
+   "delta": [
+    {
+     "path": "tests/calendar.test.ts",
+     "area": null,
+     "risks": [
+      "timing"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r7",
+   "parent": "r6",
+   "delta": [
+    {
+     "path": "src/lib/load-failure.ts",
+     "area": null,
+     "risks": [
+      "recovery",
+      "permissions"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/routes/marketing.tsx",
+     "area": null,
+     "risks": [
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r8",
+   "parent": "r7",
+   "delta": [
+    {
+     "path": "src/lib/access-queries.ts",
+     "area": null,
+     "risks": [
+      "recovery",
+      "permissions"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/components/group.tsx",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r9",
+   "parent": "r8",
+   "delta": [
+    {
+     "path": "src/routes/dashboard.tsx",
+     "area": null,
+     "risks": [
+      "recovery",
+      "permissions"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/routes/marketing.tsx",
+     "area": null,
+     "risks": [
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r10",
+   "parent": "r9",
+   "delta": [
+    {
+     "path": "src/components/group.tsx",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "tests/dashboard-views.test.ts",
+     "area": null,
+     "risks": [],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  }
+ ],
+ "events": [
+  {
+   "at": "64-65",
+   "from": 0,
+   "to": 1668,
+   "kind": "author",
+   "delivers": "r1",
+   "cause": "planned"
+  },
+  {
+   "at": "74-75",
+   "from": 1698,
+   "to": 1806,
+   "kind": "author",
+   "delivers": "r2",
+   "cause": "planned"
+  },
+  {
+   "at": "76-77",
+   "from": 1709,
+   "to": 2226,
+   "kind": "check",
+   "revision": "r1",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "failed"
+    }
+   ]
+  },
+  {
+   "at": "91-92",
+   "from": 1846,
+   "to": 2524,
+   "kind": "review",
+   "revision": "r2",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "narrow layout"
+    },
+    {
+     "id": "F2",
+     "severity": "blocking",
+     "topic": "narrow layout"
+    },
+    {
+     "id": "F3",
+     "severity": "blocking",
+     "topic": "narrow layout"
+    },
+    {
+     "id": "F4",
+     "severity": "blocking",
+     "topic": "address state"
+    },
+    {
+     "id": "F5",
+     "severity": "blocking",
+     "topic": "address state"
+    },
+    {
+     "id": "F6",
+     "severity": "blocking",
+     "topic": "row actions"
+    },
+    {
+     "id": "F7",
+     "severity": "blocking",
+     "topic": "contrast"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "107-108",
+   "from": 2252,
+   "to": 3710,
+   "kind": "author",
+   "delivers": "r3",
+   "cause": "repair"
+  },
+  {
+   "at": "133-134",
+   "from": 3746,
+   "to": 4122,
+   "kind": "author",
+   "delivers": "r4",
+   "cause": "unknown"
+  },
+  {
+   "at": "135-136",
+   "from": 3754,
+   "to": 4747,
+   "kind": "check",
+   "revision": "r4",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "failed",
+     "partial": "most views ran on r3, and only one on r4"
+    }
+   ]
+  },
+  {
+   "at": "147-148",
+   "from": 4156,
+   "to": 5167,
+   "kind": "review",
+   "revision": "r4",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "address state"
+    },
+    {
+     "id": "F2",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    },
+    {
+     "id": "F3",
+     "severity": "blocking",
+     "topic": "narrow layout"
+    },
+    {
+     "id": "F4",
+     "severity": "optional",
+     "topic": "wording"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "179-180",
+   "from": 5191,
+   "to": 7598,
+   "kind": "author",
+   "delivers": "r5",
+   "cause": "repair"
+  },
+  {
+   "at": "200-201",
+   "from": 7657,
+   "to": 8367,
+   "kind": "check",
+   "revision": "r5",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "202-203",
+   "from": 7664,
+   "to": 7823,
+   "kind": "check",
+   "revision": "base",
+   "runs": [
+    {
+     "check": "calendar test",
+     "result": "failed"
+    }
+   ]
+  },
+  {
+   "at": "204-205",
+   "from": 7673,
+   "to": 8697,
+   "kind": "review",
+   "revision": "r6",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    },
+    {
+     "id": "F2",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    },
+    {
+     "id": "F3",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    }
+   ],
+   "runs": [
+    {
+     "check": "focused tests",
+     "result": "passed",
+     "partial": "the PDF tool and the database were missing, so some tests could not run"
+    },
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "lint",
+     "result": "passed",
+     "partial": "only the changed files, and some of the repository checks"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "222-223",
+   "from": 7863,
+   "to": 7916,
+   "kind": "author",
+   "delivers": "r6",
+   "cause": "old test failure"
+  },
+  {
+   "at": "242-243",
+   "from": 8393,
+   "to": 8608,
+   "kind": "check",
+   "revision": "r6",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "257-258",
+   "from": 8716,
+   "to": 9558,
+   "kind": "author",
+   "delivers": "r7",
+   "cause": "repair",
+   "runs": [
+    {
+     "check": "focused tests",
+     "result": "passed"
+    },
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "lint",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "272-273",
+   "from": 9604,
+   "to": 10346,
+   "kind": "check",
+   "revision": "r7",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "274-275",
+   "from": 9605,
+   "to": 9678,
+   "kind": "check",
+   "revision": "r7",
+   "runs": [
+    {
+     "check": "access test",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "276-277",
+   "from": 9615,
+   "to": 10336,
+   "kind": "review",
+   "revision": "r7",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    },
+    {
+     "id": "F2",
+     "severity": "blocking",
+     "topic": "narrow layout"
+    },
+    {
+     "id": "F3",
+     "severity": "blocking",
+     "topic": "narrow layout"
+    },
+    {
+     "id": "F4",
+     "severity": "optional",
+     "topic": "filter chips"
+    }
+   ],
+   "runs": [
+    {
+     "check": "focused tests",
+     "result": "passed"
+    },
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "lint",
+     "result": "passed"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "298-299",
+   "from": 10366,
+   "to": 11008,
+   "kind": "author",
+   "delivers": "r8",
+   "cause": "repair"
+  },
+  {
+   "at": "300-301",
+   "from": 10371,
+   "to": 10404,
+   "kind": "check",
+   "revision": "r7",
+   "runs": [
+    {
+     "check": "motion comparison",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "324-325",
+   "from": 11041,
+   "to": 11470,
+   "kind": "check",
+   "revision": "r8",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "327-328",
+   "from": 11050,
+   "to": 11850,
+   "kind": "review",
+   "revision": "r8",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "narrow layout"
+    },
+    {
+     "id": "F2",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    },
+    {
+     "id": "F3",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    }
+   ],
+   "runs": [
+    {
+     "check": "focused tests",
+     "result": "passed"
+    },
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "lint",
+     "result": "passed"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "352-353",
+   "from": 11499,
+   "to": 12778,
+   "kind": "other",
+   "revision": "r8"
+  },
+  {
+   "at": "361-362",
+   "from": 11872,
+   "to": 12626,
+   "kind": "author",
+   "delivers": "r9",
+   "cause": "repair"
+  },
+  {
+   "at": "371-372",
+   "from": 12656,
+   "to": 13150,
+   "kind": "check",
+   "revision": "r9",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "failed"
+    }
+   ]
+  },
+  {
+   "at": "373-374",
+   "from": 12667,
+   "to": 13567,
+   "kind": "review",
+   "revision": "r10",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    }
+   ],
+   "runs": [
+    {
+     "check": "focused tests",
+     "result": "passed",
+     "partial": "one test file"
+    },
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "lint",
+     "result": "passed",
+     "partial": "two files"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "394-395",
+   "from": 13168,
+   "to": 13387,
+   "kind": "author",
+   "delivers": "r10",
+   "cause": "repair",
+   "runs": [
+    {
+     "check": "focused tests",
+     "result": "passed"
+    },
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "lint",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "405-406",
+   "from": 13424,
+   "to": 13573,
+   "kind": "check",
+   "revision": "r10",
+   "runs": [
+    {
+     "check": "browser QA",
+     "result": "passed"
+    }
+   ]
+  }
+ ],
+ "unknown": [
+  "The companies of authors and reviewers come from the work assignments. The case does not show which model ran. A live task needs that model in --executed.",
+  "The work before the first recorded message is missing, so the time to the first revision is a lower limit.",
+  "Changed files and their subjects come from the review reports. The repository was not read.",
+  "Checks by the author are in this case only for r7 and r10. Those of other revisions are left out, and no list of the focused tests is recorded. A repeat can be smaller than it looks, and other repeats can exist.",
+  "The topic names group the reported problems by subject. A person chose them.",
+  "The review in 373-374 started on r9 and moved to r10 while it worked. The QA in 135-136 mixed r3 and r4."
+ ]
+}

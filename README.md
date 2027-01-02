@@ -329,7 +329,7 @@ Naming both the context and the builder matters. Without them, Docker uses the c
 
 ## Services, upgrades, and packaging
 
-The [worker monitor guide](worker-monitor/README.md) covers the independent 15-second T3 job, local rules, optional `--steer` guidance, and optional decision models. The [investigation guide](investigation/README.md) covers the optional source-only Rust tools.
+The [worker monitor guide](worker-monitor/README.md) covers the independent 15-second T3 job, local rules, optional `--steer` guidance, and optional decision models. The [investigation guide](investigation/README.md) covers the optional source-only Rust tools. In a source checkout, the [review helper](review/README.md) prepares code reviews and tracks their checks.
 
 ### Managing and upgrading installed parts
 
