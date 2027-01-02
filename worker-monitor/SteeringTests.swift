@@ -359,6 +359,7 @@ struct SteeringTests {
             group.addTask { await stallTaskList() }
             group.addTask { await stallEndOrder() }
             group.addTask { await stallListOnlyWait() }
+            group.addTask { await stallReleaseClock() }
             for seed in seeds { group.addTask { await stallSplits(seed) } }
             for seed in seeds { group.addTask { await stallSequence(seed) } }
         }
@@ -3830,6 +3831,53 @@ extension SteeringTests {
             await w.pass(1800) { [] }
             expect(w.stalls.count == 1, "the same ID in another run: \(w.sent.map(\.time)) \(r.watch!)")
         }
+    }
+
+    /// This Mac's clock goes back after the worker stopped waiting for a command that only T3's list shows. The silence then
+    /// starts again at the new time, and the stored end of the wait must not lie after it.
+    static func stallReleaseClock() async {
+        /// The command is behind the page, in reach of a second look. The linked machine keeps its own time.
+        func world(next: Bool, _ status: String) async -> (World, Remote) {
+            let w = World(), r = Remote(w)
+            (r.first, r.second) = (3, 30)
+            r.items = []
+            r.step("c1", .command, status, ago: 900)
+            for n in 1...4 { r.step("f\(n)", .work) }
+            if next { w.assign("x1", run: "r2", task: "task-r2"); r.turn("r2"); r.step("u-r2", .direction); r.step("f5", .work) }
+            r.tasks = [.init(id: "c1", run: "r1", awaited: true)]; r.show()
+            await w.scan([])
+            await w.pass(195) { [] }
+            r.tasks = [.init(id: "c1", run: "r1", awaited: false)]; r.show()
+            await w.pass(30) { [] }
+            expect(w.sent.isEmpty, "before the clock goes back: \(w.sent.map(\.time))")
+            return (w, r)
+        }
+        func pass(_ w: World, _ r: Remote, _ seconds: Int, _ note: String) async {
+            for _ in 0..<(seconds / 15) {
+                await w.pass(15) { [] }
+                guard let watch = r.watch, watch.moved <= w.clock, watch.since <= w.clock else { return expect(false, "\(note), a time in the future: \(r.watch!)") }
+            }
+        }
+        for next in [false, true] {
+            for back in [60, 330, 600, 7200] {
+                // The item ended before the first look.
+                let (w, r) = await world(next: next, "completed"), note = "back by \(back) s, next run \(next)"
+                w.clock -= back
+                let start = w.clock + 15
+                await pass(w, r, 1500, note)
+                expect(w.stalls(since: start) == [300], "\(note): \(w.stalls(since: start))")
+            }
+        }
+        // It ends after that. Then the worker does one more step.
+        let back = 7200, (w, r) = await world(next: false, "running"), note = "back by \(back) s, then the end"
+        w.clock -= back
+        await pass(w, r, 105, note)
+        r.put("CANARY%3Aitem%3Ac1", .command, at: w.clock + back - 2220)
+        await pass(w, r, 210, note)
+        r.put("CANARY%3Aitem%3Af9", .work, at: w.clock + back - 2220)
+        let start = w.clock + 15
+        await pass(w, r, 900, note)
+        expect(w.stalls(since: start) == [300], "\(note) and a step: \(w.stalls(since: start))")
     }
 
     /// This Mac's clock goes back after a message. The waits between messages keep their length in real time.

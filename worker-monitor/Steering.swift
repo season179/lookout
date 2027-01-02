@@ -1344,7 +1344,7 @@ struct Steering {
         let shown = Set(seen.items.filter { $0.kind == .command }.map { digest([$0.id]) })
         func restarted(_ command: RemoteCommand) -> RemoteCommand {
             var command = command
-            if !steady { (command.seen, command.from) = (time, time) }
+            if !steady { (command.seen, command.from, command.freed) = (time, time, command.freed.map { _ in time }) }
             return command
         }
         let items = Dictionary(grouping: seen.items.filter { $0.kind == .command }) { name($0.id, of: digest([$0.run])) }
