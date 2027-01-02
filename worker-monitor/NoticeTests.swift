@@ -20,6 +20,8 @@ final class Mac {
         return mode == .works
     }
     func times(since start: Int) -> [Int] { banners.map { $0.time - start } }
+    /// The leads that the notifications on screen name.
+    var titles: [String] { screen.compactMap { id in banners.last { $0.notice.id == id }?.notice.thread }.sorted() }
 }
 
 /// One approval of one worker, here or on a linked machine.
@@ -406,14 +408,14 @@ extension SteeringTests {
             expect(w.mac.banners.map(\.notice.thread) == ["Title of lead"], "\(note): \(w.mac.banners)")
             end(w)
             await w.pass(15) { [] }
-            expect(w.mac.screen.isEmpty, "\(note) after it was shown")
+            expect(w.mac.titles == ["Title of lead2"], "\(note) after it was shown: \(w.mac.titles)")
             await w.pass(600) { [] }
-            expect(w.mac.banners.count == 1 && w.alerts.map(\.thread) == ["lead"], "\(note), later: \(w.mac.banners) \(w.alerts.map(\.thread))")
+            expect(w.mac.banners.count == 2 && w.alerts.map(\.thread) == ["lead"], "\(note), later: \(w.mac.banners) \(w.alerts.map(\.thread))")
             w = twoLeads()
             w.duringSend = { [unowned w] in end(w) }
             await w.scan([])
             await w.pass(600) { [] }
-            expect(w.mac.banners.isEmpty && w.alerts.map(\.thread) == ["lead"], "\(note) during the send: \(w.mac.banners)")
+            expect(w.mac.banners.map(\.notice.thread) == ["Title of lead2"] && w.alerts.map(\.thread) == ["lead"], "\(note) during the send: \(w.mac.banners)")
         }
 
         // T3 has no answer for the first lead, or cannot be asked. The other lead's empty answer does not count for it.
@@ -430,12 +432,12 @@ extension SteeringTests {
             await w.pass(15) { [] }
             expect(w.mac.screen.isEmpty, "\(note), and then an answer")
         }
-        // The other way round, its open approval does not count either.
+        // The other way round, the approval is the other lead's now.
         var w = twoLeads()
         await w.scan([])
         (w.linkedFor["lead"], w.linkedFor["lead2"]) = ([:], ["a1": w.clock])
         await w.pass(600) { [] }
-        expect(w.mac.screen.isEmpty && w.alerts.count == 1, "open for the other lead only: \(w.mac.screen) \(w.alerts.count)")
+        expect(w.mac.titles == ["Title of lead2"] && w.mac.banners.count == 2 && w.alerts.count == 1, "open for the other lead only: \(w.mac.titles) \(w.alerts.count)")
 
         // An answer about an earlier run is worth nothing, and it is worth nothing in the next sweep either.
         for gap in [0, 15, -5, -60] {
@@ -472,8 +474,9 @@ extension SteeringTests {
     }
 
     /// Two leads of one thread again, in all combinations of answers, changes and times, and in random orders of four sweeps.
-    /// The notification about the first lead has to stay until that lead's assignment ends, or an answer for that lead, about
-    /// the assignment as it still is, lacks the approval.
+    /// The notification about a lead has to stay until that lead's assignment ends, or an answer for that lead, about the
+    /// assignment as it still is, lacks the approval, or the approval is open for the other lead only. That one then has its
+    /// own notification. Each lead has one at most.
     static func leadSequences() async {
         enum Answer: CaseIterable { case open, empty, none }
         enum Change: CaseIterable { case nothing, run, damage, cancel, archive, otherRun, otherCancel }
@@ -516,20 +519,20 @@ extension SteeringTests {
             w.sql("DELETE FROM orchestration_v2_projection_subagents WHERE origin='app_owned'; UPDATE orchestration_v2_projection_threads SET archived_at=NULL")
             w.clock += 1000
             w.assign("r1"); w.assign("r1", to: "lead2", task: "task-r2")
-            // The first lead's assignment: whether it is open, whether its run can be read, and how often that run changed.
-            var open = true, readable = true, runs = 0
+            // For each lead's assignment: whether it is open, whether its run can be read, and how often that run changed.
+            var open = [true, true], readable = true, runs = [0, 0]
             func apply(_ change: Change) {
                 let run = { (task: String, value: String) in
                     w.sql("UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json,'$.remoteChild.runId',\(value)) WHERE subagent_id='\(task)'")
                 }
                 switch change {
                 case .nothing: break
-                case .run: runs += 1; readable = true; run("task-r1", "'n\(runs)'")
+                case .run: runs[0] += 1; readable = true; run("task-r1", "'n\(runs[0])'")
                 case .damage: readable = false; run("task-r1", "5")
-                case .cancel: open = false; w.finish("task-r1", "cancelled")
-                case .archive: open = false; w.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='lead'")
-                case .otherRun: run("task-r2", "'m\(w.clock)'")
-                case .otherCancel: w.finish("task-r2", "cancelled")
+                case .cancel: open[0] = false; w.finish("task-r1", "cancelled")
+                case .archive: open[0] = false; w.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='lead'")
+                case .otherRun: runs[1] += 1; run("task-r2", "'m\(runs[1])'")
+                case .otherCancel: open[1] = false; w.finish("task-r2", "cancelled")
                 }
             }
             func answer(_ step: Answer) -> [String: Int]? { step == .none ? nil : step == .open ? ["a1": w.clock] : [:] }
@@ -537,25 +540,299 @@ extension SteeringTests {
             w.duringSend = { apply(path.duringSend) }
             await w.scan([])
             w.duringSend = {}
-            var stays = open
-            let banners = stays ? 1 : 0
+            var shown: Int?, told: [Int] = []
             for (index, step) in ([nil] + path.steps.map(Optional.some)).enumerated() {
+                // What each lead's answer proves: true for open, false for cleared, nil for nothing.
+                var proof: [Bool?] = [true, true]
                 if let step {
                     w.clock += step.gap
                     if !step.late { apply(step.change) }
                     w.linkedFor = ["lead": answer(step.first), "lead2": answer(step.second)]
-                    let asked = (open, readable, runs)
+                    let asked = [open[0] && readable, open[1]], before = runs
                     w.duringAsk = { [unowned w] in w.duringAsk = {}; if step.late { apply(step.change) } }
                     await w.scan([])
                     w.duringAsk = {}
-                    if !open || asked == (true, true, runs) && readable && step.first == .empty { stays = false }
+                    for (lead, answer) in [step.first, step.second].enumerated() {
+                        let same = runs[lead] == before[lead] && (lead == 1 || readable)
+                        proof[lead] = !asked[lead] || answer == .none ? nil : answer == .open ? true : same ? false : nil
+                    }
                 }
-                if w.mac.screen.count != (stays ? 1 : 0) { return "sweep \(index): \(w.mac.screen.count) on screen" }
-                if w.mac.banners.count != banners { return "sweep \(index): \(w.mac.banners.count) banners" }
+                for lead in [0, 1] where !open[lead] { proof[lead] = false }
+                let owner = proof.firstIndex(of: true)
+                if let now = shown, owner.map({ $0 != now }) ?? (proof[now] == false) { shown = nil }
+                if let owner, !told.contains(owner) { told.append(owner); shown = owner }
+                let names = ["Title of lead", "Title of lead2"]
+                if w.mac.titles != shown.map({ [names[$0]] }) ?? [] { return "sweep \(index): \(w.mac.titles) on screen" }
+                if w.mac.banners.map(\.notice.thread) != told.map({ names[$0] }) { return "sweep \(index): \(w.mac.banners.count) banners" }
                 // An unconfirmed message is never sent again, and not to the other lead either.
                 if w.sent.map(\.thread) != ["lead"] { return "sweep \(index): sent to \(w.sent.map(\.thread))" }
             }
             return nil
+        }
+    }
+
+    /// T3 moves the thread to another lead, or the lead is blocked, while the approval stays open or clears.
+    static func leadChanges() async {
+        /// T3 answers only for the lead that the thread belongs to now.
+        func give(_ w: World, to lead: String?, open: Bool = true) {
+            w.linkedFor = ["lead": Optional<[String: Int]>.none, "lead2": Optional<[String: Int]>.none]
+            if let lead { w.linkedFor[lead] = .some(open ? ["a1": w.clock] : [:]) }
+        }
+        let blocks: [(note: String, block: (World, String) -> Void)] = [
+            ("open request", { $0.request("b1", in: $1) }), ("failed run", { $0.run($1, is: "failed") }),
+        ]
+
+        // The approval stays open for more than a day. Then its assignment ends, and a follow-up starts one sweep later.
+        for (answer, sends) in [("uncertain", 1), ("refused", 3)] {
+            for day in [50_000, 90_000, 200_000] {
+                let w = World()
+                w.answer = answer
+                w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock]
+                await w.scan([]); await w.pass(600) { [] }
+                w.clock += day
+                await w.scan([])
+                w.finish("task-r1", "cancelled")
+                await w.pass(15) { [] }
+                w.assign("r1", run: "r2", task: "task-r2", at: 0)
+                await w.pass(600) { [] }
+                expect(w.alerts.count == sends && w.mac.banners.count == 1, "\(answer), a follow-up after \(day): \(w.alerts.count) sends, \(w.mac.banners.count) banners")
+            }
+        }
+
+        for (note, block) in blocks {
+            // The approval clears while its lead is blocked. A machine that is only offline clears nothing.
+            var w = World()
+            w.answer = "uncertain"
+            w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock]
+            await w.scan([])
+            block(w, "lead")
+            w.linked = [:]
+            await w.pass(300) { [] }
+            expect(w.mac.screen.count == 1 && w.mac.calls.count == 1, "offline, and the lead has an \(note)")
+            w.linked["wsl/r1"] = [:]
+            await w.pass(15) { [] }
+            expect(w.mac.screen.isEmpty, "cleared, and the lead has an \(note)")
+            // The process ends during the send. Nothing is shown until an answer proves that the approval is still open.
+            for stillOpen in [true, false] {
+                w = World()
+                var saved = Data()
+                w.answer = "uncertain"
+                w.assign("r1"); w.linked["wsl/r1"] = ["a1": w.clock]
+                w.duringSend = { [unowned w] in saved = try! Data(contentsOf: w.state) }
+                w.mac.mode = .silent
+                await w.scan([])
+                try! saved.write(to: w.state)
+                (w.duringSend, w.mac.mode, w.linked) = ({}, .works, [:])
+                block(w, "lead")
+                await w.pass(300) { [] }
+                expect(w.mac.banners.isEmpty, "offline after a crash, and the lead has an \(note): \(w.mac.banners)")
+                w.linked["wsl/r1"] = stillOpen ? ["a1": w.clock] : [:]
+                await w.pass(300) { [] }
+                expect(w.mac.banners.count == (stillOpen ? 1 : 0) && w.alerts.count == 1, "then open \(stillOpen), and the lead has an \(note): \(w.mac.banners)")
+            }
+        }
+
+        // The thread goes to the other lead and back, again and again. Each lead has its notification once.
+        for answer in ["refused", "unavailable", "uncertain"] {
+            for (other, sends) in [(answer, answer == "uncertain" ? 1 : 3), ("steered", nil)] as [(String, Int?)] {
+                let w = twoLeads(answer)
+                for cycle in 0..<4 {
+                    give(w, to: "lead"); w.answer = answer
+                    await w.pass(cycle == 0 ? 15 : 150) { [] }
+                    give(w, to: "lead2"); w.answer = other
+                    await w.pass(150) { [] }
+                }
+                let titles = w.mac.banners.map(\.notice.thread), note = "\(answer) and \(other) in turns"
+                expect(titles == ["Title of lead"] + (other == answer || answer == "uncertain" ? ["Title of lead2"] : []), "\(note): \(titles)")
+                // A message that arrives starts a new series. Then there is one every two minutes in these 1050 seconds.
+                expect(w.alerts.count == sends ?? (answer == "uncertain" ? 1 : 9), "\(note): \(w.alerts.count) sends")
+                give(w, to: "lead2", open: false)
+                await w.pass(15) { [] }
+                expect(w.mac.screen.isEmpty, "\(note), and then cleared")
+            }
+        }
+
+        // No message about this approval can go out any more. Then its lead stops, and the thread is the other lead's.
+        let ends: [(note: String, end: (World) -> Void)] = [
+            ("cancelled", { $0.finish("task-r1", "cancelled") }), ("interrupted", { $0.item("lead", "run_interrupt_request", "completed") }),
+            ("archived", { $0.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='lead'") }), ("moved", { _ in }),
+        ]
+        for (answer, sends) in [("refused", 3), ("unavailable", 3), ("uncertain", 1)] {
+            for (note, end) in ends {
+                for (block, apply) in blocks + [("turn", { _, _ in })] {
+                    let w = twoLeads(answer), note = "\(answer), \(note), the other lead has an \(block)"
+                    give(w, to: "lead")
+                    await w.scan([]); await w.pass(600) { [] }
+                    expect(w.mac.titles == ["Title of lead"] && w.alerts.count == sends, "\(note): \(w.mac.titles)")
+                    end(w)
+                    w.answer = "steered"
+                    give(w, to: nil)
+                    await w.pass(300) { [] }
+                    // Nobody has proved yet whose approval it is, or that it is still open.
+                    expect(w.mac.titles == (note.contains("moved") ? ["Title of lead"] : []) && w.mac.banners.count == 1, "\(note), offline: \(w.mac.titles)")
+                    give(w, to: "lead2"); apply(w, "lead2")
+                    await w.pass(15) { [] }
+                    expect(w.mac.titles == ["Title of lead2"], "\(note), proved: \(w.mac.titles)")
+                    await w.pass(1500) { [] }
+                    expect(w.mac.banners.count == 2 && w.alerts.map(\.thread) == Array(repeating: "lead", count: sends), "\(note), later: \(w.alerts.map(\.thread))")
+                    give(w, to: "lead2", open: false)
+                    await w.pass(15) { [] }
+                    expect(w.mac.screen.isEmpty, "\(note), cleared")
+                }
+            }
+        }
+
+        // A history from before the notification had its own lead names the lead of the message.
+        for outcome in ["refused", "uncertain"] {
+            let w = twoLeads(outcome)
+            give(w, to: "lead")
+            await w.scan([]); await w.pass(600) { [] }
+            var old = try! JSONSerialization.jsonObject(with: Data(contentsOf: w.state)) as! [String: Any]
+            old["incidents"] = (old["incidents"] as! [String: [String: Any]]).mapValues { incident in
+                var incident = incident
+                incident["notice"] = (incident["notice"] as? [String: Any])?.filter { ["id", "tried", "shown"].contains($0.key) }
+                return incident
+            }
+            try! JSONSerialization.data(withJSONObject: old).write(to: w.state)
+            await w.pass(150) { [] }
+            expect(w.mac.banners.count == 1 && w.mac.titles == ["Title of lead"], "\(outcome), an older history: \(w.mac.banners)")
+            for lead in ["lead2", "lead", "lead2"] { give(w, to: lead); await w.pass(150) { [] } }
+            expect(w.mac.banners.map(\.notice.thread) == ["Title of lead", "Title of lead2"], "\(outcome), moves after an older history: \(w.mac.banners)")
+        }
+
+        // The list of earlier leads has an end.
+        let w = twoLeads()
+        give(w, to: "lead")
+        await w.scan([])
+        for index in 3...20 {
+            w.thread("lead\(index)"); w.assign("r1", to: "lead\(index)", task: "task-r\(index)")
+            w.finish("task-r\(index - 1)")
+            w.linkedFor = Dictionary(uniqueKeysWithValues: (["lead", "lead2"] + (3...20).map { "lead\($0)" }).map { ($0, $0 == "lead\(index)" ? ["a1": w.clock] : nil) })
+            await w.pass(15) { [] }
+        }
+        expect(w.mac.banners.count == 19 && w.mac.screen.count == 1 && w.alerts.count == 1, "many leads: \(w.mac.banners.count)")
+        expect(w.saved.incidents.values.allSatisfy { $0.notice?.told?.count == Limit.told }, "the list: \(w.saved.incidents.values.map { $0.notice?.told?.count ?? 0 })")
+    }
+
+    /// One approval, whose thread belongs to one lead at a time, as in T3. Every order of two events after each start, every
+    /// order of three after the limit, and random orders of eight. A quiet end follows in which everything works.
+    /// Each rule follows from the requirements alone.
+    static func ownerSequences() async {
+        enum Step: String, CaseIterable {
+            /// The thread goes to a lead. With `Only`, the other lead's assignment ends as well.
+            case first, second, firstOnly, secondOnly
+            case offline, clear, blocked, failed, refused, uncertain, steered, macSilent, macLate, macCrash, sendCrash
+            /// The assignment ends, and a follow-up starts after this sweep. And a day passes.
+            case pause, day
+        }
+        enum Start: String, CaseIterable { case refused, exhausted, uncertain, steered }
+        var paths: [(start: Start, path: [Step], gap: Int)] = []
+        for start in Start.allCases {
+            for a in Step.allCases { for b in Step.allCases { for gap in [15, 130] { paths.append((start, [a, b], gap)) } } }
+            for seed in seeds {
+                var random = Random(state: seed)
+                for index in 0..<10 { paths.append((start, (0..<8).map { _ in Step.allCases.randomElement(using: &random)! }, index % 2 == 0 ? 15 : 130)) }
+            }
+        }
+        // After the limit, T3 gets no more messages about this approval, so its answers change nothing.
+        let quiet = Step.allCases.filter { ![.refused, .uncertain, .steered, .sendCrash, .failed].contains($0) }
+        for a in quiet { for b in quiet { for c in quiet { paths.append((.exhausted, [a, b, c], 130)) } } }
+        let shards = 12, all = paths
+        let wrong = await withTaskGroup(of: [String].self) { group in
+            for shard in 0..<shards {
+                group.addTask {
+                    let real = twoLeads(), twin = twoLeads()
+                    var wrong: [String] = []
+                    for index in stride(from: shard, to: all.count, by: shards) {
+                        let (start, path, gap) = all[index], problems = await play(start, path, gap, real)
+                        // The notification never changes what is sent to a thread. After the limit, nothing is sent at all.
+                        var same = true
+                        if start != .exhausted {
+                            _ = await play(start, path, gap, twin, mac: false)
+                            same = real.sent.map { [$0.thread, "\($0.time - real.clock)"] } == twin.sent.map { [$0.thread, "\($0.time - twin.clock)"] }
+                        }
+                        if !problems.isEmpty || !same { wrong.append("\(start), \(path.map(\.rawValue)), \(gap): \(problems) same sends \(same)") }
+                    }
+                    return wrong
+                }
+            }
+            return await group.reduce(into: []) { $0 += $1 }
+        }
+        for note in wrong.sorted().prefix(3) { print("  \(note)") }
+        expect(wrong.isEmpty, "\(wrong.count) of \(all.count) wrong sequences with one lead at a time")
+
+        @Sendable func play(_ start: Start, _ path: [Step], _ gap: Int, _ w: World, mac: Bool = true) async -> [String] {
+            try? FileManager.default.removeItem(at: w.state)
+            w.sent = []; w.mac.calls = []; w.mac.banners = []; w.mac.screen = []
+            w.sql("DELETE FROM orchestration_v2_projection_subagents WHERE origin='app_owned'; DELETE FROM orchestration_v2_projection_runtime_requests; DELETE FROM orchestration_v2_projection_turn_items WHERE type='approval_request'")
+            w.clock += 1000
+            var owner = "lead", tasks = ["lead": "t1", "lead2": "t2"], count = 2, open = true, problems: [String] = []
+            for (lead, task) in tasks { w.assign("r1", to: lead, task: task) }
+            func follow(_ lead: String) {
+                count += 1
+                tasks[lead] = "t\(count)"
+                w.assign("r1", to: lead, run: "r\(count)", task: "t\(count)", at: 0)
+            }
+            // What T3 said about each message, and for how many leads a notification can have gone unconfirmed.
+            var outcomes: [String] = [], answer = start == .exhausted ? "refused" : start.rawValue, unconfirmed = 0
+            let begin: [Step?] = Array(repeating: nil, count: start == .exhausted ? 3 : 1)
+            for (index, step) in (begin + path.map(Optional.some) + [nil, nil, nil, nil]).enumerated() {
+                let steady = index < begin.count || index >= begin.count + path.count, before = owner
+                w.clock += index == 0 ? 0 : step == .day ? 90_000 : steady ? 130 : gap
+                switch step {
+                case .first, .firstOnly: owner = "lead"
+                case .second, .secondOnly: owner = "lead2"
+                case .clear: open = false
+                case .refused, .uncertain, .steered: answer = step!.rawValue
+                case .blocked: w.request("b\(index)-\(w.clock)", in: owner)
+                case .failed: w.run(owner, is: "failed")
+                default: break
+                }
+                if tasks[owner] == nil { follow(owner) }
+                let other = owner == "lead" ? "lead2" : "lead"
+                if [.firstOnly, .secondOnly].contains(step), let task = tasks[other] { w.finish(task); tasks[other] = nil }
+                if step == .pause { w.finish(tasks[owner]!); tasks[owner] = nil }
+                let online = step != .offline && step != .pause
+                w.linkedFor = ["lead": Optional<[String: Int]>.none, "lead2": Optional<[String: Int]>.none]
+                if online { w.linkedFor[owner] = .some(open ? ["a1": w.clock] : [:]) }
+                w.answer = answer
+                w.mac.mode = !mac || [.macSilent, .sendCrash].contains(step) ? .silent : [.macLate, .macCrash].contains(step) ? .late : .works
+                var saved: Data?
+                w.duringSend = { if step == .sendCrash { saved = try! Data(contentsOf: w.state) } }
+                w.mac.during = { if step == .macCrash { saved = try! Data(contentsOf: w.state) } }
+                let sends = w.sent.count, banners = w.mac.banners.count, screen = w.mac.screen
+                let valid = FileManager.default.fileExists(atPath: w.state.path) ? Set(w.saved.incidents.values.compactMap(\.notice?.id)) : []
+                await w.scan([])
+                if let saved { try! saved.write(to: w.state) }
+                let name = "Title of \(owner)"
+                for message in w.sent.dropFirst(sends) {
+                    if message.thread != owner || !open || !online || [.blocked, .failed].contains(step) { problems.append("\(index): sent to \(message.thread)") }
+                    if outcomes.last == "uncertain" || outcomes.suffix(3) == ["refused", "refused", "refused"] { problems.append("\(index): sent after \(outcomes)") }
+                    outcomes.append(step == .sendCrash ? "uncertain" : answer)
+                }
+                for banner in w.mac.banners.dropFirst(banners) {
+                    if banner.notice.thread != name || !open || !online { problems.append("\(index): a banner for \(banner.notice.thread)") }
+                    if outcomes.last == "steered" { problems.append("\(index): a banner although the lead knows") }
+                    if w.mac.mode == .late { unconfirmed += 1 }
+                }
+                // While the approval is this lead's, only the end of its assignment takes a good notification away.
+                let good = screen.intersection(valid).filter { id in w.mac.banners.contains { $0.notice.id == id && $0.notice.thread == name } }
+                if open, owner == before, step != .pause, !w.mac.screen.isSuperset(of: good) { problems.append("\(index): a good one is gone") }
+                // A machine that is offline proves nothing about the approval.
+                if step == .offline, mac, !w.mac.screen.isSuperset(of: screen.intersection(valid)) { problems.append("\(index): gone while offline") }
+                if step == .pause { follow(owner) }
+                if step == .blocked { w.sql("DELETE FROM orchestration_v2_projection_runtime_requests; DELETE FROM orchestration_v2_projection_turn_items WHERE type='approval_request'") }
+                if step == .failed { w.run(owner, is: "running") }
+            }
+            guard mac else { return problems }
+            let titles = w.mac.banners.map(\.notice.thread), name = "Title of \(owner)"
+            if titles.count > Set(titles).count + unconfirmed { problems.append("repeated: \(titles)") }
+            if open {
+                let knows = outcomes.last == "steered" && w.sent.last?.thread == owner
+                if !knows, !titles.contains(name) { problems.append("nobody was told about \(owner): \(titles)") }
+                if !w.mac.titles.allSatisfy({ $0 == name }) { problems.append("on screen: \(w.mac.titles) instead of \(owner)") }
+            } else if !w.mac.screen.isEmpty { problems.append("a notification outlived its approval") }
+            return problems
         }
     }
 

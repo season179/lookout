@@ -165,6 +165,8 @@ enum Limit {
     static let keep = 86400
     /// Workers on linked machines have as much room again, so neither kind can crowd out the other.
     static let incidents = 1000
+    /// Earlier leads that a notification remembers. T3 rarely moves a worker even once.
+    static let told = 8
     /// Workers on linked machines that one sweep asks about, and how many at the same time.
     static let remoteReads = 12
     static let remoteLanes = 3
@@ -231,8 +233,12 @@ struct Notice: Codable {
     /// Nil once the approval has cleared and the notification is withdrawn.
     var id: String?
     var tried: Int
-    /// An approval is shown once, even if its notification is withdrawn.
+    /// An approval is shown once for each lead, even if its notification is withdrawn.
     var shown = false
+    /// The lead that it names. Absent in an older history, where that is the lead that the message was for.
+    var lead: String?
+    /// Earlier leads of the same worker that had their notification.
+    var told: [String]?
 }
 
 /// A notification on this Mac. Unlike a message, it goes to a person, so it can name the lead's thread.
@@ -706,6 +712,10 @@ struct Steering {
         var starts: [String: Int]
     }
 
+    /// One approval and one lead: open with a lead that can take a message, open with one that cannot, or no longer this
+    /// lead's concern. Anything that T3 and the worker's machine do not prove now is unknown.
+    private enum Standing { case ready, blocked, gone, unknown }
+
     /// What a linked machine said about a worker.
     private struct RemoteAnswer { let worker: RemoteWorker, approvals: [String: Int]? }
 
@@ -794,7 +804,7 @@ struct Steering {
 
     /// Tells the person at this Mac about an open approval when the latest message about it failed or was not confirmed.
     /// T3's server takes no part in this. Nothing is sent to a thread again, and the request is left alone.
-    /// Each approval is shown once, also across restarts. Its notification is withdrawn when the approval clears. That is
+    /// Each approval is shown once for each lead, also across restarts. Its notification is withdrawn when the approval clears. That is
     /// tried until the app confirms it, even if the history has forgotten the approval by then.
     /// `answers` holds what linked machines said in this sweep: the open approvals of each worker that got an answer.
     private func tellUser(_ rows: [Row?], _ t3: T3?, _ answers: [RemoteWorker: Set<String>], _ start: Int, _ state: inout State) async {
@@ -809,44 +819,54 @@ struct Steering {
                     guard let found = try? t3.approvals(row) else { complete = false; continue }
                     for id in found.keys { open[approvalKey(id)] = row }
                 }
-                // T3 can add a run or a follow-up to an assignment at any time. The machine, the thread and the lead stay
-                // the same. Another lead can have work in the same thread, but this message was not for that one.
+                // T3 can add a run or a follow-up to an assignment at any time. The machine, the thread and the lead stay the same.
                 let current = try? t3.remoteWorkers()
-                for (key, incident) in known {
-                    let worker = current?.first { $0.lead == incident.target && key.hasPrefix(remoteKey($0)) }, row = open[key]
+                func worker(_ key: String, _ lead: String) -> RemoteWorker? { current?.first { $0.lead == lead && key.hasPrefix(remoteKey($0)) } }
+                func standing(_ key: String, _ lead: String) -> Standing {
+                    var isOpen = true
                     do {
                         if isRemote(key) {
-                            guard current != nil else { continue }
-                            guard let worker else { throw Hold.taskClosed }
+                            guard current != nil else { return .unknown }
+                            guard let worker = worker(key, lead) else { return .gone }
+                            // An answer is about one lead and the runs that were known then, so it proves nothing about others.
+                            isOpen = answers.contains { $0.key.lead == lead && $0.value.contains(key) }
+                            // This comes before the state of the lead, because an approval can clear while its lead is blocked.
+                            if !isOpen, answers[worker] != nil { return .gone }
                             _ = try t3.target(of: worker, after: start - 5)
-                            if !answers.contains(where: { $0.key.lead == incident.target && $0.value.contains(key) }) {
-                                // Without an answer in this sweep, nobody knows whether the approval is still open. An answer
-                                // is about one lead and the runs that were known then, so it proves nothing about others.
-                                guard answers[worker] != nil else { continue }
-                                throw Hold.resolved
-                            }
                         } else {
-                            guard let row else { throw complete ? Hold.resolved : .unreadable }
-                            _ = try t3.target(incident.target, for: row, approvalRule)
+                            guard let row = open[key] else { return complete ? .gone : .unknown }
+                            _ = try t3.target(lead, for: row, approvalRule)
                         }
-                    } catch let reason as Hold {
-                        switch reason {
-                        case .request, .notReady: break // The lead cannot take a message now, so a person is the only one left.
-                        case .closed, .newerRun, .ended, .interrupted, .taskClosed, .resolved:
-                            guard incident.notice?.id != nil else { continue }
-                            next.incidents[key]?.notice?.id = nil
-                            cleared = true
-                            continue
-                        default: continue
+                        return isOpen ? .ready : .unknown
+                    } catch {
+                        switch error as? Hold {
+                        case .request, .notReady: return isOpen ? .blocked : .unknown
+                        case .closed, .newerRun, .ended, .interrupted, .taskClosed, .resolved: return .gone
+                        default: return .unknown
                         }
                     }
+                }
+                for (key, incident) in known {
+                    // T3 can move a worker to another lead. Only an open approval in that lead's own answer proves it.
+                    let others = isRemote(key) ? answers.filter { $0.value.contains(key) }.map(\.key.lead).sorted() : []
+                    let owner = ([incident.target] + others).lazy.map { (lead: $0, standing: standing(key, $0)) }
+                        .first { $0.standing == .ready || $0.standing == .blocked }
+                    let named = incident.notice.map { $0.lead ?? incident.target }
+                    if let named, incident.notice?.id != nil, owner.map({ $0.lead != named }) ?? (standing(key, named) == .gone) {
+                        next.incidents[key]?.notice?.id = nil
+                        cleared = true
+                    }
+                    guard let owner, !incident.reached else { continue }
+                    // A new lead that can take a message gets one first, within the limit for this approval.
+                    if owner.lead != incident.target, owner.standing == .ready, incident.notSent, incident.attempts < Limit.attempts { continue }
+                    if incident.notice?.told?.contains(owner.lead) == true || named == owner.lead && incident.notice?.shown == true { continue }
                     // One notification for each lead at a time, so that several approvals or a failed attempt cannot flood the screen.
                     let recent = state.incidents.contains { other, earlier in
-                        isApproval(other) && earlier.target == incident.target && earlier.notice.map { (0..<Limit.cooldown).contains(time - $0.tried) } ?? false
+                        isApproval(other) && earlier.notice.map { ($0.lead ?? earlier.target) == owner.lead && (0..<Limit.cooldown).contains(time - $0.tried) } ?? false
                     }
-                    guard !incident.reached, incident.notice?.shown != true, !recent else { continue }
-                    due[incident.target, default: []].append((key, row?.id ?? worker.map(remoteKey) ?? key))
-                    titles[incident.target] = try? t3.title(of: incident.target)
+                    guard !recent else { continue }
+                    due[owner.lead, default: []].append((key, open[key]?.id ?? worker(key, owner.lead).map(remoteKey) ?? key))
+                    titles[owner.lead] = try? t3.title(of: owner.lead)
                 }
             } }
         } catch { (due, next, cleared) = ([:], state, false) }
@@ -856,7 +876,12 @@ struct Steering {
             let keys = found.map(\.key).sorted()
             // A repeated attempt keeps its ID, so macOS never shows the same one twice.
             let id = keys.compactMap { next.incidents[$0]?.notice?.id }.first ?? "approval-\(UUID().uuidString.lowercased())"
-            for key in keys { next.incidents[key]?.notice = Notice(id: id, tried: time) }
+            for key in keys {
+                guard let incident = next.incidents[key] else { continue }
+                var notice = Notice(id: id, tried: time, lead: lead, told: incident.notice?.told)
+                if let past = incident.notice, past.shown { notice.told = ((past.told ?? []) + [past.lead ?? incident.target]).suffix(Limit.told) }
+                next.incidents[key]?.notice = notice
+            }
             notices.append(MacNotice(id: id, thread: titles[lead] ?? "", text: noticeText(
                 workers: Set(found.map(\.worker)).count, linked: keys.allSatisfy(isRemote), failed: keys.allSatisfy { next.incidents[$0]?.notSent == true })))
             told += keys
@@ -898,6 +923,8 @@ struct Steering {
                 }
                 for answer in answers ?? [] {
                     known[answer.worker] = answer.approvals.map { Set($0.keys.map { approvalKey($0, of: answer.worker) }) }
+                    // For as long as it is open, its record must outlast a gap between two assignments.
+                    for key in known[answer.worker] ?? [] { state.incidents[key]?.seen = start }
                 }
                 state.remote = checks
             }
@@ -1040,9 +1067,16 @@ struct Steering {
         var reserved = state
         for (key, stage, event, revision) in issues {
             let earlier = state.incidents[key].flatMap { $0.stage == stage && !$0.reached ? $0.attempts : nil } ?? 0
-            // A notification names the lead that may not know. It has to go when another lead gets the message.
-            let past = state.incidents[key], notice = past?.target == target ? past?.notice : nil
-            if past?.notice?.id != notice?.id { reserved.withdrawing = 0 }
+            let past = state.incidents[key]
+            var notice = past?.notice
+            if let past, let named = notice.map({ $0.lead ?? past.target }) {
+                notice?.lead = named
+                // It names the lead that may not know, so it has to go when another lead gets the message.
+                if named != target, notice?.id != nil {
+                    notice?.id = nil
+                    reserved.withdrawing = 0
+                }
+            }
             reserved.incidents[key] = Incident(
                 stage: stage, target: target, outcome: "reserved", sent: time, since: time, seen: time,
                 event: event, revision: revision, attempts: earlier + 1, request: request, notice: notice)

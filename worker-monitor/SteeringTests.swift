@@ -243,6 +243,11 @@ struct SteeringTests {
             await notices()
             finish()
         }
+        if CommandLine.arguments.dropFirst().first == "owners" {
+            await leadChanges()
+            await ownerSequences()
+            finish()
+        }
         if CommandLine.arguments.dropFirst().first == "leads" {
             await idleLeads()
             await idleLeadSequences()
@@ -270,6 +275,8 @@ struct SteeringTests {
         await leads()
         await outcomes()
         await notices()
+        await leadChanges()
+        await ownerSequences()
         await approvals()
         await approvalRecovery()
         await approvalSequences()
