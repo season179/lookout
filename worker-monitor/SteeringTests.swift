@@ -4,13 +4,16 @@ import SQLite3
 // Synthetic tests of the delivery policy. A fake sender records messages. No T3 server, login or real database.
 
 var failures = 0, checks = 0
+private let counting = NSLock()
 func expect(_ ok: Bool, _ note: String = "", line: Int = #line) {
-    checks += 1
-    if !ok { failures += 1; print("FAIL line \(line): \(note)") }
+    counting.withLock {
+        checks += 1
+        if !ok { failures += 1; print("FAIL line \(line): \(note)") }
+    }
 }
 
-/// `after` is the completed run that a new turn must directly follow.
-struct Sent: Equatable { let thread: String, run: String?, after: String?, text: String, request: String, time: Int }
+/// `after` is the completed run that a new turn must directly follow. With `workers`, an open assignment does not hold it back.
+struct Sent: Equatable { let thread: String, run: String?, after: String?, workers: Bool, text: String, request: String, time: Int }
 
 /// A synthetic T3 database, a scan report and a clock.
 final class World {
@@ -23,12 +26,16 @@ final class World {
     var onClock: () -> Void = {}
     /// The open approvals that linked machines report, by "machine/thread". A missing entry is a machine that cannot be read.
     var linked: [String: [String: Int]] = [:]
+    /// What linked machines show about a worker's progress, by "machine/thread".
+    var doing: [String: RemoteActivity] = [:]
     /// Linked workers whose machine never answers.
     var silent: Set<String> = []
     /// Runs while a linked machine is asked, after T3's assignments were read.
     var duringAsk: () -> Void = {}
-    var remoteTime = Duration.seconds(6)
-    private(set) var asked: [String] = [], askedRuns: [String: [String]] = [:], mostAtOnce = 0
+    /// The same for the second look before a message about progress.
+    var duringConfirm: () -> Void = {}
+    var remoteTime = Duration.seconds(6), confirmTime = Duration.seconds(3)
+    private(set) var asked: [String] = [], confirmed: [String] = [], askedRuns: [String: [String]] = [:], mostAtOnce = 0
     private var asking = 0, watched = false
     private let lock = NSLock()
     private var db: OpaquePointer?, requests = 0
@@ -153,19 +160,22 @@ final class World {
             """)
     }
 
-    private func ask(_ worker: RemoteWorker) async -> [String: Int]? {
+    private func ask(_ worker: RemoteWorker, again: Bool) async -> RemoteReading? {
         let key = "\(worker.environment)/\(worker.thread)"
         let waits = lock.withLock {
-            asked.append(key)
+            if again { confirmed.append(key) } else { asked.append(key) }
             askedRuns[key] = worker.runs
             asking += 1
             mostAtOnce = max(mostAtOnce, asking)
-            duringAsk()
+            if again { duringConfirm() } else { duringAsk() }
             return silent.contains(key)
         }
         defer { lock.withLock { asking -= 1 } }
         if waits { try? await Task.sleep(for: .seconds(60)); return nil }
-        return lock.withLock { linked[key] }
+        return lock.withLock {
+            if again { return doing[key].map { RemoteReading(activity: $0) } }
+            return linked[key] == nil && doing[key] == nil ? nil : RemoteReading(approvals: linked[key], activity: doing[key])
+        }
     }
 
     /// The user or T3 closes a request.
@@ -213,10 +223,10 @@ final class World {
 
     func deliver() async throws {
         try await Steering(folder: folder, database: database, now: { self.onClock(); return self.clock }, send: { thread, run, after, text, request in
-            self.sent.append(Sent(thread: thread, run: run, after: after, text: text, request: request, time: self.clock))
+            self.sent.append(Sent(thread: thread, run: run, after: after?.run, workers: after?.workers ?? false, text: text, request: request, time: self.clock))
             self.duringSend()
             return self.answer
-        }, approvals: { await self.ask($0) }, remoteTime: remoteTime).deliver()
+        }, look: { await self.ask($0, again: $1) }, remoteTime: remoteTime, confirmTime: confirmTime).deliver()
     }
 
     /// Repeats a scan every 15 seconds.
@@ -251,6 +261,10 @@ struct SteeringTests {
             await approvalSequences(linked: true)
             finish()
         }
+        if CommandLine.arguments.dropFirst().first == "stalls" {
+            await linkedStalls()
+            finish()
+        }
         await routes()
         await escalates()
         await backgroundWaits()
@@ -269,11 +283,28 @@ struct SteeringTests {
         await withdrawnTurns()
         await unwatchedWorkers()
         await approvalSequences(linked: true)
+        await linkedStalls()
         await pauses()
         await files()
         await largeTask()
         for seed in seeds { await simulate(seed) }
         finish()
+    }
+
+    /// Each of these has its own worlds, so they run side by side. The last ones measure real time and run alone.
+    static func linkedStalls() async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await stallReplay() }
+            group.addTask { await stallSignals() }
+            group.addTask { await stallProgress() }
+            group.addTask { await stallWaits() }
+            group.addTask { await stallDurations() }
+            group.addTask { await stallRaces() }
+            group.addTask { await stallRepeats() }
+            group.addTask { await stallLimits() }
+            for seed in seeds { group.addTask { await stallSequence(seed) } }
+        }
+        await stallTimeLimit()
     }
 
     static func finish() -> Never {
@@ -1972,5 +2003,655 @@ struct SteeringTests {
             }
         }
         expect(w.sent.count > 10, "seed \(seed) sent only \(w.sent.count)")
+    }
+}
+
+// MARK: - Workers on linked machines that show no progress
+
+/// A worker on a linked machine, as its T3 shows it. That machine's clock is 37 minutes slow. Text is a canary.
+final class Remote {
+    unowned let w: World
+    let key: String
+    var run = "r1", phase = RemoteActivity.Phase.active, waits: Hold?, complete = true, project = "CANARY-p"
+    var items: [RemoteActivity.Item] = [], tasks: [RemoteActivity.Task] = []
+
+    /// With an open assignment of `lead`, and one finished step.
+    init(_ w: World, _ worker: String = "x1", to lead: String = "lead", on machine: String = "wsl", run: String = "r1") {
+        (self.w, key, self.run) = (w, "\(machine)/\(worker)", run)
+        w.assign(worker, to: lead, on: machine, run: run)
+        w.linked[key] = [:]
+        step("start", .work)
+    }
+
+    /// Adds an item of the current run, or changes it. Its time is now.
+    func step(_ id: String, _ kind: RemoteActivity.Kind, _ status: String = "completed", command: String? = nil) {
+        let item = RemoteActivity.Item(id: "CANARY%3Aitem%3A\(id)", run: run, kind: kind, status: status, updated: w.clock - 2220, command: command)
+        if let index = items.firstIndex(where: { $0.id == item.id }) { items[index] = item } else { items.append(item) }
+        show()
+    }
+
+    /// The turn ends normally. With `waiting`, T3 wakes the worker when this background command ends.
+    func end(_ phase: RemoteActivity.Phase = .completed, waiting: String? = nil) {
+        self.phase = phase
+        tasks = waiting.map { [.init(id: $0, run: run, awaited: true)] } ?? []
+        show()
+    }
+
+    func turn(_ run: String, _ phase: RemoteActivity.Phase = .active) {
+        (self.run, self.phase) = (run, phase)
+        show()
+    }
+
+    func show() {
+        w.doing[key] = RemoteActivity(project: project, run: run, phase: phase, waits: waits, items: items, complete: complete, tasks: tasks)
+    }
+
+    var watch: RemoteWatch? { w.saved.remote?.values.compactMap(\.watch).max { $0.checked < $1.checked } }
+}
+
+extension World {
+    /// Messages about a worker that shows no progress.
+    var stalls: [Sent] { sent.filter { $0.text.contains("no new progress from a worker") } }
+    /// Seconds from `start` to each of them.
+    func stalls(since start: Int) -> [Int] { stalls.map { $0.time - start } }
+    var savedText: String { String(decoding: try! Data(contentsOf: state), as: UTF8.self) }
+    func idle() { run("lead", is: "completed"); answer = "notified" }
+}
+
+extension SteeringTests {
+    /// The states in which a worker can be stuck, and what the lead reads.
+    static let stuck: [(signal: Diagnosis, fact: String, enter: (Remote) -> Void)] = [
+        (.silent, "run active, no new step seen for 5m", { $0.step("s1", .talk) }),
+        (.command, "a command open, no new output or step seen for 5m", { $0.step("c1", .command, "running") }),
+        (.background, "turn ended to wait for a command in the background, no change seen for 5m", { $0.step("c1", .command, "running"); $0.end(waiting: "c1") }),
+        (.notStarted, "task accepted, no start seen for 5m", { $0.items = []; $0.turn("r1", .unstarted) }),
+        (.unclosed, "run ended with nothing pending, but its assignment is still open after 5m", { $0.end() }),
+        (.failed, "run failed with nothing pending, but its assignment is still open after 5m", { $0.end(.failed) }),
+        (.repeated, "the same command failed at least 3 times in a row, nothing else new for 5m", { r in (1...3).forEach { r.step("c\($0)", .command, "failed", command: "CANARY make") } }),
+    ]
+
+    /// 2 January 2027, a worker on WSL. Its command hung, its turn ended to wait for it, and its idle lead heard nothing.
+    static func stallReplay() async {
+        func at(_ time: String) -> Int { Int(try! Date("2027-01-02T\(time)Z", strategy: .iso8601).timeIntervalSince1970) }
+        for offset in [0, 3, 7, 11, 14] {
+            let w = World()
+            w.clock = at("07:30:00")
+            w.turn("lead", 1, "completed", started: -9000, completed: -8000)
+            w.turn("lead", 46, "completed", started: -600, completed: -300)
+            w.turn("lead", 47, "completed", started: -200, completed: -100)
+            w.answer = "notified"
+            let r = Remote(w, "CANARY-worker", run: "run-1")
+            var events: [(Int, () -> Void)] = [
+                (at("07:38:20"), { r.step("f65", .work) }),
+                (at("07:38:26"), { r.step("call_66", .command, "running") }), // Cut short, so its text is unknown.
+                (at("07:38:50"), { r.step("m67", .talk); r.end(waiting: "call_66") }),
+                (at("07:44:41"), { w.turn("lead", 48, "running", started: 0) }),
+                (at("07:50:21"), { w.assign("CANARY-worker", run: "run-2", task: "task-follow-up", at: 0); r.turn("run-2"); r.step("m70", .direction) }),
+                (at("07:50:32"), { r.run = "run-1"; r.step("call_66", .command, "failed"); r.tasks = []; r.turn("run-2"); r.step("f71", .work) }),
+                (at("07:51:10"), { r.step("m72", .talk); r.end(); w.finish("task-CANARY-worker"); w.finish("task-follow-up") }),
+            ]
+            var diagnosed: Int?
+            w.clock = at("07:36:00") + offset
+            while w.clock < at("08:05:00") {
+                while let next = events.first, next.0 <= w.clock { next.1(); events.removeFirst() }
+                await w.scan([])
+                if diagnosed == nil, r.watch?.signal == .background { diagnosed = w.clock }
+                w.clock += 15
+            }
+            let wake = w.sent.first
+            expect(w.sent.count == 1 && w.stalls.count == 1, "the incident, scans at +\(offset): one message, not \(w.sent)")
+            expect((at("07:43:50")...at("07:44:05")).contains(wake?.time ?? 0), "the lead hears at 07:43:50, not \((wake?.time ?? 0) - at("07:43:50")) s later")
+            expect(wake?.thread == "lead" && wake?.run == nil && wake?.after == "lead-r47" && wake?.workers == true, "one new turn of the idle lead after its latest run: \(String(describing: wake))")
+            expect((at("07:40:50")...at("07:41:20")).contains(diagnosed ?? 0), "the cause is in the history after 120 s")
+            expect(w.text().contains("turn ended to wait for a command in the background, no change seen for 5m") && !w.text().contains("CANARY") && !w.savedText.contains("CANARY"), w.text())
+            expect(w.confirmed.count == 1, "one second look: \(w.confirmed.count)")
+        }
+    }
+
+    static func stallSignals() async {
+        for (signal, fact, enter) in stuck {
+            for idle in [true, false] {
+                let w = World()
+                if idle { w.idle() }
+                let r = Remote(w)
+                await w.scan([])
+                w.clock += 15
+                let start = w.clock
+                enter(r)
+                await w.scan([])
+                await w.pass(105) { [] }
+                expect(r.watch?.signal == nil && w.sent.isEmpty, "\(signal), nothing before 120 s: \(w.sent)")
+                await w.pass(15) { [] }
+                expect(r.watch?.signal == signal && r.watch?.hold == "too early" && w.sent.isEmpty, "\(signal), diagnosis at 120 s: \(String(describing: r.watch))")
+                await w.pass(165) { [] }
+                expect(w.sent.isEmpty && w.confirmed.isEmpty, "\(signal), no message and no second look before 300 s: \(w.sent)")
+                await w.pass(15) { [] }
+                expect(w.stalls(since: start) == [300] && w.sent[0].thread == "lead" && w.sent[0].run == (idle ? nil : "lead-r1"), "\(signal), idle \(idle): \(w.sent)")
+                expect(w.sent.first?.after == (idle ? "lead-r1" : nil) && w.sent.first?.workers == idle, "\(signal), idle \(idle): the new turn is pinned")
+                let text = w.text()
+                expect(text.hasPrefix("[Lookout]\n") && text.contains("- Worker taskx1 on a linked machine: \(fact)") && text.contains("\nNext: Check the log, process or result"), text)
+                expect(text.contains("output can be buffered") && text.contains("Do not start a second copy, and do not stop the work because of the time alone"), text)
+                expect(!text.contains("CANARY") && !w.savedText.contains("CANARY") && !text.localizedCaseInsensitiveContains("approval"), text)
+                expect(r.watch?.hold == "already reported" && w.report.isEmpty, "\(signal): \(String(describing: r.watch))")
+                await w.pass(3600) { [] }
+                expect(w.sent.count == 1 && w.confirmed.count == 1, "\(signal), one message for one state: \(w.stalls(since: start))")
+            }
+        }
+        // Two days later, the history still knows the message.
+        let w = World(), r = Remote(w)
+        r.step("c1", .command, "running")
+        await w.scan([])
+        await w.pass(300) { [] }
+        for _ in 0..<50 { w.clock += 3600; await w.scan([]) }
+        await w.pass(900) { [] }
+        expect(w.stalls.count == 1, "a command that stays open for two days: \(w.stalls.count)")
+        w.finish("task-x1")
+        await w.scan([])
+        expect(w.saved.remote?.isEmpty == true && w.saved.incidents.isEmpty, "a closed assignment takes its old history with it")
+    }
+
+    static func stallProgress() async {
+        /// Starts with an open command or none, and changes something every 60 s. Returns the messages in 20 minutes.
+        func drive(command: Bool, _ change: (Remote, Int) -> Void) async -> Int {
+            let w = World(), r = Remote(w)
+            if command { r.step("c1", .command, "running") }
+            await w.scan([])
+            for minute in 1...20 { change(r, minute); await w.pass(60) { [] } }
+            return w.stalls.count
+        }
+        let changes: [(note: String, command: Bool, sends: Int, change: (Remote, Int) -> Void)] = [
+            ("new output of the command", true, 0, { r, _ in r.step("c1", .command, "running") }),
+            ("new steps beside the command", true, 0, { r, n in r.step("f\(n)", .work) }),
+            ("one command after the other", false, 0, { r, n in r.step("c\(n - 1)", .command); r.step("c\(n)", .command, "running") }),
+            ("messages without a command", false, 0, { r, n in r.step("m\(n)", .talk) }),
+            ("messages while a command is open", true, 1, { r, n in r.step("m\(n)", .talk) }),
+            ("new instructions", true, 0, { r, n in r.step("u\(n)", .direction) }),
+            ("other failures", false, 0, { r, n in r.step("c\(n)", .command, "failed", command: "CANARY \(n)") }),
+            ("one failure again and again", false, 1, { r, n in r.step("m\(n)", .talk); r.step("c\(n)", .command, "failed", command: "CANARY make") }),
+            ("a failure with an edit before each try", false, 0, { r, n in r.step("f\(n)", .work); r.step("c\(n)", .command, "failed", command: "CANARY make") }),
+            ("a failure that is unknown, because T3 cut the command", false, 0, { r, n in r.step("c\(n)", .command, "failed") }),
+            ("nothing", true, 1, { _, _ in }),
+        ]
+        for (note, command, sends, change) in changes {
+            let count = await drive(command: command, change)
+            expect(count == sends, "\(note): \(count) messages")
+        }
+        // A retry that is open at the time of the scan is the same loop.
+        var w = World(), r = Remote(w)
+        for n in 1...20 {
+            r.step("c\(n)", .command, "running", command: "CANARY make")
+            await w.pass(30) { [] }
+            r.step("c\(n)", .command, "failed", command: "CANARY make")
+            await w.pass(30) { [] }
+        }
+        expect(w.stalls.count == 1 && w.text().contains("failed at least 3 times"), "a loop of retries: \(w.stalls.map(\.text))")
+
+        // The linked machine's clock does not count, and neither does the time before Lookout first looked.
+        for skew in [-86400, -3000, 0, 3000, 86400] {
+            w = World(); r = Remote(w)
+            r.items = [.init(id: "c1", run: "r1", kind: .command, status: "running", updated: w.clock + skew)]
+            r.show()
+            let start = w.clock
+            await w.scan([])
+            await w.pass(600) { [] }
+            expect(w.stalls(since: start) == [300], "a clock that differs by \(skew) s: \(w.stalls(since: start))")
+        }
+
+    }
+
+    static func stallWaits() async {
+        // Whatever explains the silence stops the clock. Afterwards it starts again.
+        var w: World, r: Remote
+        for reason in [Hold.request, .needsUser, .delegates, .monitor, .otherWork, .closed, .interrupted, .newerRun, .unclear] {
+            w = World(); r = Remote(w)
+            r.step("c1", .command, "running")
+            await w.scan([])
+            await w.pass(240) { [] }
+            r.waits = reason; r.show()
+            await w.pass(1200) { [] }
+            expect(w.sent.isEmpty && r.watch?.hold == reason.rawValue && r.watch?.signal == nil, "\(reason) explains it: \(String(describing: r.watch))")
+            r.waits = nil; r.show()
+            let clear = w.clock + 15
+            await w.pass(900) { [] }
+            expect(w.stalls(since: clear) == [300], "after \(reason): \(w.stalls(since: clear))")
+        }
+        // Background work that is not certainly the wait of this run.
+        for (note, tasks) in [("nobody waits for it", [.init(id: "c1", run: "r1", awaited: false)]), ("an earlier run's", [.init(id: "c1", run: "r0", awaited: true)]),
+                              ("no run", [.init(id: "c1", run: nil, awaited: true)]), ("one without a run", [.init(id: "c1", run: "r1", awaited: true), .init(id: "c2", run: nil, awaited: true)]),
+        ] as [(String, [RemoteActivity.Task])] {
+            for phase in [RemoteActivity.Phase.completed, .failed] {
+                w = World(); r = Remote(w)
+                r.end(phase)
+                r.tasks = tasks; r.show()
+                await w.pass(1200) { [] }
+                expect(w.sent.isEmpty && r.watch?.signal == nil, "background work, \(note), \(phase): \(w.sent)")
+            }
+        }
+
+        // Time without an answer is no evidence. A short gap is normal when many workers share the turns.
+        for (note, seconds, restarts) in [("a short gap", 60, false), ("a long gap", 120, true)] {
+            w = World(); r = Remote(w)
+            r.step("c1", .command, "running")
+            let start = w.clock
+            await w.scan([])
+            await w.pass(150) { [] }
+            let page = w.doing[r.key]
+            w.doing[r.key] = nil
+            await w.pass(seconds) { [] }
+            expect(r.watch?.hold == "T3 unreadable", "\(note): \(String(describing: r.watch))")
+            w.doing[r.key] = page
+            let back = w.clock + 15
+            await w.pass(900) { [] }
+            expect(w.stalls(since: restarts ? back : start) == [300], "\(note): \(w.stalls(since: start))")
+        }
+        w = World(); r = Remote(w)
+        r.step("c1", .command, "running")
+        await w.scan([])
+        await w.pass(240) { [] }
+        w.clock += 3600
+        let awake = w.clock
+        await w.scan([])
+        await w.pass(900) { [] }
+        expect(w.stalls(since: awake) == [300], "after this Mac slept: \(w.stalls(since: awake))")
+
+        // A provider outage quiets several workers at the same moment.
+        for apart in [0, 60] {
+            w = World()
+            var all: [Remote] = []
+            for n in 1...3 { all.append(Remote(w, "y\(n)")) }
+            await w.scan([])
+            for r in all { await w.pass(apart) { [] }; r.step("s", .work) }
+            let start = w.clock
+            await w.pass(1500) { [] }
+            let first = w.stalls.first.map { $0.time - start } ?? 0
+            expect(apart == 0 ? first == 615 : first == 195, "three workers \(apart) s apart: \(w.stalls(since: start))")
+        }
+    }
+
+    static func stallDurations() async {
+        /// Runs a command to its end. Returns the messages meanwhile.
+        func drive(_ r: Remote, _ id: String, _ seconds: Int, _ command: String?, ends status: String = "completed") async -> [Int] {
+            let w = r.w, count = w.stalls.count, start = w.clock + 15
+            r.step(id, .command, "running", command: command)
+            await w.pass(seconds) { [] }
+            r.step(id, .command, status, command: command)
+            await w.scan([])
+            return Array(w.stalls(since: start).dropFirst(count))
+        }
+        var w = World(), r = Remote(w)
+        for (n, seconds) in [30, 120, 240, 285].enumerated() {
+            let sent = await drive(r, "h\(n)", seconds, nil)
+            expect(sent.isEmpty, "a healthy command of \(seconds) s: \(sent)")
+        }
+        // A command that passed before may take three times as long. Then the message names the usual time.
+        for usual in [150, 240] {
+            w = World(); r = Remote(w)
+            for n in 0..<3 { _ = await drive(r, "p\(n)", usual, "CANARY test") }
+            expect(w.sent.isEmpty && w.saved.passes?.count == 1 && !w.savedText.contains("CANARY"), "\(usual): \(w.savedText)")
+            let sent = await drive(r, "slow", 1500, "CANARY test")
+            expect(sent == [usual * 3], "a command that takes \(usual) s: \(sent)")
+            expect(w.text().contains("earlier passes took about \(usual / 60)m"), w.text())
+        }
+        // Only the exact command in the same project on the same machine counts, and only when it passed.
+        let others: [(note: String, change: (Remote) -> Void, command: String?, ends: String)] = [
+            ("another command", { _ in }, "CANARY test 2", "completed"), ("a command that T3 cut short", { _ in }, nil, "completed"),
+            ("another project", { $0.project = "q" }, "CANARY test", "completed"), ("an unknown project", { $0.project = "" }, "CANARY test", "completed"),
+            ("a failure", { _ in }, "CANARY test", "failed"), ("a cancelled command", { _ in }, "CANARY test", "cancelled"),
+        ]
+        for (note, change, command, status) in others {
+            w = World(); r = Remote(w)
+            _ = await drive(r, "p1", 240, "CANARY test", ends: status)
+            change(r)
+            let sent = await drive(r, "slow", 900, command)
+            expect(sent == [300], "\(note): \(sent)")
+        }
+        w = World()
+        var first = Remote(w, "y1", on: "m1")
+        await w.scan([])
+        _ = await drive(first, "p1", 240, "CANARY test")
+        first.end(); w.finish("task-y1")
+        first = Remote(w, "y2", on: "m2")
+        let elsewhere = await drive(first, "slow", 600, "CANARY test")
+        first.end(); w.finish("task-y2")
+        let again = Remote(w, "y3", on: "m1"), here = await drive(again, "slow", 900, "CANARY test")
+        expect(elsewhere == [300] && here == [720], "another machine, and another worker on the same one: \(elsewhere) \(here)")
+
+        // One odd pass does not count, a gap hides the duration, and the history is bounded.
+        w = World(); r = Remote(w)
+        for (n, seconds) in [120, 120, 120, 120, 1200].enumerated() { _ = await drive(r, "p\(n)", seconds, "CANARY test") }
+        let count = w.stalls.count, sent = await drive(r, "slow", 900, "CANARY test")
+        expect(count == 1 && sent == [360], "one odd pass: \(count) \(sent)")
+        w = World(); r = Remote(w)
+        r.step("c1", .command, "running", command: "CANARY test")
+        await w.pass(60) { [] }
+        w.clock += 600
+        await w.scan([])
+        r.step("c1", .command, command: "CANARY test")
+        await w.pass(30) { [] }
+        expect(w.saved.passes == nil, "a pass that Lookout did not see is unknown: \(w.savedText)")
+        var state = w.saved
+        state.passes = Dictionary(uniqueKeysWithValues: (0..<500).map { ("old\($0)", Passes(times: [200], seen: w.clock - 1000 + $0)) })
+        state.passes?["ancient"] = Passes(times: [200], seen: w.clock - 31 * 86400)
+        try! JSONEncoder().encode(state).write(to: w.state)
+        for n in 0..<7 { _ = await drive(r, "q\(n)", 105 + 15 * n, "CANARY test") }
+        let passes = w.saved.passes ?? [:]
+        expect(passes.count == 500 && passes["ancient"] == nil && passes["old0"] == nil && passes["old1"] != nil && passes.values.map(\.times.count).max() == 5, "the history of passes is bounded: \(passes.count)")
+    }
+
+    /// What changed between the first look and the message decides.
+    static func stallRaces() async {
+        func world() async -> (World, Remote) {
+            let w = World(), r = Remote(w)
+            w.idle()
+            r.step("c1", .command, "running"); r.end(waiting: "c1")
+            await w.scan([])
+            await w.pass(285) { [] }
+            expect(w.sent.isEmpty && w.confirmed.isEmpty, "not due yet")
+            return (w, r)
+        }
+        let changes: [(note: String, change: (World, Remote) -> Void)] = [
+            ("the command passed", { $1.run = "r1"; $1.step("c1", .command); $1.end() }), ("the command has new output", { $1.step("c1", .command, "running") }),
+            ("the worker went on", { $1.turn("r2") }), ("the worker got a message", { $1.step("u1", .direction) }), ("the run was stopped", { $1.waits = .interrupted; $1.show() }),
+            ("a request opened", { $1.waits = .request; $1.show() }), ("a subagent started", { $1.waits = .delegates; $1.show() }),
+            ("nobody waits for the command now", { $1.tasks = []; $1.show() }), ("the machine went offline", { w, r in w.doing[r.key] = nil }),
+            ("the assignment got its result", { w, _ in w.finish("task-x1") }), ("the lead cancelled it", { w, _ in w.finish("task-x1", "cancelled") }),
+            ("the lead gave the worker more work", { w, _ in w.assign("x1", run: "r2", task: "task-new") }),
+            ("the user spoke to the lead", { w, _ in w.say("lead", "wait") }), ("the lead has its own request", { w, _ in w.request("b1", in: "lead") }),
+            ("the lead was stopped", { w, _ in w.run("lead", is: "interrupted") }), ("the lead failed", { w, _ in w.run("lead", is: "failed") }),
+            ("the lead is starting", { w, _ in w.turn("lead", 2, "starting", started: 0) }), ("the lead has a queued turn", { w, _ in w.turn("lead", 2, "queued") }),
+            ("the lead waits for the user", { w, _ in w.sql("""
+                UPDATE orchestration_v2_projection_runs SET payload_json=json_set(payload_json,'$.providerThreadId','pt-lead') WHERE run_id='lead-r1';
+                INSERT INTO orchestration_v2_projection_provider_threads VALUES('pt-lead','lead',1,
+                  '{"pendingBackgroundTasks":[{"taskId":"b1","kind":"command","awaited":true,"needsUserAction":true}]}','\(w.iso())')
+                """) }),
+            ("the lead was archived", { w, _ in w.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='lead'") }),
+            ("the lead was settled", { w, _ in w.sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.settledOverride','settled') WHERE thread_id='lead'") }),
+            ("the lead was snoozed", { w, _ in w.sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.snoozedUntil','\(w.iso(600))') WHERE thread_id='lead'") }),
+        ]
+        for (note, change) in changes {
+            let (w, r) = await world()
+            w.duringConfirm = { [unowned w] in w.duringConfirm = {}; change(w, r) }
+            await w.pass(15) { [] }
+            expect(w.confirmed.count == 1 && w.sent.isEmpty && w.saved.incidents.isEmpty, "\(note): \(w.sent)")
+            expect(r.watch == nil || r.watch?.hold != nil, "\(note): the history has the reason")
+            if note.hasPrefix("the worker ") || note.hasPrefix("the command ") { expect(r.watch?.hold == "new activity", "\(note): \(String(describing: r.watch))") }
+        }
+        // A newer turn of the idle lead that ended too: the message follows that one.
+        var (w, r) = await world()
+        w.duringConfirm = { [unowned w] in w.turn("lead", 2, "completed", started: -5, completed: -1) }
+        await w.pass(15) { [] }
+        expect(w.sent.map(\.after) == ["lead-r2"], "the lead's latest turn: \(w.sent)")
+        // The lead started to work, so the message goes into that turn.
+        (w, r) = await world()
+        w.duringConfirm = { [unowned w] in w.turn("lead", 2, "running", started: -1) }
+        w.answer = "steered"
+        await w.pass(15) { [] }
+        expect(w.sent.map(\.run) == ["lead-r2"] && w.sent.first?.after == nil, "the lead's active turn: \(w.sent)")
+
+        // A command that newer steps pushed off the page counts only if the second look finds it.
+        for found in [true, false] {
+            let w = World(), r = Remote(w)
+            r.step("c1", .command, "running")
+            await w.scan([])
+            let command = r.items.removeLast()
+            r.complete = false
+            r.step("f2", .work)
+            let start = w.clock + 15
+            await w.pass(285) { [] }
+            w.duringConfirm = { if found { r.items.insert(command, at: 0) }; r.show() }
+            await w.pass(60) { [] }
+            expect(w.stalls(since: start).count == (found ? 1 : 0) && r.watch?.hold == (found ? "already reported" : "T3 record unclear"), "found \(found): \(w.sent) \(String(describing: r.watch))")
+        }
+        _ = r
+    }
+
+    /// One wait gets one message, whatever it looks like later.
+    static func stallRepeats() async {
+        func told() async -> (World, Remote) {
+            let w = World(), r = Remote(w)
+            r.step("c1", .command, "running")
+            await w.scan([])
+            await w.pass(300) { [] }
+            expect(w.stalls.count == 1, "the first message: \(w.sent)")
+            return (w, r)
+        }
+        let same: [(note: String, change: (World, Remote) -> Void)] = [
+            ("the turn ended to wait for it", { $1.end(waiting: "c1") }), ("and the command has another ID there", { $1.end(waiting: "bash_9") }),
+            ("a follow-up waits for it too", { w, r in
+                w.assign("x1", run: "r2", task: "task-new"); r.end(waiting: "c1"); r.turn("r2"); r.step("u2", .direction); r.step("m2", .talk) }),
+            ("the lead went idle", { w, _ in w.idle() }), ("the worker talks", { $1.step("m9", .talk) }), ("the worker got a message", { $1.step("u9", .direction) }),
+            ("this Mac slept", { w, _ in w.clock += 7200 }), ("the machine was offline", { w, r in let page = w.doing[r.key]; w.doing[r.key] = nil; w.clock += 400; w.doing[r.key] = page }),
+        ]
+        for (note, change) in same {
+            let (w, r) = await told()
+            change(w, r)
+            await w.pass(1800) { [] }
+            expect(w.stalls.count == 1, "\(note): \(w.stalls.map(\.text))")
+        }
+        let other: [(note: String, change: (World, Remote) -> Void)] = [
+            ("another command", { $1.step("c1", .command); $1.step("c2", .command, "running") }), ("a second open command", { $1.step("c2", .command, "running") }),
+            ("the command ended and the worker is silent", { $1.step("c1", .command) }), ("the run failed", { $1.step("c1", .command, "failed"); $1.end(.failed) }),
+        ]
+        for (note, change) in other {
+            let (w, r) = await told()
+            await w.pass(60) { [] }
+            change(w, r)
+            await w.pass(1800) { [] }
+            expect(w.stalls.count == 2, "\(note): \(w.stalls.map(\.text))")
+        }
+        // Silence can come back after real work, but not too often.
+        var w = World(), r = Remote(w)
+        await w.scan([])
+        let start = w.clock
+        for n in 0..<12 { await w.pass(330) { [] }; r.step("f\(n)", .work) }
+        let times = w.stalls(since: start), gaps = zip(times.dropFirst(), times).map(-)
+        expect(times.first == 300 && (3...6).contains(times.count) && gaps.allSatisfy { $0 >= 600 }, "a worker that is often silent: \(times)")
+
+        // Outcomes. Only a certain failure is tried again, at most three times in all.
+        for (answer, sends, hold, outcome) in [
+            ("steered", 1, "already reported", "steered"), ("uncertain", 1, "already reported", "uncertain"), ("CANARY", 1, "already reported", "uncertain"),
+            ("unavailable", 3, "target not ready", "unavailable"), ("refused", 3, "target not ready", "refused"), ("denied", 3, "access denied", "denied"),
+        ] {
+            w = World(); r = Remote(w)
+            w.answer = answer
+            r.step("c1", .command, "running")
+            let start = w.clock
+            await w.scan([])
+            await w.pass(3600) { [] }
+            expect(w.stalls(since: start) == [300, 420, 540].prefix(sends).map { $0 } && Set(w.sent.map(\.request)).count == sends, "\(answer): \(w.stalls(since: start))")
+            expect(r.watch?.hold == hold && w.saved.incidents.values.map(\.outcome) == [outcome], "\(answer): \(String(describing: r.watch))")
+            if ["unavailable", "refused", "denied"].contains(answer) {
+                w.answer = "steered"
+                r.step("c1", .command); r.step("c2", .command, "running")
+                await w.pass(330) { [] }
+                expect(w.stalls.count == sends + 1 && r.watch?.hold == "already reported", "a new command after \(answer): \(w.stalls(since: start))")
+            }
+        }
+        // Killed between the reservation and the outcome: the message may have arrived.
+        (w, r) = await told()
+        var state = w.saved
+        for key in state.incidents.keys { state.incidents[key]?.outcome = "reserved" }
+        try! JSONEncoder().encode(state).write(to: w.state)
+        await w.pass(1800) { [] }
+        expect(w.stalls.count == 1, "after a crash: \(w.stalls.count)")
+    }
+
+    /// Approvals come first and keep their own room. Healthy workers cost nothing, and a slow machine holds up nobody.
+    static func stallLimits() async {
+        var w = World()
+        w.idle()
+        let r = Remote(w, "y1")
+        r.step("c1", .command, "running"); r.end(waiting: "c1")
+        w.assign("y2")
+        w.linked["wsl/y2"] = [:]
+        await w.scan([])
+        await w.pass(285) { [] }
+        w.linked["wsl/y2"] = ["a1": w.clock + 15]
+        let due = w.clock + 15
+        await w.pass(15) { [] }
+        expect(w.sent.count == 1 && w.alerts.count == 1, "the approval wakes the lead, and the other message waits: \(w.sent)")
+        w.linked["wsl/y2"] = [:]
+        await w.pass(60) { [] }
+        expect(w.stalls.count == 1 && w.alerts.count == 1, "then the lead hears about the other worker: \(w.stalls(since: due))")
+
+        // A full history of one kind has no effect on the others.
+        for (full, stall, alert) in [("remote:x:n|stall", 0, 1), ("remote:x:n|approval", 1, 0), ("n|repeat", 1, 1)] {
+            w = World()
+            let r = Remote(w, "y1")
+            r.step("c1", .command, "running")
+            await w.scan([])
+            await w.pass(285) { [] }
+            var state = w.saved
+            for n in 0..<Limit.incidents {
+                state.incidents[full.replacing("n", with: "\(n)")] = Incident(stage: .lead, target: "other", outcome: "steered", sent: w.clock, since: w.clock, seen: w.clock, event: "", revision: "", attempts: 1, request: "")
+            }
+            try! JSONEncoder().encode(state).write(to: w.state)
+            w.linked["wsl/y1"] = ["a1": w.clock]
+            await w.pass(30) { [] }
+            expect(w.stalls.count == stall && w.alerts.count == alert, "a full history of \(full): \(w.sent)")
+            if stall == 0 { expect(r.watch?.hold == "limit reached", "\(String(describing: r.watch))") }
+        }
+
+        // Ordinary messages go first and share the lead's cooldown with these.
+        w = World()
+        let q = Remote(w, "y1")
+        q.step("c1", .command, "running")
+        await w.scan([])
+        await w.pass(285) { [] }
+        w.clock += 15
+        await w.scan([w.row("duplicate", "w2")])
+        expect(w.sent.count == 1 && w.stalls.isEmpty && q.watch?.hold == "cooldown", "the ordinary message: \(w.sent)")
+        await w.pass(120) { [] }
+        expect(w.stalls.count == 1 && w.stalls[0].time - w.sent[0].time == 120, "after the cooldown: \(w.sent.map(\.time))")
+
+        // Healthy workers: one look at each, 12 in a sweep and 3 at a time, and never a second one.
+        w = World()
+        var all = (1...30).map { Remote(w, "z\($0)") }
+        for n in 1...60 {
+            for (index, r) in all.enumerated() where (n + index) % 8 == 0 { r.step("f\(n)", .work) }
+            let before = w.asked.count
+            await w.pass(15) { [] }
+            expect(w.asked.count - before == 12, "a sweep asks 12 workers: \(w.asked.count - before)")
+        }
+        expect(w.sent.isEmpty && w.confirmed.isEmpty && w.mostAtOnce <= 3, "healthy workers: \(w.sent.count) \(w.confirmed.count) \(w.mostAtOnce)")
+        // Then eight of them hang, at different times. At most three get a second look in a sweep, and the lead hears about each once.
+        for (n, r) in all.prefix(8).enumerated() { w.clock += n % 2 * 11; r.step("c", .command, "running") }
+        for _ in 1...80 {
+            for r in all.dropFirst(8) { r.step("f", .work) }
+            let before = w.confirmed.count
+            await w.pass(15) { [] }
+            expect(w.confirmed.count - before <= 3, "a sweep looks again at 3 workers at most: \(w.confirmed.count - before)")
+        }
+        let named = w.stalls.flatMap { $0.text.components(separatedBy: "\n").filter { $0.hasPrefix("- Worker ") }.map { String($0.prefix(18)) } }
+        expect(named.count == 8 && Set(named).count == 8 && w.confirmed.count <= 24, "each worker that hangs is named once: \(named) \(w.confirmed.count)")
+        expect(w.stalls.count < 8 && zip(w.stalls.dropFirst(), w.stalls).allSatisfy { $0.time - $1.time >= 120 }, "and they share messages: \(w.stalls.map(\.time))")
+
+        // Eight workers of one lead are due in the same sweep.
+        w = World()
+        all = (1...8).map { n in
+            let r = Remote(w, "y\(n)")
+            r.items = [.init(id: "c1", run: "r1", kind: .command, status: "running", updated: w.clock - 60 * n)]
+            r.show()
+            return r
+        }
+        await w.pass(315) { [] }
+        for (looks, messages) in [(3, 1), (6, 2), (8, 3)] {
+            expect(w.confirmed.count == looks && w.stalls.count == messages, "\(looks) second looks: \(w.confirmed) \(w.stalls.count)")
+            await w.pass(120) { [] }
+        }
+        expect((1...8).allSatisfy { n in w.stalls.count { $0.text.contains("Worker tasky\(n) ") } == 1 }, "each of them is named once: \(w.stalls.map(\.text))")
+
+        // Two leads each hear about their own worker, and one lead about both of its workers in one message.
+        w = World()
+        w.thread("lead2")
+        all = [Remote(w, "y1"), Remote(w, "y2", on: "other"), Remote(w, "y3", to: "lead2")]
+        all.forEach { $0.step("c\($0.key)", .command, "running"); w.clock += 11 }
+        await w.pass(330) { [] }
+        expect(w.stalls.map(\.thread).sorted() == ["lead", "lead2"], "two leads: \(w.sent)")
+        expect(w.stalls.filter { $0.thread == "lead" }.allSatisfy { $0.text.contains("Worker tasky1 ") && !$0.text.contains("tasky3") }, "their own workers: \(w.sent)")
+
+        // The history of the version before this one.
+        w = World()
+        let old = Remote(w)
+        old.step("c1", .command, "running")
+        try! Data(#"{"last":\#(w.clock - 15),"resumed":0,"since":1,"incidents":{},"remote":{"k":{"tried":1}}}"#.utf8).write(to: w.state)
+        let first = w.clock
+        await w.scan([])
+        await w.pass(300) { [] }
+        expect(w.stalls(since: first) == [300], "an older history: \(w.sent)")
+        // Approvals alone: the activity is unknown, for example with another version of T3.
+        w = World()
+        w.assign("y1")
+        w.linked["wsl/y1"] = [:]
+        await w.pass(900) { [] }
+        expect(w.sent.isEmpty && w.confirmed.isEmpty && w.saved.remote?.values.allSatisfy { $0.watch == nil && $0.read != nil } == true, "an unknown activity: \(w.sent)")
+        // A lead whose login was refused access is told apart in the report too.
+        w = World()
+        w.answer = "denied"
+        await w.scan([w.row("duplicate")])
+        expect(w.status() == "denied" && w.advice().hasSuffix("[Delivery: access denied]"), w.advice())
+        await w.pass(1800) { [w.row("duplicate")] }
+        expect(w.sent.count == 3, "a refused login is tried three times: \(w.sent.count)")
+    }
+
+    /// The second look has its own short time limit, and the machine that does not answer gets no message.
+    static func stallTimeLimit() async {
+        let w = World()
+        w.confirmTime = .milliseconds(500)
+        let all = [Remote(w, "y1"), Remote(w, "y2")]
+        all.forEach { $0.step("c1", .command, "running") }
+        await w.scan([])
+        await w.pass(285) { [] }
+        w.duringConfirm = { [unowned w] in w.silent = ["wsl/y1"] }
+        let began = Date()
+        await w.pass(15) { [] }
+        expect(Date().timeIntervalSince(began) < 3 && w.stalls.count == 1 && w.text().contains("tasky2") && !w.text().contains("tasky1"), "a machine that stopped to answer: \(w.sent)")
+    }
+
+    /// Random histories of one worker. The rules are checked against what the test itself did, not against the policy's state.
+    static func stallSequence(_ seed: UInt64) async {
+        do {
+            var random = Random(state: seed)
+            let w = World(), r = Remote(w)
+            // `work` counts the real steps. `changed` is the time of the last change of any kind. An open command gets one
+            // message however much happens beside it, and silence one for each step that it follows.
+            var work = 0, changed = w.clock, excused = false, open: String?, next = 0, told: [String: Int] = [:], log: [String] = []
+            var subject: String { open ?? "step \(work)" }
+            await w.scan([])
+            for _ in 0..<100 {
+                let active = r.phase == .active
+                switch Int.random(in: 0..<30, using: &random) {
+                case 0, 1: if active { next += 1; work += 1; r.step("f\(next)", .work); changed = w.clock; log.append("work") }
+                case 2, 3: if active, open == nil { next += 1; work += 1; open = "c\(next)"; r.step("c\(next)", .command, "running"); changed = w.clock; log.append("command") }
+                case 4: if let id = open {
+                    work += 1; open = nil
+                    if active { r.step(id, .command) } else { r.turn("r\(next + 100)"); r.tasks = []; r.step(id, .command) }
+                    changed = w.clock; log.append("done") }
+                case 5: if active, let id = open { r.end(waiting: id); changed = w.clock; log.append("turn ended") }
+                case 6: if active { next += 1; r.step("m\(next)", .talk); if open == nil { work += 1; changed = w.clock }; log.append("talk") }
+                case 7: r.waits = [Hold.request, .delegates, .monitor, .needsUser].randomElement(using: &random); r.show(); excused = true; log.append("waits")
+                case 8, 9, 10: if excused { r.waits = nil; r.show(); excused = false; changed = w.clock; log.append("waits no more") }
+                case 11: w.clock += 200; changed = w.clock; log.append("slept")
+                default: break
+                }
+                let quiet = [15, 30, 60, 120].randomElement(using: &random)!, before = w.stalls.count
+                for _ in 0..<(quiet / 15) {
+                    w.clock += 15
+                    await w.scan([])
+                    for sent in w.stalls.dropFirst(before + (told[subject] ?? 0)) where sent.time == w.clock {
+                        expect(!excused && w.clock - changed >= 300, "seed \(seed): a message after \(w.clock - changed) s, excused \(excused): \(log.suffix(8))")
+                        told[subject, default: 0] += 1
+                    }
+                    if !excused, w.clock - changed >= 345, told[subject] == nil {
+                        // Silence of the same run re-arms only ten minutes after the last message.
+                        let recent = w.stalls.last.map { w.clock - $0.time < 660 } ?? false
+                        expect(recent, "seed \(seed): no message after \(w.clock - changed) s: \(log.suffix(8)) \(String(describing: r.watch))")
+                    }
+                }
+            }
+            expect(told.values.allSatisfy { $0 == 1 } && told.values.reduce(0, +) == w.stalls.count, "seed \(seed): one message for one piece of work: \(told)")
+            expect(!w.stalls.isEmpty || seeds.count == 1, "seed \(seed) sent nothing")
+            expect(w.confirmed.count == w.stalls.count, "seed \(seed): a second look only for a message: \(w.confirmed.count) \(w.stalls.count)")
+        }
     }
 }

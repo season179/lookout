@@ -116,6 +116,12 @@ let approvalRule = Rule(code: "approval", family: "approval", leadFirst: true, s
     what: "A worker has stopped at an approval request.",
     next: "Handle this now. Use the access and evidence that you already have to get the result without this approval. If the worker cannot continue, replace it safely and account for the work that it already did. Then check that the approval has cleared. Do not ask the user to judge a command, and do not approve it on the user's behalf. If something really blocks the work, tell the user in plain words what it is and what you need.")
 
+/// A worker on a linked machine that shows no new progress. Like the one above, it is read during the sweep, so a run that
+/// T3 withdrew from the queue does not hide the lead. The scan never sees such a worker, and no report row has this code.
+let stallRule = Rule(code: "remote_stall", family: "stall", leadFirst: true, solo: false, live: true,
+    what: "Lookout sees no new progress from a worker on a linked machine. This can be a normal wait, and output can be buffered.",
+    next: "Check the log, process or result on that machine. If the work is still making progress, leave it alone and say what you are waiting for. If it finished or is stuck, tell the worker what you found. Do not start a second copy, and do not stop the work because of the time alone.")
+
 /// Why a signal has no message yet. Shown in the report, so the text is fixed.
 enum Hold: String, Error {
     case early = "too early"
@@ -138,6 +144,12 @@ enum Hold: String, Error {
     case taskClosed = "task closed"
     case request = "request pending"
     case notReady = "target not ready"
+    case monitor = "monitor running"
+    case otherWork = "other work pending"
+    case unclear = "T3 record unclear"
+    case usual = "within usual time"
+    case told = "already reported"
+    case denied = "access denied"
 }
 
 /// All times are in seconds.
@@ -168,6 +180,19 @@ enum Limit {
     /// Workers on linked machines that one sweep asks about, and how many at the same time.
     static let remoteReads = 12
     static let remoteLanes = 3
+    /// Without new progress, a worker on a linked machine first gets a diagnosis in the history, and later its lead a message.
+    static let investigate = 120
+    static let stalled = 300
+    /// A command that passed before may take this many times as long.
+    static let usual = 3
+    /// The passes that Lookout remembers: for how many commands, how many for each, and how long.
+    static let commands = 500
+    static let passes = 5
+    static let keepPasses = 30 * 86400
+    /// Failures of one command in a row, with no other work between them, that count as a loop.
+    static let failures = 3
+    /// Workers that one sweep asks a second time, just before a message about them.
+    static let confirmations = 3
 }
 
 // MARK: - Report and saved state
@@ -219,7 +244,8 @@ struct Incident: Codable {
     var request: String
 
     var reached: Bool { outcome == "steered" || outcome == "notified" }
-    var notSent: Bool { outcome == "unavailable" || outcome == "refused" }
+    /// T3 answered before it stored anything, or never got the message. `denied` is a login with less access than the lead.
+    var notSent: Bool { ["unavailable", "refused", "denied"].contains(outcome) }
 }
 
 /// When Lookout last asked a linked machine about a worker, and last got a usable answer. An older answer means that
@@ -227,6 +253,63 @@ struct Incident: Codable {
 struct RemoteCheck: Codable {
     var tried: Int
     var read: Int?
+    /// Absent until the machine shows what the worker does, and in the history of an older version.
+    var watch: RemoteWatch?
+}
+
+/// What is wrong with a worker on a linked machine, as far as its T3 can show.
+enum Diagnosis: String, Codable {
+    /// The run is active and has no open command.
+    case silent
+    case command
+    /// The turn ended normally, to wait for a background command of the same run.
+    case background
+    case notStarted = "not_started"
+    /// The run ended and nothing is pending, but the assignment is still open on this Mac.
+    case unclosed, failed
+    case repeated = "repeat"
+}
+
+/// How long a worker on a linked machine has shown no progress. All times are this Mac's. Every name is a hash.
+struct RemoteWatch: Codable {
+    /// Changes with progress, a new turn and new instructions.
+    var mark = ""
+    /// When Lookout first saw the worker in this state, without a gap since.
+    var since: Int
+    var checked: Int
+    /// The run with its newest work. Unlike `mark`, it stays the same when the turn ends or someone writes to the worker.
+    var work = ""
+    var run = ""
+    var direction = ""
+    /// The linked machine's own time of the newest work. Only good for a comparison with other workers.
+    var last: Int?
+    /// Set after `Limit.investigate`, for whoever reads the history.
+    var signal: Diagnosis?
+    /// Why the lead has no message about it now.
+    var hold: String?
+    /// What a message would be about: the open commands, or else the run.
+    var subjects: [String] = []
+    /// Open commands of any run.
+    var commands: [String: RemoteCommand] = [:]
+    /// When Lookout last asked again before a message.
+    var asked: Int?
+}
+
+struct RemoteCommand: Codable {
+    /// When Lookout first saw it open, and when it looked the last time before that. It started in between.
+    var seen: Int
+    var from: Int
+    var run: String
+    /// The same command in the same project on the same machine. Absent when T3 cut the command short.
+    var name: String?
+    /// False for a command that only T3's list of background tasks names.
+    var item: Bool
+}
+
+/// How long a command took when it passed, newest last.
+struct Passes: Codable {
+    var times: [Int]
+    var seen: Int
 }
 
 struct State: Codable {
@@ -237,6 +320,7 @@ struct State: Codable {
     var incidents: [String: Incident] = [:]
     /// Absent in the history of a version that did not watch linked machines.
     var remote: [String: RemoteCheck]?
+    var passes: [String: Passes]?
 }
 
 /// A worker on a linked machine. T3 on this Mac keeps only its lead's open assignments, and no thread for it.
@@ -249,6 +333,54 @@ struct RemoteWorker: Hashable {
     /// False when nobody can hear about the worker, because its lead is archived or deleted, or when T3's record of its
     /// run is damaged. Lookout then does not ask about it, but still remembers which alerts it had.
     let watched: Bool
+}
+
+/// What a linked machine shows about a worker. It holds text from that machine, so only hashes of it may be saved.
+struct RemoteActivity: Equatable {
+    enum Phase: Equatable { case unstarted, active, completed, failed }
+    enum Kind: Equatable {
+        case command, work
+        /// Messages, thoughts and looks at other work. While a command is open, they are no progress.
+        case talk
+        /// A message to the worker.
+        case direction
+    }
+    struct Item: Equatable {
+        let id, run: String
+        let kind: Kind
+        /// T3's status.
+        let status: String
+        let updated: Int
+        /// The exact command, or nil when T3 cut it short.
+        var command: String?
+
+        var isOpen: Bool { ["pending", "running", "waiting"].contains(status) }
+    }
+    /// A background command that T3 lists. `run` is nil when T3 does not say which run started it.
+    struct Task: Equatable { let id: String, run: String?, awaited: Bool }
+
+    /// Empty when T3 does not name the project.
+    var project = ""
+    /// The worker's current run, its latest ended one, or the oldest queued one if nothing else is left to do.
+    let run: String
+    let phase: Phase
+    /// Why silence proves nothing now: the worker waits for someone else, or someone stopped it.
+    var waits: Hold?
+    /// In T3's order.
+    var items: [Item] = []
+    /// Whether `items` reaches back to the start of the run.
+    var complete = true
+    var tasks: [Task] = []
+}
+
+/// One answer about a worker on a linked machine. Each part is nil when it is not known.
+struct RemoteReading { var approvals: [String: Int]?, activity: RemoteActivity? }
+
+/// The completed run that a new turn must directly follow.
+struct Follow: Equatable {
+    let run: String
+    /// The message is about a worker, so an open assignment does not hold it back.
+    var workers = false
 }
 
 // MARK: - Live T3 state
@@ -306,7 +438,7 @@ final class T3 {
             guard parent.isEmpty, thread == row.id, own.status == "completed" else { throw Hold.resolved }
             if try isPutAway(row.id, at: row.observed) { throw Hold.closed }
             if try hasActiveWorker(row.id) { throw Hold.delegates }
-            if try backgroundTasks(row)?.needsUser == true { throw Hold.needsUser }
+            if try backgroundTasks(row.id, row.run, at: row.observed)?.needsUser == true { throw Hold.needsUser }
             // The quiet time is read again here, because a slow scan can miss output or the end of a command.
             if try hasActivity(row.run, after: row.observed - Limit.leadQuiet + 1, orRequests: true) { throw Hold.activity }
         } else if !active, thread == row.id || !rule.checks.contains(.openCommand) {
@@ -316,7 +448,7 @@ final class T3 {
         if rule.checks.contains(.background) {
             if try hasQueuedRun(row.id) { throw Hold.newerRun }
             if try hasRequest(row.id) { throw Hold.request }
-            let tasks = try backgroundTasks(row)
+            let tasks = try backgroundTasks(row.id, row.run, at: row.observed)
             if tasks?.needsUser == true { throw Hold.needsUser }
             if rule.code == "background_missing" {
                 guard let tasks else { throw Hold.unreadable }
@@ -345,6 +477,15 @@ final class T3 {
     func target(of worker: RemoteWorker, after evidence: Int) throws -> String? {
         let run = try leadRun(worker.lead, root: root(of: worker.lead), for: approvalRule, after: evidence) { try remoteWorkers().contains(worker) }
         return try reachable(worker.lead, run, canWake: true)
+    }
+
+    /// The same for a worker that shows no progress, with the lead's latest run. Nobody waits for an answer here, so a
+    /// lead that the user put away, or that waits for the user, is left alone.
+    func stallTarget(of worker: RemoteWorker, at time: Int) throws -> (run: String?, latest: String) {
+        let run = try leadRun(worker.lead, root: root(of: worker.lead), for: stallRule, after: time - 5) { try remoteWorkers().contains(worker) }
+        if try isPutAway(worker.lead, at: time) { throw Hold.closed }
+        if try backgroundTasks(worker.lead, run.id, at: time)?.needsUser == true { throw Hold.needsUser }
+        return (try reachable(worker.lead, run, canWake: true), run.id)
     }
 
     /// The lead's latest run. A cancelled assignment or a new user instruction vetoes even a worker-only nudge.
@@ -464,7 +605,7 @@ final class T3 {
 
     /// The background tasks that T3 lists for exactly this run, or nil when T3 has no valid list for it.
     /// The list can be empty for a moment as a turn ends. It is settled once it is from after the turn and unchanged for a while.
-    private func backgroundTasks(_ row: Row) throws -> (count: Int, needsUser: Bool, settled: Bool)? {
+    private func backgroundTasks(_ thread: String, _ run: String, at time: Int) throws -> (count: Int, needsUser: Bool, settled: Bool)? {
         try value("""
             SELECT json_array_length(p.payload_json,'$.pendingBackgroundTasks'),
                    EXISTS(SELECT 1 FROM json_each(p.payload_json,'$.pendingBackgroundTasks')
@@ -475,7 +616,7 @@ final class T3 {
             WHERE r.run_id=? AND r.thread_id=?
               AND CASE WHEN json_valid(p.payload_json) THEN json_type(p.payload_json,'$.pendingBackgroundTasks')='array'
                 AND (p.updated_at>=r.completed_at OR json_array_length(p.payload_json,'$.pendingBackgroundTasks')>0) END
-            """, stamp(row.observed - Limit.backgroundGrace), row.run, row.id).flatMap { found in
+            """, stamp(time - Limit.backgroundGrace), run, thread).flatMap { found in
                 Int(found[0]).map { ($0, found[1] == "1", found[2] == "1") }
             }
     }
@@ -597,6 +738,26 @@ func approvalMessage(_ workers: [(id: String, linked: Bool, starts: [Int], told:
     return lines.joined(separator: "\n")
 }
 
+func stallMessage(_ workers: [(id: String, diagnosis: Diagnosis, quiet: Int, commands: Int, usual: Int?)]) -> String {
+    var lines = ["[Lookout]", stallRule.what]
+    for (id, diagnosis, quiet, commands, usual) in workers {
+        let time = duration(quiet), open = commands == 1 ? "a command" : "\(commands) commands"
+        let fact = switch diagnosis {
+        case .silent: "run active, no new step seen for \(time)"
+        case .command: "\(open) open, no new output or step seen for \(time)"
+        case .background: "turn ended to wait for \(open) in the background, no change seen for \(time)"
+        case .notStarted: "task accepted, no start seen for \(time)"
+        case .unclosed: "run ended with nothing pending, but its assignment is still open after \(time)"
+        case .failed: "run failed with nothing pending, but its assignment is still open after \(time)"
+        case .repeated: "the same command failed at least \(Limit.failures) times in a row, nothing else new for \(time)"
+        }
+        lines.append("- Worker \(shortID(id)) on a linked machine: \(fact)\(usual.map { ", earlier passes took about \(duration($0))" } ?? "").")
+    }
+    lines.append("Next: \(stallRule.next)")
+    lines.append(caution)
+    return lines.joined(separator: "\n")
+}
+
 private func facts(_ row: Row, now: Int) -> String {
     let open = "\(row.pending) open command\(row.pending == 1 ? "" : "s")"
     switch row.code {
@@ -641,11 +802,14 @@ struct Steering {
     let database: String
     let now: () -> Int
     /// Thread, run to steer, completed run that a new turn must directly follow, message and request ID. Returns the outcome.
-    let send: (String, String?, String?, String, String) async -> String
-    /// The worker's open approvals on its linked machine, as item ID and start time, or nil when they are not known.
-    let approvals: (RemoteWorker) async -> [String: Int]?
+    let send: (String, String?, Follow?, String, String) async -> String
+    /// What a worker's linked machine shows: its open approvals, as item ID and start time, and its activity. The flag asks
+    /// for the activity only, but for all of the current run. Nil when the machine cannot be read.
+    let look: (RemoteWorker, Bool) async -> RemoteReading?
     /// The most that linked machines can delay the messages to their own leads. Other approvals do not wait for them.
     var remoteTime = Duration.seconds(6)
+    /// The most that the second look before a message about progress can take. A sweep without such a message has none.
+    var confirmTime = Duration.seconds(3)
 
     private var latestFile: URL { folder.appending(path: "latest.json") }
     private var stateFile: URL { folder.appending(path: "steering.json") }
@@ -670,7 +834,7 @@ struct Steering {
     }
 
     /// What a linked machine said about a worker.
-    private struct RemoteAnswer { let worker: RemoteWorker, approvals: [String: Int]? }
+    private struct RemoteAnswer { let worker: RemoteWorker, reading: RemoteReading? }
 
     func deliver() async throws {
         let lock = open(folder.appending(path: "steering.lock").path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -700,6 +864,8 @@ struct Steering {
             if start - incident.seen <= Limit.keep { return true }
             // A long sleep must not repeat a message that a run gets only once.
             if key.hasSuffix("|background"), rows.contains(where: { $0.map { key == "\($0.run)|background" } ?? false }) { return true }
+            // A command can outlast any time limit, so the record of its message stays for as long as the assignment is open.
+            if isStall(key) { return remote?.contains { key.hasPrefix(remoteKey($0)) } ?? true }
             guard isApproval(key) else { return false }
             // A long sleep must not erase the record of an unconfirmed send. For a linked machine, which may be offline
             // now, the record stays for as long as the worker has an open assignment.
@@ -710,6 +876,7 @@ struct Steering {
             let open = Set(remote.map(remoteKey))
             state.remote = state.remote?.filter { open.contains($0.key) }
         }
+        state.passes = state.passes?.filter { start - $0.value.seen <= Limit.keepPasses }
         let (approvals, woken) = await deliverApprovals(rows, t3, remote?.filter(\.watched) ?? [], &state)
         // Approvals have their own messages. The general one is for a worker's question only, and counts from its start.
         var noQuestion: Set<Int> = []
@@ -748,6 +915,8 @@ struct Steering {
                 await deliver(Group(rule: group.rule, target: lead, rows: [(index, .lead)]), rows, t3, woken, &state, &held)
             }
         }
+        // Last, because only these may ask a linked machine again. Nobody else's message waits for that.
+        await deliverStalls(remote?.filter(\.watched) ?? [], t3, woken, start, &state)
         try annotate(&report, rows, state, held, approvals, original)
     }
 
@@ -761,20 +930,29 @@ struct Steering {
         for case let row? in rows where !row.parent.isEmpty && !leads.contains(row.parent) { leads.append(row.parent) }
         var checks = state.remote ?? [:]
         let linked = Set(remote.map(\.lead)), past = checks, start = now()
-        async let asked = ask(remote, past)
+        // The workers that waited longest go first, so a machine that does not answer cannot keep the others from their turn.
+        let order = remote.map { (past[remoteKey($0)]?.tried ?? 0, remoteKey($0), $0) }.sorted { ($0.0, $0.1) < ($1.0, $1.1) }.map(\.2)
+        async let asked = ask(Array(order.prefix(Limit.remoteReads)), again: false, within: remoteTime)
+        let sweeps = (remote.count + Limit.remoteReads - 1) / Limit.remoteReads
         var answers: [RemoteAnswer]?
         for lead in leads.filter({ !linked.contains($0) }) + linked.sorted() {
             if linked.contains(lead), answers == nil {
                 answers = await asked
                 for answer in answers ?? [] {
                     let key = remoteKey(answer.worker)
-                    checks[key] = RemoteCheck(tried: start, read: answer.approvals == nil ? checks[key]?.read : start)
+                    var watch = checks[key]?.watch
+                    if let seen = answer.reading?.activity {
+                        watch = observe(seen, of: answer.worker, watch, at: start, gap: max(Limit.gap, 45 * sweeps), resumed: state.resumed, &state.passes).watch
+                    } else {
+                        watch?.hold = Hold.unreadable.rawValue
+                    }
+                    checks[key] = RemoteCheck(tried: start, read: answer.reading?.approvals == nil ? checks[key]?.read : start, watch: watch)
                 }
                 state.remote = checks
             }
             let time = now(), workers = rows.indices.filter { rows[$0]?.parent == lead }
             var run: String?
-            var room = room(in: state, remote: false), remoteRoom = self.room(in: state, remote: true)
+            var room = room(in: state, .local), remoteRoom = self.room(in: state, .remote)
             var ready: [Due] = []
             do {
                 guard let t3 else { throw Hold.unreadable }
@@ -799,7 +977,7 @@ struct Steering {
                         } catch let reason as Hold { found[index, default: Approvals()].hold = reason }
                     }
                     for answer in answers ?? [] where answer.worker.lead == lead {
-                        let open = (answer.approvals ?? [:]).map { (approvalKey($0.key, of: answer.worker), $0.value) }
+                        let open = (answer.reading?.approvals ?? [:]).map { (approvalKey($0.key, of: answer.worker), $0.value) }
                         var due = Dictionary(uniqueKeysWithValues: open).filter { isDue(state.incidents[$0.key], time) }
                         guard !due.isEmpty, (0...Limit.scanAge).contains(now() - start) else { continue }
                         do { run = try t3.target(of: answer.worker, after: start - 5) } catch { continue }
@@ -831,19 +1009,16 @@ struct Steering {
         return (found, woken)
     }
 
-    /// Asks linked machines about their workers, within `remoteTime`. The workers that waited longest go first, so a
-    /// machine that does not answer cannot keep the others from their turn. A worker that got no turn has no answer.
-    private func ask(_ workers: [RemoteWorker], _ checks: [String: RemoteCheck]) async -> [RemoteAnswer] {
+    /// Asks linked machines about these workers, in this order and within `limit`. A worker that got no turn has no answer.
+    private func ask(_ workers: [RemoteWorker], again: Bool, within limit: Duration) async -> [RemoteAnswer] {
         guard !workers.isEmpty else { return [] }
-        let order = workers.map { (tried: checks[remoteKey($0)]?.tried ?? 0, key: remoteKey($0), worker: $0) }
-            .sorted { ($0.tried, $0.key) < ($1.tried, $1.key) }
-        let limit = remoteTime, approvals = approvals
+        let look = look
         return await withTaskGroup(of: RemoteAnswer?.self) { group in
-            var waiting = order.prefix(Limit.remoteReads).makeIterator(), pending: [RemoteWorker] = [], answers: [RemoteAnswer] = []
+            var waiting = workers.makeIterator(), pending: [RemoteWorker] = [], answers: [RemoteAnswer] = []
             func askNext() {
-                guard let worker = waiting.next()?.worker else { return }
+                guard let worker = waiting.next() else { return }
                 pending.append(worker)
-                group.addTask { RemoteAnswer(worker: worker, approvals: await approvals(worker)) }
+                group.addTask { RemoteAnswer(worker: worker, reading: await look(worker, again)) }
             }
             group.addTask { try? await Task.sleep(for: limit); return nil }
             for _ in 0..<Limit.remoteLanes { askNext() }
@@ -854,8 +1029,232 @@ struct Steering {
                 askNext()
             }
             group.cancelAll()
-            return answers + pending.map { RemoteAnswer(worker: $0, approvals: nil) }
+            return answers + pending.map { RemoteAnswer(worker: $0, reading: nil) }
         }
+    }
+
+    // MARK: Workers on linked machines that show no progress
+
+    /// Compares what a machine shows with what it showed before. Everything that could be progress restarts the quiet time,
+    /// and so does everything that explains the silence. `sure` is false if a command that was open is now on no page.
+    private func observe(_ seen: RemoteActivity, of worker: RemoteWorker, _ earlier: RemoteWatch?, at time: Int, gap: Int, resumed: Int,
+                         _ passes: inout [String: Passes]?) -> (watch: RemoteWatch, sure: Bool) {
+        // Nobody knows what happened while this Mac slept or the other one did not answer, so the time starts again.
+        let run = digest([seen.run]), before = earlier.flatMap { (0...gap).contains(time - $0.checked) && resumed <= $0.checked ? $0 : nil }
+        let same = before?.run == run ? before : nil
+        var watch = RemoteWatch(since: time, checked: time, run: run, asked: earlier?.asked), open: Set<String> = [], sure = true
+
+        for item in seen.items where item.kind == .command {
+            let id = digest([call(item.id)]), known = before?.commands[id]
+            let name = seen.project.isEmpty ? known?.name : item.command.map { digest([worker.environment, seen.project, $0]) } ?? known?.name
+            if item.isOpen {
+                watch.commands[id] = RemoteCommand(seen: known?.seen ?? time, from: known?.from ?? before?.checked ?? time, run: digest([item.run]), name: name, item: true)
+                if item.run == seen.run, seen.phase == .active { open.insert(id) }
+            } else if item.status == "completed", let known, let name {
+                remember(time - known.from, name, time, &passes)
+            }
+        }
+        for task in seen.tasks where task.awaited {
+            let id = digest([call(task.id)])
+            if watch.commands[id] == nil {
+                watch.commands[id] = before?.commands[id] ?? RemoteCommand(seen: time, from: before?.checked ?? time, run: task.run.map { digest([$0]) } ?? "", item: false)
+            }
+            if task.run == seen.run { open.insert(id) }
+        }
+        // Newer items can push an open command off the page. It is open until T3 shows otherwise.
+        if seen.phase == .active, !seen.complete, let same {
+            let shown = Set(seen.items.map { digest([call($0.id)]) })
+            for (id, command) in same.commands where command.item && command.run == run && watch.commands[id] == nil && !shown.contains(id) {
+                watch.commands[id] = command
+                open.insert(id)
+                sure = false
+            }
+        }
+
+        let own = seen.items.filter { $0.run == seen.run }, steps = own.filter { $0.kind == .command || $0.kind == .work }
+        // The same command that fails again and again is no progress, and neither is what the worker says in between.
+        let last = steps.last?.command, streak = last == nil ? [] : steps.reversed().prefix { $0.command == last && ($0.status == "failed" || $0.isOpen) }
+        let repeated = streak.count { $0.status == "failed" } >= Limit.failures
+        var work: String?, waiting = open
+        if let last, repeated {
+            work = digest([seen.run, "repeat", last])
+            // The next try of the same command is not a new state.
+            waiting.subtract(streak.filter(\.isOpen).map { digest([call($0.id)]) })
+        } else {
+            let news = open.isEmpty ? own.filter { $0.kind != .direction } : steps
+            if let newest = news.enumerated().max(by: { ($0.element.updated, $0.offset) < ($1.element.updated, $1.offset) })?.element {
+                work = digest([seen.run, newest.id, newest.status, String(newest.updated)])
+                watch.last = newest.updated
+            }
+        }
+        if work == nil, !seen.complete, let same { work = same.work; watch.last = same.last }
+        watch.work = work ?? digest([seen.run])
+        watch.direction = own.last { $0.kind == .direction }.map { digest([$0.id]) } ?? (seen.complete ? "" : same?.direction ?? "")
+        watch.subjects = open.sorted()
+
+        let signal: Diagnosis
+        do {
+            if let waits = seen.waits { throw waits }
+            switch seen.phase {
+            case .unstarted: signal = .notStarted
+            case .active: signal = repeated ? .repeated : open.isEmpty ? .silent : .command
+            case .completed where seen.tasks.isEmpty: signal = .unclosed
+            case .failed where seen.tasks.isEmpty: signal = .failed
+            case .completed:
+                // Which run a wait belongs to must be certain. A command that nobody waits for explains nothing.
+                guard seen.tasks.allSatisfy({ $0.run != nil }) else { throw Hold.unclear }
+                guard !open.isEmpty else { throw Hold.otherWork }
+                signal = .background
+            case .failed: throw Hold.otherWork
+            }
+        } catch {
+            watch.hold = (error as? Hold ?? .unclear).rawValue
+            return (watch, sure)
+        }
+        switch signal {
+        case .command, .background: break
+        case .repeated: watch.subjects = [watch.work]
+        case .silent: watch.subjects = [digest([seen.run, "silent"])]
+        case .notStarted, .unclosed, .failed: watch.subjects = [digest([seen.run, signal.rawValue])]
+        }
+        watch.mark = digest([run, "\(seen.phase)", watch.work, watch.direction] + waiting.sorted())
+        if let same, same.mark == watch.mark { watch.since = same.since }
+        if time - watch.since >= Limit.investigate { watch.signal = signal }
+        return (watch, sure)
+    }
+
+    /// Short passes cannot delay a message, so they are not kept.
+    private func remember(_ seconds: Int, _ name: String, _ time: Int, _ passes: inout [String: Passes]?) {
+        guard seconds * Limit.usual > Limit.stalled else { return }
+        var all = passes ?? [:]
+        all[name] = Passes(times: Array(((all[name]?.times ?? []) + [seconds]).suffix(Limit.passes)), seen: time)
+        while all.count > Limit.commands, let oldest = all.min(by: { ($0.value.seen, $0.key) < ($1.value.seen, $1.key) }) { all[oldest.key] = nil }
+        passes = all
+    }
+
+    /// The provider's own ID at the end of an item ID, which T3 can use for the background task as well.
+    private func call(_ id: String) -> String {
+        var tail = id
+        for _ in 0..<8 {
+            let next = String(tail.split(separator: ":").last ?? ""), plain = next.removingPercentEncoding ?? next
+            if plain == tail || plain.isEmpty { break }
+            tail = plain
+        }
+        return tail
+    }
+
+    /// The usual time of the slowest open command that passed before. The middle of the last few, so that one odd pass does not count.
+    private func usual(_ watch: RemoteWatch, _ passes: [String: Passes]?) -> Int? {
+        watch.subjects.compactMap { watch.commands[$0]?.name }.compactMap { passes?[$0]?.times.sorted() }.map { $0[$0.count / 2] }.max()
+    }
+
+    /// The history keys of what the lead must still hear about this worker. Throws the reason when it is nothing for now.
+    private func stallKeys(_ worker: RemoteWorker, _ watch: RemoteWatch, _ state: inout State, _ time: Int) throws -> [String] {
+        guard let signal = watch.signal, time - watch.since >= Limit.stalled else { throw Hold.early }
+        for id in watch.subjects {
+            guard let command = watch.commands[id], let times = command.name.flatMap({ state.passes?[$0]?.times.sorted() }) else { continue }
+            if time - command.seen < times[times.count / 2] * Limit.usual { throw Hold.usual }
+        }
+        if [.silent, .command].contains(signal), time - watch.since < Limit.sharedPause, let last = watch.last {
+            let others = (state.remote ?? [:]).values.compactMap(\.watch).filter {
+                [.silent, .command].contains($0.signal) && $0.last.map { abs($0 - last) <= Limit.together } ?? false
+            }
+            if others.count >= 3 { throw Hold.sharedPause }
+        }
+        let prefix = remoteKey(worker), keys = watch.subjects.map { stallKey($0, of: worker) }
+        if [.silent, .command, .background].contains(signal) {
+            // One wait can look like several: the turn ends, or the command gets another ID. Without new work it is the same one.
+            // A later turn that is silent while the command is still open waits for it too.
+            let told = state.incidents.contains { key, incident in
+                key.hasPrefix(prefix) && isStall(key) && !keys.contains(key) && !incident.notSent
+                    && (incident.event == watch.work || signal == .silent && watch.commands.keys.contains { stallKey($0, of: worker) == key })
+            }
+            if told { throw Hold.told }
+        }
+        // A run can fall silent again after new work.
+        if signal == .silent, let key = keys.first, let incident = state.incidents[key], incident.event != watch.work, time - incident.sent >= Limit.rearm {
+            state.incidents[key] = nil
+        }
+        let due = keys.filter { key in
+            guard let incident = state.incidents[key] else { return true }
+            return incident.notSent && incident.attempts < Limit.attempts && time - incident.sent >= Limit.cooldown
+        }
+        guard due.isEmpty else { return due }
+        throw reason(keys.compactMap { state.incidents[$0]?.outcome })
+    }
+
+    /// Why a worker that had its message has no other one now.
+    private func reason(_ outcomes: [String]) -> Hold {
+        outcomes.contains("denied") ? .denied : outcomes.contains { ["unavailable", "refused"].contains($0) } ? .notReady : .told
+    }
+
+    /// Tells each lead once about its workers on linked machines that stopped making progress. Only a worker that is due
+    /// costs another look at its machine, just before the message.
+    private func deliverStalls(_ remote: [RemoteWorker], _ t3: T3?, _ woken: Set<String>, _ start: Int, _ state: inout State) async {
+        func hold(_ worker: RemoteWorker, _ reason: Hold?) { state.remote?[remoteKey(worker)]?.watch?.hold = reason?.rawValue }
+        func ready(_ worker: RemoteWorker, _ watch: RemoteWatch, _ time: Int, taken: Int = 0) throws -> (keys: [String], run: String?, latest: String) {
+            let keys = try stallKeys(worker, watch, &state, time)
+            guard !state.incidents.contains(where: { !isApproval($0.key) && $0.value.target == worker.lead && time - $0.value.sent < Limit.cooldown }) else {
+                throw Hold.cooldown
+            }
+            guard !woken.contains(worker.lead) else { throw Hold.notReady }
+            guard room(in: state, .stall) - taken >= keys.count(where: { state.incidents[$0] == nil }) else { throw Hold.full }
+            guard let t3 else { throw Hold.unreadable }
+            let target = try t3.snapshot { try t3.stallTarget(of: worker, at: time) }
+            return (keys, target.run, target.latest)
+        }
+
+        // Only what this sweep saw counts.
+        let quiet = remote.compactMap { worker in
+            state.remote?[remoteKey(worker)]?.watch.flatMap { $0.checked >= start && $0.signal != nil ? (worker, $0) : nil }
+        }
+        guard !quiet.isEmpty else { return }
+        var due: [(worker: RemoteWorker, watch: RemoteWatch)] = []
+        for (worker, watch) in quiet {
+            do {
+                _ = try ready(worker, watch, now())
+                due.append((worker, watch))
+            } catch { hold(worker, error as? Hold ?? .unreadable) }
+        }
+        due.sort { ($0.watch.asked ?? 0, $0.watch.since, $0.worker.task) < ($1.watch.asked ?? 0, $1.watch.since, $1.worker.task) }
+        for (worker, _) in due.dropFirst(Limit.confirmations) { hold(worker, .early) }
+        due = Array(due.prefix(Limit.confirmations))
+        let asked = now()
+        for (worker, _) in due { state.remote?[remoteKey(worker)]?.watch?.asked = asked }
+
+        var found: [RemoteWorker: RemoteWatch] = [:]
+        for answer in await ask(due.map(\.worker), again: true, within: confirmTime) {
+            guard let earlier = state.remote?[remoteKey(answer.worker)]?.watch else { continue }
+            guard let seen = answer.reading?.activity else { hold(answer.worker, .unreadable); continue }
+            let (watch, sure) = observe(seen, of: answer.worker, earlier, at: now(), gap: Limit.gap, resumed: state.resumed, &state.passes)
+            state.remote?[remoteKey(answer.worker)]?.watch = watch
+            if watch.hold != nil { continue }
+            guard watch.mark == earlier.mark, watch.signal == earlier.signal else { hold(answer.worker, .activity); continue }
+            guard sure else { hold(answer.worker, .unclear); continue }
+            found[answer.worker] = watch
+        }
+
+        for lead in Set(found.keys.map(\.lead)).sorted() {
+            let time = now()
+            var facts: [(id: String, diagnosis: Diagnosis, quiet: Int, commands: Int, usual: Int?)] = []
+            var issues: [(key: String, stage: Stage, event: String, revision: String)] = [], told: [RemoteWorker] = [], run: String?, latest = ""
+            for (worker, watch) in found.filter({ $0.key.lead == lead }).sorted(by: { $0.key.task < $1.key.task }) {
+                guard let signal = watch.signal else { continue }
+                do {
+                    guard (0...Limit.scanAge).contains(time - watch.checked) else { throw Hold.stale }
+                    let target = try ready(worker, watch, time, taken: issues.count)
+                    guard told.isEmpty || (run, latest) == (target.run, target.latest) else { throw Hold.notReady }
+                    (run, latest) = (target.run, target.latest)
+                    issues += target.keys.map { ($0, .lead, watch.work, "") }
+                    facts.append((worker.task, signal, time - watch.since, watch.subjects.count, usual(watch, state.passes)))
+                    told.append(worker)
+                } catch { hold(worker, error as? Hold ?? .unreadable) }
+            }
+            guard !told.isEmpty else { continue }
+            let sent = await transmit(stallMessage(facts), to: lead, run: run, after: run == nil ? Follow(run: latest, workers: true) : nil, issues, time, &state)
+            for worker in told { hold(worker, sent ? reason(issues.compactMap { state.incidents[$0.key]?.outcome }) : .unreadable) }
+        }
+        try? save(state)
     }
 
     private func deliver(_ group: Group, _ rows: [Row?], _ t3: T3?, _ woken: Set<String>, _ state: inout State, _ held: inout [Int: Hold]) async {
@@ -867,7 +1266,7 @@ struct Steering {
                 throw Hold.cooldown
             }
             guard !woken.contains(group.target) else { throw Hold.notReady }
-            var room = room(in: state, remote: false)
+            var room = room(in: state, .local)
             guard let t3 else { throw Hold.unreadable }
             try t3.snapshot {
                 for (index, stage) in group.rows {
@@ -892,7 +1291,7 @@ struct Steering {
         let text = message(group.rule, to: group.target, ready.map { ($0.row, state.incidents[key($0.row, group.rule)]) }, now: time)
         let issues = ready.map { _, stage, row in (key: key(row, group.rule), stage: stage, event: step(row, group.rule), revision: row.revision) }
         // T3 can start a turn between the checks above and the send, so the sender checks for this run again.
-        let after = group.rule.checks.contains(.idleLead) ? ready.first?.row.run : nil
+        let after = group.rule.checks.contains(.idleLead) ? ready.first.map { Follow(run: $0.row.run) } : nil
         if await !transmit(text, to: group.target, run: run, after: after, issues, time, &state) {
             for (index, _, _) in ready { held[index] = .unreadable }
         }
@@ -905,7 +1304,7 @@ struct Steering {
     }
 
     /// Records the message, sends it and records the outcome. Returns false when nothing was sent for lack of a record.
-    private func transmit(_ text: String, to target: String, run: String?, after: String? = nil,
+    private func transmit(_ text: String, to target: String, run: String?, after: Follow? = nil,
                           _ issues: [(key: String, stage: Stage, event: String, revision: String)], _ time: Int, _ state: inout State) async -> Bool {
         let request = "lookout-\(UUID().uuidString.lowercased())"
         var reserved = state
@@ -919,7 +1318,7 @@ struct Steering {
         do { try save(reserved) } catch { return false }
         state = reserved
         let answer = await send(target, run, after, text, request)
-        let outcome = ["steered", "notified", "unavailable", "refused"].contains(answer) ? answer : "uncertain"
+        let outcome = ["steered", "notified", "unavailable", "refused", "denied"].contains(answer) ? answer : "uncertain"
         for issue in issues { state.incidents[issue.key]?.outcome = outcome }
         // If this write fails, the reservation stays on disk and counts as uncertain.
         try? save(state)
@@ -937,13 +1336,17 @@ struct Steering {
     private func remoteKey(_ worker: RemoteWorker) -> String { "remote:\(digest([worker.environment, worker.thread])):" }
     private func approvalKey(_ item: String, of worker: RemoteWorker) -> String { "\(remoteKey(worker))\(digest([item]))|approval" }
     private func isRemote(_ key: String) -> Bool { key.hasPrefix("remote:") && isApproval(key) }
+    private func stallKey(_ subject: String, of worker: RemoteWorker) -> String { "\(remoteKey(worker))\(subject)|stall" }
+    private func isStall(_ key: String) -> Bool { key.hasPrefix("remote:") && key.hasSuffix("|stall") }
     private func digest(_ parts: [String]) -> String {
         let text = parts.map { "\($0.utf8.count):\($0)" }.joined()
         return SHA256.hash(data: Data(text.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func room(in state: State, remote: Bool) -> Int {
-        Limit.incidents - state.incidents.keys.count { isRemote($0) == remote }
+    /// Each kind has its own room, so none can crowd out the others.
+    private enum Kind { case local, remote, stall }
+    private func room(in state: State, _ kind: Kind) -> Int {
+        Limit.incidents - state.incidents.keys.count { (isStall($0) ? .stall : isRemote($0) ? .remote : .local) == kind }
     }
 
     private func key(_ row: Row, _ rule: Rule) -> String { "\(row.run)|\(rule.family)" }
@@ -1028,6 +1431,7 @@ struct Steering {
                     case "steered": incident.stage == .worker ? "worker steered" : "lead steered"
                     case "notified": "idle lead notified"
                     case "uncertain": "not confirmed"
+                    case "denied": Hold.denied.rawValue
                     default: delivery
                     }
                 } else if let reason {
@@ -1067,8 +1471,8 @@ struct LookoutSteer {
                     database: home + "/.t3/userdata/statev2.sqlite",
                     now: { Int(Date().timeIntervalSince1970) },
                     send: SteeringTransport.send,
-                    approvals: { worker in
-                        await SteeringTransport.approvals(environment: worker.environment, thread: worker.thread, lead: worker.lead, runs: worker.runs)
+                    look: { worker, again in
+                        await SteeringTransport.look(environment: worker.environment, thread: worker.thread, lead: worker.lead, runs: worker.runs, again: again)
                     }
                 ).deliver()
             default:
