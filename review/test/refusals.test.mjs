@@ -70,11 +70,25 @@ test('the plan is the only source of commands', (t) => {
   refused(gaps('sh', '-c', 'oracle-gaps --package . --out "$1"', 'sh', '{report}'), /call oracle-gaps directly/);
   for (const flag of ['--no-mutants', '--daemon', '--help', 'start', '--surprise']) refused(gaps(...tool, flag, ...out), /not a check that can count/);
   refused(gaps(...tool, '--diff-base', 'main', ...out), /full commit SHA/);
+  // The real tool cuts a value at its second "=", so the plan would show something else than what runs.
+  for (const flag of ['--only=src/a.js#eq:if-true:if ( day === 1 )', '--mutants=/faults=1', '--gaps-of=/lists=1', '--diff-base={base}=bogus', '--source=a=b']) refused(gaps(...tool, flag, ...out), /cuts .* at its second "="\. Give the value as its own item/);
+  refused(gaps(...tool, '--only', 'early', '--out={report}=extra'), /cuts --out=\{report\}=extra/);
+  for (const flag of ['--ordinary=false', '--no-store=', '--ordinary=true']) refused(gaps(...tool, '--only', 'early', flag, ...out), /ignores the value/);
+  for (const flag of ['--source=', '--only=', '--gaps-of=']) refused(gaps(...tool, flag, ...out), /has no value/);
   refused(gaps(...tool, '--only', 'early', '--out', 'elsewhere', '{report}'), /write its report|not a check/);
   refused(gaps(...tool, '--only', 'early', ...out, '--out', 'elsewhere'), /given twice/);
   refused(gaps(...tool, ...out), /tries every fault/);
   refused({ ...PLAN, checks: [{ ...PLAN.checks.at(-1), stage: 'focused' }, ...PLAN.checks.slice(3)].map((item, index) => ({ ...item, id: `c${index}` })) }, /tries every fault/);
   refused(gaps(...tool, '--mutants', 'faults', '--only', 'authored:x', ...out), /final check would never try those faults/);
+  // The tool reads --mutants from its own folder, so the same text can mean two folders.
+  const final = (change, folder) => ({ ...PLAN.checks.at(-1), ...change, argv: [...tool, '--mutants', folder, ...out] });
+  const pair = (cwd, folder, other) => ({ ...PLAN, checks: [{ ...check, cwd, argv: [...tool, '--mutants', folder, '--only', 'authored:x', ...out] }, other] });
+  refused(pair('src', 'faults', final({ cwd: 'oracles' }, 'faults')), /uses the same folder/);
+  refused(pair('src', 'faults', final({}, 'faults')), /uses the same folder/);
+  for (const same of [pair('src', 'faults', final({}, './src/faults/')), pair('src', '../faults', final({ cwd: 'oracles' }, '../faults')), pair('src', '/shared/faults/', final({}, '/shared/faults'))]) {
+    box.savePlan(same);
+    assert.equal(box.cli('select').code, 0);
+  }
   appendFileSync(box.at('plan.json'), 'x');
   assert.match(box.cli('select').err, /damaged/);
 });

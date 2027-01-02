@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { FAULTS, PLAN, byId, environment, make } from './project.mjs';
 
@@ -118,4 +119,83 @@ test('a remote answer with a failed exit code or unknown names teaches and prove
   assert.match(finish({ cases: { early: 'killed' } }).data.why, /no result for late/);
   assert.equal(finish({}).data.ok, true);
   assert.equal(byId(box.cli('status').data.focused, 'faults').faults.notRun, 0, 'the fault of the failed run is not known');
+});
+
+/** The faults that the task remembers, one list per saved event. */
+const learned = (box) => {
+  const log = join(box.at('state'), readdirSync(box.at('state'))[0], 'tasks/work/events');
+  return readdirSync(log).sort().map((name) => JSON.parse(readFileSync(join(log, name), 'utf8'))).filter((event) => event.kind === 'faults').map((event) => event.cases);
+};
+
+test('a rejected run leaves no trace in the known faults, so a correct run passes after it', (t) => {
+  const { box, faults, run } = setup(t, [focused('ids', ...only('dates.js:M2')), focused('names', ...only('early'))]);
+  const before = { [KEY.early]: 'killed', [KEY.late]: 'killed' };
+  faults(before);
+  assert.equal(run('ids').ok, true);
+  faults({ [KEY.early]: 'killed', [KEY.fresh]: 'killed', [KEY.late]: 'killed' });
+  assert.match(run('ids').why, /now names another fault/);
+  assert.match(run('names').why, /no result for early/);
+  assert.deepEqual(learned(box), [{ [KEY.late]: 'killed' }], 'neither the moved id nor the unknown name taught anything');
+  faults({ ...before, more: 'killed' });
+  const reverted = run('ids');
+  assert.deepEqual([reverted.action, reverted.ok], ['ran', true], reverted.why);
+
+  // A complete run with a real gap does count: the gap stays on the list of repairs, and a later catch is a repair.
+  faults({ ...before, early: 'survived' });
+  assert.match(run('names').why, /not caught: early/);
+  assert.deepEqual(box.cli('select').data.repair, [{ suite: 'dates', faults: ['early'] }]);
+  faults({ ...before, early: 'killed' });
+  assert.deepEqual(run('names').repaired, ['early']);
+});
+
+test('a partial answer for a final check teaches nothing, and the real run passes', (t) => {
+  const { box } = setup(t, [focused('faults', ...only('early,late'))]);
+  box.commit({ 'oracles/dates.md': 'x\n' });
+  box.cli('run');
+  box.record(box.handoff().data);
+  const answer = (changes) => {
+    const mine = box.cli('claim', '--check', 'all-faults', '--worker', 'wsl');
+    assert.equal(mine.code, 0, mine.err);
+    writeFileSync(box.at('answer.json'), JSON.stringify({ ...mine.data.answer, host: 'wsl', evidence: 'results.json', cases: { ...FAULTS, bogus: 'killed' }, ...changes }));
+    return box.cli('finish', '--job', mine.data.job, '--result', box.at('answer.json')).data;
+  };
+  assert.deepEqual([answer({ partial: true }).state, answer({ partial: false, cases: {} }).state], ['incomplete', 'incomplete']);
+  assert.equal(answer({ partial: false, cases: { bogus: 'uncovered' } }).ok, false);
+  assert.equal(learned(box).some((cases) => 'bogus' in cases), false);
+  const real = box.cli('run', '--stage', 'final', '--retry', 'the real run');
+  assert.equal(real.code, 0, JSON.stringify(real.data?.results));
+  assert.equal(box.cli('status').data.ready, true);
+});
+
+test('a key or a folder with "=" works as its own item', (t) => {
+  const key = 'src/dates.js#eq:if-true:if ( day === 1 ) return a == b';
+  const { box, faults, run } = setup(t, []);
+  const folder = box.at('faults=1');
+  const mutants = (outcome) => writeFileSync(join(folder, 'a.json'), JSON.stringify([{ id: 'x', outcome }]));
+  mkdirSync(folder);
+  mutants('killed');
+  box.savePlan({ ...PLAN, checks: [focused('equal', ...only(key), '--mutants', folder), { ...full, argv: ['oracle-gaps', '--package', '.', '--mutants', folder, '--out', '{report}'] }] });
+  faults({ ...FAULTS, [key]: 'killed' });
+  assert.deepEqual([run('equal').ok, run('equal').action], [true, 'reused']);
+  mutants('survived');
+  assert.equal(run('equal').action, 'ran', 'the files in that folder are inputs');
+});
+
+test('the shell file of pnpm counts with its own content', (t) => {
+  const { box, run, faults } = setup(t, [focused('faults', ...only('early,late'))]);
+  const shim = box.at('node_modules/.bin/oracle-gaps');
+  const write = (more = '') => {
+    mkdirSync(dirname(shim), { recursive: true });
+    writeFileSync(shim, `#!/bin/sh\nbasedir=$(dirname "$0")\n${more}exec node "$basedir/../@tanstack/oracles/oracle-gaps/index.mjs" "$@"\n# cmd-shim-target=../@tanstack/oracles/oracle-gaps/index.mjs\n`);
+    chmodSync(shim, 0o755);
+  };
+  write();
+  box.env.PATH = `${dirname(shim)}:${box.env.PATH}`;
+  faults({ ...FAULTS, more: 'killed' });
+  const first = run('faults');
+  assert.deepEqual([first.ok, run('faults').action], [true, 'reused'], first.why);
+  write('export NODE_OPTIONS=\n');
+  box.write('oracles/other.md', '');
+  rmSync(join(box.repo, 'oracles/other.md'));
+  assert.equal(run('faults').action, 'ran', 'an edited shell file is another tool');
 });

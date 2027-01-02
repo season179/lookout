@@ -106,8 +106,8 @@ const checksNow = (ctx, plan, { base, head }, use = (value) => value) =>
 
 const ago = (ms) => (ms < 90_000 ? `${Math.round(ms / 1000)} s` : `${Math.round(ms / 60_000)} min`);
 const faultsOf = (ctx, { suite }) => (suite ? ledgerOf(ctx.events()).faults.filter((event) => event.suite === suite) : []);
-const saveFaults = (ctx, check, result, job) => {
-  if (teaches(result)) ctx.append(() => ({ kind: 'faults', suite: check.suite, check: check.id, job, cases: result.report.cases, ids: result.report.ids }));
+const saveFaults = (ctx, plan, check, result, job) => {
+  if (teaches(check, result, plan.retired[check.suite])) ctx.append(() => ({ kind: 'faults', suite: check.suite, check: check.id, job, cases: result.report.cases, ids: result.report.ids }));
 };
 /** What decides if a saved result still counts. `known` holds every fault outcome that this task saw. */
 const rulesOf = (ctx, plan, check) => ({ now: Date.now(), maxAgeHours: plan.maxAgeHours, retired: plan.retired[check.suite], known: knownFaults(faultsOf(ctx, check)) });
@@ -264,7 +264,7 @@ async function worker() {
     };
     await work({
       check, look: lookNow, folder: ctx.jobs, reuse, base: job.base, head: job.head, task: job.task, retry: job.retry, tell,
-      history: () => faultsOf(ctx, check), onSaved: (result, key) => saveFaults(ctx, check, result, `${key}/${result.turn}`),
+      history: () => faultsOf(ctx, check), onSaved: (result, key) => saveFaults(ctx, plan, check, result, `${key}/${result.turn}`),
     });
   } catch (error) {
     tell({ state: error instanceof Refusal ? 'refused' : 'crashed', why: error.message });
@@ -302,11 +302,10 @@ function handoff(ctx, options) {
   }));
   const { prior, links, skipped } = choosePrior(ledger.handoffs, candidate.base, linkFacts(ctx.repo, candidate, all));
   const impact = prior ? impactOf(ctx.repo, plan, prior.head, candidate.head) : { delta: [], areas: [] };
-  // A check proves something about a file only if the file is in its known inputs. The same "covers" name is no proof,
-  // and a check that depends on every file, because its inputs are unclear, is none either.
-  const coverage = focused.filter((check) => !check.whole || !check.ok).flatMap((check) => {
+  // A check proves something about a file only if the file is in its known inputs. The same "covers" name is no proof.
+  const coverage = focused.flatMap((check) => {
     const paths = impact.delta.map((change) => change.path).filter((path) => check.files.has(path));
-    return paths.length ? [{ id: check.id, paths, ok: check.ok, why: check.why ?? check.state, caught: check.faults?.caught ?? 0, notRun: check.faults?.notRun ?? 0 }] : [];
+    return paths.length ? [{ id: check.id, paths, whole: check.whole, ok: check.ok, why: check.why ?? check.state, caught: check.faults?.caught ?? 0, notRun: check.faults?.notRun ?? 0 }] : [];
   });
   const asked = ledger.handoffs.filter((item) => item.review?.verdict?.needsFull && item.number > (prior?.number ?? 0)).map((item) => ({ id: item.id, why: item.review.verdict.needsFull }));
   const decision = decideScope({ prior, skipped, ...impact, coverage, open: ledger.open.length, asked });
@@ -464,7 +463,7 @@ function finish(ctx, options) {
     claim: value, turn, tree: value.tree, head: value.head, history: () => faultsOf(ctx, check),
   });
   if (!store.create(`${turn}.result`, result)) refuse(ended(store, turn));
-  saveFaults(ctx, check, result, options.job);
+  saveFaults(ctx, plan, check, result, options.job);
   const verdict = stillValid(check, result, { tree: value.tree, ...rulesOf(ctx, plan, check) });
   return { data: { job: options.job, key, ...verdict }, text: `Saved ${check.id}, reported by ${value.worker}: ${verdict.state}${verdict.why ? `, ${verdict.why}` : ''}.`, code: verdict.ok ? 0 : 3 };
 }
@@ -475,7 +474,7 @@ function release(ctx, options) {
   if (store.read(`${turn}.result`)) refuse(ended(store, turn));
   if (life === 'alive') refuse(`${value.check} still runs here as process ${value.pid}. A release never stops work. Wait for its result, or stop it yourself with "kill ${value.pid}". Then it saves its result as cancelled.`);
   if (life === 'its process ended, but a child still runs') refuse(`The worker of ${value.check} ended, but a child still runs in process group ${value.pid}. Wait until it ends. Then the work is free without a release.`);
-  if (life.startsWith('unclear')) refuse(`Process ${value.pid} has the number of the worker of ${value.check}, but another start time. Look at it with "ps -o pid,lstart,command -p ${value.pid}". If it is this check, wait until it ends. If it is another program, delete ${store.path('')} to free the work.`);
+  if (life.startsWith('unclear')) refuse(`The helper cannot tell if process ${value.pid} is the worker of ${value.check} (${life.slice(9)}). Look at it with "ps -o pid,lstart,command -p ${value.pid}". It can be another program, so do not stop it for this. The work is free without a release when that process group ends.`);
   if (!store.create(`${turn}.result`, { state: 'released', why: reason, check: value.check, task: ctx.task, turn, finishedAt: Date.now(), life })) refuse(ended(store, turn));
   return { data: { released: options.job }, text: `Released ${value.check} (${life}).` };
 }

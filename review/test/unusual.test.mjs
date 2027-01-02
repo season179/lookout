@@ -3,6 +3,7 @@ import { execSync } from 'node:child_process';
 import { chmodSync, mkdirSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { openRepo, search } from '../lib/git.mjs';
 import { make } from './project.mjs';
 
 test('unusual Git changes stay exact, and never get a small review', (t) => {
@@ -34,4 +35,18 @@ test('unusual Git changes stay exact, and never get a small review', (t) => {
     assert.ok(reasons.split('\n').some((line) => line.includes(path) && line.includes(why)), `${path}: ${why}\n${reasons}`);
   execSync(`git clone -q '${box.repo}' '${box.at('clone')}' && cd '${box.at('clone')}' && git checkout -q ${box.base} && git apply --index --binary '${data.patch}'`, { env: box.env });
   assert.equal(execSync(`git -C '${box.at('clone')}' write-tree`, { env: box.env, encoding: 'utf8' }).trim(), data.tree);
+});
+
+test('the search gives exact rows for any name, text and setting', (t) => {
+  const box = make(t);
+  const files = { 'docs/a\nb.txt': 'one\nWidget\n', 'docs/a:3:b.txt': 'x widget\0y', 'docs/é "q".txt': '  widget' };
+  const head = box.commit(files);
+  const expected = [{ path: 'docs/a\nb.txt', line: 2, text: 'Widget' }, { path: 'docs/a:3:b.txt', line: 1, text: 'x widget\0y' }, { path: 'docs/é "q".txt', line: 1, text: '  widget' }];
+  const rows = () => search(openRepo(box.repo), 'widget', head);
+  assert.deepEqual(rows(), expected);
+  for (const [name, value] of [['grep.column', 'true'], ['color.grep', 'always'], ['color.grep.filename', 'red'], ['grep.lineNumber', 'false'], ['grep.fullName', 'false'], ['grep.extendedRegexp', 'true'], ['core.quotepath', 'true']]) {
+    box.git('config', name, value);
+    assert.deepEqual(rows(), expected, name);
+  }
+  assert.deepEqual(search(openRepo(box.repo), 'nothing-has-this', head), []);
 });

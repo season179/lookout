@@ -68,7 +68,7 @@ test('a candidate goes from edits to ready through the public commands', async (
   assert.equal(box.git('count-objects', '-v'), objects, 'the helper adds nothing to the object store');
 });
 
-const ODD = [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.relative', 'true'], ['diff.odd.textconv', 'false'], ['diff.odd.xfuncname', '^export.*$'], ['diff.odd.binary', 'true'], ['diff.algorithm', 'patience'], ['diff.context', '9'], ['core.quotepath', 'true'], ['color.ui', 'always']];
+const ODD = [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.relative', 'true'], ['diff.odd.textconv', 'false'], ['diff.odd.xfuncname', '^export.*$'], ['diff.odd.binary', 'true'], ['diff.algorithm', 'patience'], ['diff.context', '9'], ['core.quotepath', 'true'], ['color.ui', 'always'], ['attr.tree', 'HEAD'], ['color.grep', 'always'], ['grep.column', 'true']];
 
 test('a diff does not change with the settings of a user or repository', (t) => {
   const box = make(t);

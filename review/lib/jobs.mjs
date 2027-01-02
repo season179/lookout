@@ -59,11 +59,19 @@ export const environmentChange = (before, after) =>
 
 // Liveness. A worker leads its own process group, so a child that outlives it still counts.
 // Linux counts the start of a process from the boot. Its `ps` turns that into a time, which moves with the clock.
+/** The start of a process from `/proc/PID/stat`, or null. Its name comes before the last bracket and can hold anything. */
+export const tickOf = (stat) => {
+  const tick = /^\d+ \(.*\) (.*)/s.exec(stat)?.[1].split(' ')[19];
+  return /^\d+$/.test(tick) ? `tick ${tick}` : null;
+};
 const startOf = (pid) => {
+  let stat;
   try {
-    return `tick ${readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^.*\) /s, '').split(' ')[19]}`;
+    stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
   } catch {}
-  return spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', TZ: 'UTC' } }).stdout?.trim() || null;
+  if (stat !== undefined) return tickOf(stat);
+  const text = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C', TZ: 'UTC' } }).stdout?.trim();
+  return /^\w+ .*\d\d:\d\d:\d\d \d{4}$/.test(text) ? text : null;
 };
 const signalable = (pid) => {
   try {
@@ -73,13 +81,15 @@ const signalable = (pid) => {
     return error.code === 'EPERM';
   }
 };
-export function lifeOf(claim) {
+export function lifeOf(claim, start = startOf) {
   if (claim.worker) return 'reported elsewhere';
   // The name of a machine can change while a check runs, so the process group counts first. Only its end proves that the
   // work ended. Another start time proves nothing: a clock can change, and another program can have the same number.
   if (!signalable(-claim.pid)) return claim.host === hostname() ? 'dead' : `unknown: started on ${claim.host}`;
   if (!signalable(claim.pid)) return 'its process ended, but a child still runs';
-  return startOf(claim.pid) === claim.started ? 'alive' : 'unclear: its process number is in use, but with another start time';
+  const started = start(claim.pid);
+  if (!started || !claim.started) return 'unclear: its process number is in use, but its start time is unknown';
+  return started === claim.started ? 'alive' : 'unclear: its process number is in use, but with another start time';
 }
 
 /** One folder per run identity. Files are only added, so a number has one owner for ever. */
@@ -88,7 +98,7 @@ export function jobStore(folder) {
     list: () => (existsSync(folder) ? readdirSync(folder) : []),
     read: (name) => readJson(join(folder, `${name}.json`)) ?? null,
     create: (name, value) => createExclusive(join(folder, `${name}.json`), value),
-    alive: lifeOf,
+    alive: (claim) => lifeOf(claim),
     path: (name) => join(folder, name),
   };
 }
@@ -173,8 +183,12 @@ export function readReport(kind, path, names = []) {
             : names.some((name) => !chosen.includes(name)) ? 'the report is for another selection of faults' : null;
   return { complete: !why, why, partial: Boolean(chosen.length || sample || diffBase || gapsOf), cases, ids, missing };
 }
-/** True if the faults of a result say something about the tests. A failed or broken run says nothing. */
-export const teaches = (result) => result.state === 'finished' && result.exitCode === 0 && result.report?.complete === true;
+/**
+ * True if the faults of a result say something about the tests. A result that `judge` calls incomplete says nothing,
+ * so it cannot change what later runs must catch. A complete run that found a gap does count.
+ */
+export const teaches = (check, result, retired) =>
+  Boolean(check.report) && result.state === 'finished' && result.exitCode === 0 && judge(check, result, { retired }).state !== 'incomplete';
 /** Adds what the earlier runs of the suite say about a report. `entries` are their saved faults. */
 function withHistory(check, report, entries) {
   const { cases, ids = {} } = report;

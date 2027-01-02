@@ -75,11 +75,12 @@ export function validatePlan(plan) {
     return { ...check, timeoutMinutes, gaps, suite: check.report ? (check.suite ?? check.id) : undefined };
   });
   if (!checks.some((check) => check.stage === 'final')) refuse('The plan needs at least one final check.');
-  for (const { id, suite, targeted, gaps } of checks.filter((check) => check.targeted)) {
-    const finals = checks.filter((check) => check.stage === 'final' && check.suite === suite);
+  const mutantsOf = ({ cwd, gaps }) => gaps?.options.mutants && posix.resolve('/repository', cwd ?? '.', gaps.options.mutants);
+  for (const check of checks.filter((item) => item.targeted)) {
+    const { id, suite } = check;
+    const finals = checks.filter((item) => item.stage === 'final' && item.suite === suite);
     if (suite && !finals.length) refuse(`Suite ${suite} has only targeted checks. Add its complete check as a final check.`);
-    const mutants = gaps?.options.mutants;
-    if (mutants && !finals.some((check) => check.gaps?.options.mutants === mutants)) refuse(`Check ${id} uses --mutants ${mutants}, but no final check of suite ${suite} does. The final check would never try those faults.`);
+    if (mutantsOf(check) && !finals.some((item) => mutantsOf(item) === mutantsOf(check))) refuse(`Check ${id} uses --mutants ${check.gaps.options.mutants}, but no final check of suite ${suite} uses the same folder. The final check would never try those faults.`);
   }
   const areas = listed(plan.areas, 'areas').map((area) => {
     known(area, 'area', `Area ${area?.id}`);
@@ -161,6 +162,7 @@ export function inputResolver(plan, snapshot) {
     const owner = name.split('/').slice(0, name.startsWith('@') ? 2 : 1).join('/');
     return isBuiltin(name) || packages().installed.has(owner) || packages().installed.has(`@types/${owner.replace('@', '').replace('/', '__')}`);
   };
+  const ownerOf = (name) => [...packages().own.keys()].find((item) => name === item || name.startsWith(`${item}/`));
   const linksOf = (path, text) => {
     const entry = { files: new Set(), folders: new Set(), unclear: null };
     if (snapshot.files.get(path).startsWith('120000')) {
@@ -170,9 +172,13 @@ export function inputResolver(plan, snapshot) {
       else entry.unclear = `${path} is a link to ${text}, which is not tracked`;
       return entry;
     }
-    const { needed, possible, unclear } = matches(path, [CODE]) ? loadsOf(text, aliases) : { needed: [], possible: pathsIn(text), unclear: null };
+    const { needed, possible, unclear } = matches(path, [CODE]) ? loadsOf(text, [...aliases, ...packages().own.keys()]) : { needed: [], possible: pathsIn(text), unclear: null };
     if (unclear) entry.unclear = `${path}, ${unclear}`;
-    for (const name of possible) for (const found of find(targetOf(path, name))) entry.files.add(found);
+    for (const name of possible) {
+      const target = targetOf(path, name);
+      if (target !== null) for (const found of find(target)) entry.files.add(found);
+      else if (ownerOf(name)) entry.folders.add(packages().own.get(ownerOf(name)));
+    }
     for (const name of needed) {
       const target = targetOf(path, name);
       if (target !== null) {
@@ -181,7 +187,7 @@ export function inputResolver(plan, snapshot) {
         for (const file of found) entry.files.add(file);
         continue;
       }
-      const owner = [...packages().own.keys()].find((item) => name === item || name.startsWith(`${item}/`));
+      const owner = ownerOf(name);
       if (owner) entry.folders.add(packages().own.get(owner));
       else if (!isInstalled(name)) entry.unclear ??= `${path} loads ${name}, which is no tracked file and no declared dependency. If it is an alias, add it to the plan`;
     }

@@ -25,10 +25,13 @@ export function readGapsCommand(argv, where) {
   const options = {};
   const names = [];
   for (let index = 0; index < rest.length; index += 1) {
-    const [name, inline] = rest[index].replace(/^--/, '').split('=');
-    if (!rest[index].startsWith('--') || ![...VALUED, ...FLAGS].includes(name)) refuse(`${where}: oracle-gaps with ${rest[index]} is not a check that can count as evidence.`);
+    const given = rest[index];
+    const [name, inline, more] = given.replace(/^--/, '').split('=');
+    if (!given.startsWith('--') || ![...VALUED, ...FLAGS].includes(name)) refuse(`${where}: oracle-gaps with ${given} is not a check that can count as evidence.`);
+    if (more !== undefined) refuse(`${where}: oracle-gaps cuts ${given} at its second "=". Give the value as its own item: "--${name}", "VALUE".`);
+    if (FLAGS.includes(name) && inline !== undefined) refuse(`${where}: oracle-gaps ignores the value in ${given}. Write only "--${name}", or leave it out.`);
     const value = FLAGS.includes(name) ? true : (inline ?? rest[(index += 1)]);
-    if (value === undefined) refuse(`${where}: --${name} has no value.`);
+    if (!value) refuse(`${where}: --${name} has no value.`);
     if (name === 'only') names.push(...(value.includes('#') ? [value] : value.split(',')));
     else if (options[name] !== undefined) refuse(`${where}: --${name} is given twice.`);
     options[name] = value;
@@ -73,12 +76,14 @@ export function gapsTool(argv, cwd, top, programOf) {
     }
   } else program = programOf(argv[0], cwd);
   let entry = realPath(program);
+  let shim = '';
   if (!entry.endsWith(`/${ENTRY}`) && dirname(entry).endsWith('/node_modules/.bin')) {
     // pnpm writes a small shell file that names its target.
-    const target = /^# cmd-shim-target=(.+)$/m.exec(readFileSync(entry, 'utf8'))?.[1];
-    if (target) entry = realPath(resolve(dirname(entry), target));
+    const text = readFileSync(entry, 'utf8');
+    const target = /^# cmd-shim-target=(.+)$/m.exec(text)?.[1];
+    if (target) [entry, shim] = [realPath(resolve(dirname(entry), target)), ` by way of a shell file ${sha256(text).slice(0, 16)}`];
   }
   if (!entry.endsWith(`/${ENTRY}`) || !existsSync(entry)) refuse(`${program} is not the oracle-gaps of @tanstack/oracles.`);
   const manifest = resolve(dirname(entry), '../package.json');
-  return `${entry} ${existsSync(manifest) ? sha256(readFileSync(manifest)).slice(0, 16) : 'without package.json'}`;
+  return `${entry} ${existsSync(manifest) ? sha256(readFileSync(manifest)).slice(0, 16) : 'without package.json'}${shim}`;
 }

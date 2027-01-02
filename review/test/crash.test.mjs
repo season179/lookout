@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { execSync } from 'node:child_process';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execSync, spawn } from 'node:child_process';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
+import { lifeOf, tickOf } from '../lib/jobs.mjs';
 import { FILES, byId, make } from './project.mjs';
 import { until } from './sandbox.mjs';
 
@@ -18,20 +19,38 @@ test('another start time never frees work that can still run', async (t) => {
   const file = execSync(`find '${box.at('state')}' -path '*${key}/1.claim.json'`, { encoding: 'utf8' }).trim();
   const claim = JSON.parse(readFileSync(file, 'utf8'));
   // After a clock change, `ps` on Linux gives another start time for the same process.
-  for (const started of ['Sat Jan  2 11:17:44 2027', null, `${claim.started}1`]) {
+  for (const started of ['Sat Jan  2 11:17:44 2027', null, 'tick undefined', `${claim.started}1`]) {
     writeFileSync(file, JSON.stringify({ ...claim, started }));
     assert.equal(run().action, 'already running', String(started));
     const { state, why } = byId(box.cli('status').data.focused, 'a');
     assert.equal(state, 'running');
-    assert.match(why, /another start time/);
+    assert.match(why, started ? /another start time/ : /start time is unknown/);
     const refused = box.cli('release', '--job', job, '--reason', 'it looks gone');
     assert.equal(refused.code, 2);
     assert.match(refused.err, new RegExp(`ps -o pid,lstart,command -p ${claim.pid}"`));
+    assert.doesNotMatch(refused.err, /\bkill\b|delete|remove/i, 'it can be another program, and the record is still needed');
+    assert.ok(existsSync(file));
   }
   assert.equal(box.runs('a'), 1, 'the check never ran twice');
   rmSync(box.at('hold'));
   await until(() => byId(box.cli('status').data.focused, 'a').ok, 'the first run to finish');
   assert.equal(run().action, 'reused');
+});
+
+test('a start time that nobody can read never counts as a match', async () => {
+  const group = spawn('sleep', ['60'], { detached: true, stdio: 'ignore' });
+  try {
+    const started = 'tick 7';
+    const life = (saved, now) => lifeOf({ pid: group.pid, started: saved }, () => now);
+    assert.equal(life(started, started), 'alive');
+    for (const [saved, now] of [[null, null], [undefined, null], ['', ''], [started, null], [null, started]]) assert.match(life(saved, now), /^unclear: .* start time is unknown$/, `${saved} and ${now}`);
+    assert.match(life(started, 'tick 8'), /^unclear: .* another start time$/);
+  } finally {
+    group.kill();
+  }
+  const fields = ['S', ...Array.from({ length: 30 }, (_, index) => index + 100)];
+  for (const name of ['node', 'a b', 'x) S 1 (y', 'line\nbreak']) assert.equal(tickOf(`42 (${name}) ${fields.join(' ')}\n`), 'tick 118', name);
+  for (const broken of ['', '42', '42 (node', '42 (node) S 1 2', `42 (node) ${fields.with(19, '').join(' ')}`, `42 (node) ${fields.with(19, '-1').join(' ')}`, `42 (node) ${fields.slice(0, 19).join(' ')}\n`]) assert.equal(tickOf(broken), null, JSON.stringify(broken));
 });
 
 test('a killed worker blocks a repeat while its child runs, and then frees the work', async (t) => {

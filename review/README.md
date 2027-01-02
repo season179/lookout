@@ -69,13 +69,14 @@ Keep the plan outside the repository, so a candidate cannot change its commands.
 
 In `argv`, the helper fills in `{base}`, `{head}` and `{report}`.
 
-If an import is unclear, for example `import(name)` or an alias that is not in the plan, the check depends on every file. It then runs more often, and it cannot support a small review.
+If an import is unclear, for example `import(name)` or an alias that is not in the plan, the check depends on every file. It then runs more often, and it cannot support a small review. A file that is only named in another call, such as a mock, counts if the name is a relative path, an alias from the plan or a package of this repository.
 
 **Fault checks with `oracle-gaps`:**
 
 - Call the tool directly: `oracle-gaps`, `pnpm exec oracle-gaps` or `node_modules/.bin/oracle-gaps`. The plan is refused if a script or shell starts it, because nobody could see which faults it skips.
+- Give each value as its own item, as in `"--only", "KEY"`. `oracle-gaps` cuts `--only=KEY` at the second `=`, and many keys contain one. The plan is refused if a value would be cut or ignored.
 - Name faults by key, such as `authored:late-price` or `src/price.ts#fee:…`. An id such as `price.ts:M3` is only a position, so it can mean another fault after an edit. The check fails if a name is missing from the report, or if an id moved and its old fault was not tried.
-- `--mutants DIR` loads your own faults, as in the example. Give the same folder to the final check. The files in it, and the list from `--gaps-of`, are part of the result even if they are outside the repository.
+- `--mutants DIR` loads your own faults, as in the example. Give the same folder to the final check. A relative folder starts at the `cwd` of each check. The files in it, and the list from `--gaps-of`, are part of the result even if they are outside the repository.
 - Mark a check that uses `--only`, `--gaps-of`, `--diff-base` or `--source` as `targeted`. A final check must try every fault.
 
 ### 2. Edit and check
@@ -172,8 +173,8 @@ Both cases come from real work. Their paths, checks and findings are selected, r
 - A targeted fault check that skips known faults leads to a full review.
 - Work that started on another machine stays reserved until you save its answer or release it.
 - The helper cannot see programs that a check starts by itself, or files that it reads outside the repository. Declare them in `environment`.
-- A diff driver in `.git/info/attributes` can change the hash of a patch. `verify` then refuses a good handoff, and never accepts a bad one. Remove the driver and run it again. A `.gitattributes` file has no effect.
-- After a crash, another program can get the process number of the worker. The work then stays reserved, because the helper cannot be sure that it ended. `release` tells you what to look at and how to free it.
+- A diff driver in `.git/info/attributes` can change the hash of a patch. `verify` then refuses a good handoff, and never accepts a bad one. Remove the driver and run it again. A `.gitattributes` file and the setting `attr.tree` have no effect.
+- After a crash, another program can get the process number of the worker. The work then stays reserved until that program ends, because the helper cannot be sure which one it is. `release` shows how to look at it. Do not stop that program or delete the saved records to free the work.
 - A key with `~2` counts equal faults, so it can also move after an edit.
 
 State is in `~/.local/state/lookout-review`, or in `LOOKOUT_REVIEW_STATE`. It holds briefs, patches and logs, and only your user can read it. Delete a task folder when you no longer need it.

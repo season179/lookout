@@ -188,8 +188,21 @@ test('a gap report is complete only when it says so itself', (t) => {
     writeFileSync(join(folder, 'cases.json'), JSON.stringify({ complete: true, partial: false, cases: broken }));
     assert.equal(readReport('cases', join(folder, 'cases.json')).complete, false, JSON.stringify(broken));
   }
-  assert.equal(teaches(answer({ cases: { a: 'killed' } })), true);
-  for (const silent of [{ exitCode: 1, cases: { a: 'killed' } }, { cases: {} }]) assert.equal(teaches(answer(silent)), false, 'a failed or empty run teaches nothing about the faults');
+  const suite = { report: 'oracle-gaps', suite: 's' };
+  const learns = (changes, check = suite, more = {}, retired) => {
+    const result = answer({ cases: { a: 'killed' }, ...changes });
+    return teaches(check, { ...result, report: { ...result.report, ...more } }, retired);
+  };
+  const targeted = { ...suite, targeted: true };
+  const moved = [{ id: 'a.ts:M1', was: 'b', now: 'a' }];
+  for (const [name, facts] of Object.entries({
+    complete: [{}], 'with a real gap': [{ cases: { a: 'killed', b: 'survived' } }], 'only a gap': [{ cases: { b: 'survived' } }], 'partial and targeted': [{ partial: true }, targeted],
+    'a retired name is missing': [{}, targeted, { missing: ['b'] }, { b: 'removed' }], 'a retired fault moved': [{}, targeted, { moved }, { b: 'removed' }],
+  })) assert.equal(learns(...facts), true, name);
+  for (const [name, facts] of Object.entries({
+    'a failed run': [{ exitCode: 1 }], 'no faults': [{ cases: {} }], 'only uncovered': [{ cases: { a: 'uncovered' } }], 'partial and final': [{ partial: true }], 'a missing name': [{}, targeted, { missing: ['b'] }], 'a moved id': [{}, targeted, { moved }],
+    'an unfinished report': [{}, suite, { complete: false }], 'no report': [{}, {}],
+  })) assert.equal(learns(...facts), false, name);
 });
 
 test('parallel time counts once', () => {

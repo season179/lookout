@@ -8,10 +8,11 @@ import { realPath, refuse, sha256 } from './util.mjs';
 const ENV = { LC_ALL: 'C', GIT_OPTIONAL_LOCKS: '0', GIT_NO_REPLACE_OBJECTS: '1' };
 const commandIn = (folder, args) => ['--no-pager', '-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', '-c', 'color.ui=false', '-C', folder, ...args];
 // Git reads .gitattributes from its work tree. A diff runs inside the Git folder, where there is none, so a local diff
-// driver cannot change it. This works in every Git version. Only .git/info/attributes still counts.
+// driver cannot change it. This works in every Git version. Since Git 2.43, attr.tree can name a commit to read them from,
+// and an empty value turns that off. Only .git/info/attributes still counts.
 const DIFF_ENV = { GIT_ATTR_NOSYSTEM: '1' };
 const DIFF = [
-  '--git-dir=.', '--work-tree=.', '-c', 'core.attributesFile=/dev/null', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.algorithm=myers',
+  '--git-dir=.', '--work-tree=.', '-c', 'core.attributesFile=/dev/null', '-c', 'attr.tree=', '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.algorithm=myers',
   '-c', 'diff.indentHeuristic=true', '-c', 'diff.context=3', '-c', 'diff.interHunkContext=0',
   '-c', 'diff.suppressBlankEmpty=false', '-c', 'diff.submodule=short',
   'diff', '-O/dev/null', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
@@ -159,11 +160,19 @@ export function blobsOf(run, ids) {
   });
 }
 
-/** Lines of a commit that contain `word`. Every file counts as text, because an attribute such as `-diff` would hide it. */
+/**
+ * Lines of a commit that contain `word`. Every file counts as text, because an attribute such as `-diff` would hide it.
+ * Colors and columns from the settings would change each row. A row in another form stops the search, so no caller gets lost.
+ */
 export function search(repo, word, at) {
-  const out = git(repo.top, ['grep', '--text', '-n', '-z', '-i', '--full-name', '-F', '-e', word, at, '--', '.'], { codes: [0, 1] });
-  return out.split('\n').filter(Boolean).flatMap((row) => {
-    const [name, line, ...text] = row.split('\0');
-    return line === undefined ? [] : [{ path: name.slice(at.length + 1), line: Number(line), text: text.join('\0') }];
-  });
+  const out = git(repo.top, ['grep', '--text', '--no-color', '--no-column', '-n', '-z', '-i', '--full-name', '-F', '-e', word, at, '--', '.'], { codes: [0, 1] });
+  // The name comes first and can hold a line break.
+  const row = /([^\0]+)\0([^\0]*)\0(.*)(?:\n|$)/gy;
+  const rows = [];
+  for (let end = 0; end < out.length; end = row.lastIndex) {
+    const [, name, line, text] = row.exec(out) ?? [];
+    if (!name?.startsWith(`${at}:`) || !/^\d+$/.test(line)) refuse(`Git gives the search for ${JSON.stringify(word)} in an unknown form, so its callers are unclear.`);
+    rows.push({ path: name.slice(at.length + 1), line: Number(line), text });
+  }
+  return rows;
 }

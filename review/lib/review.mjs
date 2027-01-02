@@ -197,7 +197,8 @@ export function decideScope({ prior, skipped = [], delta, areas, coverage, open 
     if (strangers.length) reasons.push(`${change.path} is used outside its area, for example in ${strangers[0].path}:${strangers[0].line}.`);
     if (change.unsearchable) reasons.push(`The callers of ${change.path} are unclear: ${change.unsearchable}.`);
     if (change.unproven) reasons.push(`${change.path} has no confirmed impact evidence: ${change.unproven}.`);
-    if (!coverage.some((check) => check.paths.includes(change.path))) reasons.push(`No check is known to read ${change.path}.`);
+    // A check that depends on every file, because its inputs are unclear, can pass without reading this one.
+    if (!coverage.some((check) => !check.whole && check.paths.includes(change.path))) reasons.push(`No check is known to read ${change.path}.`);
     // A check cannot change how the product behaves, so only its coverage matters.
     if (area?.kind === 'checks') continue;
     if (change.risks.length) reasons.push(`${change.path} touches ${change.risks.join(', ')}.`);
@@ -214,7 +215,7 @@ export function decideScope({ prior, skipped = [], delta, areas, coverage, open 
   for (const check of coverage.filter((item) => item.paths.length)) {
     if (!check.ok) reasons.push(`Check ${check.id} has not passed: ${check.why}.`);
     else if (check.notRun) reasons.push(`Check ${check.id} did not try ${plural(check.notRun, 'fault')} that an earlier run caught.`);
-    else evidence.push(`Check ${check.id} reads ${check.paths.length === 1 ? check.paths[0] : plural(check.paths.length, 'changed file')} and passed on this content${check.caught ? `, ${plural(check.caught, 'fault')} caught, none lost` : ''}.`);
+    else if (!check.whole) evidence.push(`Check ${check.id} reads ${check.paths.length === 1 ? check.paths[0] : plural(check.paths.length, 'changed file')} and passed on this content${check.caught ? `, ${plural(check.caught, 'fault')} caught, none lost` : ''}.`);
   }
   return { scope: reasons.length ? 'full' : 'delta', reasons, evidence };
 }

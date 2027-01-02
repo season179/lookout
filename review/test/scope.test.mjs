@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PLAN, byId } from './project.mjs';
 import { environment } from './project.mjs';
 import { finding, sandbox } from './sandbox.mjs';
 
@@ -12,8 +13,9 @@ const FILES = {
   'oracles/price.oracle.js': 'export const law = 1;\n', 'oracles/extra.oracle.js': 'export const law = 1;\n', 'src/price.test.js': 'export const t = 1;\n', 'test.config.json': '{"include":"oracles/**"}\n',
 };
 /** The scope of the second review: the first one covers everything, and then \`repair\` is committed. */
-const second = (t, { areas = [ui], checks = [check('unit', 'src/label.js', 'src/ghost.js', 'src/page.js')], files = {}, repair }) => {
+const second = (t, { areas = [ui], checks = [check('unit', 'src/label.js', 'src/ghost.js', 'src/page.js')], files = {}, settings = {}, repair }) => {
   const box = sandbox(t, { files: { ...FILES, ...files }, plan: { schema: 1, areas, checks: [...checks, FINAL] } });
+  for (const [name, value] of Object.entries(settings)) box.git('config', name, value);
   box.commit({ 'docs/start.txt': 'x\n' });
   box.cli('run');
   box.record(box.handoff().data, { verdict: 'changes', findings: [finding('F1')] });
@@ -21,7 +23,7 @@ const second = (t, { areas = [ui], checks = [check('unit', 'src/label.js', 'src/
   box.cli('run');
   const { data, err } = box.handoff();
   assert.ok(data, err);
-  return { scope: data.scope, reasons: data.reasons.join('\n') };
+  return { scope: data.scope, reasons: data.reasons.join('\n'), callers: data.callers };
 };
 const label = { 'src/label.js': "export const label = 'two';\n" };
 const ghost = { 'src/ghost.js': "export const ghost = 'two';\n" };
@@ -70,4 +72,39 @@ test('the content of a caller counts, not only its name', (t) => {
   const hidden = second(t, { areas: [ui, mislabeled], files: { 'src/page.js': `${PAGE}export const run = () => checkPermission(label);\n`, 'src/start.js': "import './page.js';\n" }, repair: label });
   assert.equal(hidden.scope, 'full');
   assert.match(hidden.reasons, /src\/page\.js, which touches permissions/);
+});
+
+test('the settings of a user cannot hide a caller', (t) => {
+  // With a witness, nothing else would show that the search found no caller at all.
+  const proven = { ...ui, witness: { file: 'test.config.json', contains: 'oracles/**' } };
+  for (const settings of [{ 'color.grep': 'always' }, { 'grep.column': 'true' }, { 'color.grep': 'always', 'grep.column': 'true', 'color.ui': 'always', 'grep.lineNumber': 'false', 'grep.patternType': 'perl' }]) {
+    const known = second(t, { areas: [proven], settings, repair: label });
+    assert.deepEqual([known.scope, known.callers], ['delta', ['src/page.js']], known.reasons);
+    const hidden = second(t, { areas: [proven], files: { 'src/other.js': PAGE }, settings, repair: label });
+    assert.equal(hidden.scope, 'full', JSON.stringify(settings));
+    assert.match(hidden.reasons, /src\/label\.js is used outside its area, for example in src\/other\.js/);
+  }
+});
+
+test('a fault check with unclear inputs cannot hide the faults that it skipped', (t) => {
+  const tool = (id, names, more = {}) => ({ ...PLAN.checks.find((item) => item.id === 'faults'), id, argv: ['oracle-gaps', '--package', '.', '--only', names, '--out', '{report}'], ...more });
+  const all = PLAN.checks.find((item) => item.id === 'all-faults');
+  for (const [names, scope] of [['early', 'full'], ['early,late', 'delta']]) {
+    const box = sandbox(t, {
+      files: { 'oracles/dates.oracle.js': 'export const law = 1;\n', 'oracles/helper.js': 'export const load = (p) => import(p);\n', 'oracles/faults.json': '{"early":"killed","late":"killed"}', 'test.config.json': FILES['test.config.json'] },
+      plan: { schema: 1, areas: PLAN.areas, checks: [check('unit', 'oracles/dates.oracle.js'), tool('faults', names), all] },
+    });
+    box.commit({ 'docs/start.txt': 'x\n', 'oracles/dates.oracle.js': 'export const law = 2;\n' });
+    box.cli('run');
+    box.record(box.handoff().data);
+    assert.equal(box.cli('run', '--stage', 'final').code, 0);
+    box.commit({ 'oracles/dates.oracle.js': 'export const law = 3;\n' });
+    box.cli('run');
+    const { data, err } = box.handoff();
+    assert.ok(data, err);
+    assert.deepEqual([byId(data.focused, 'faults').ok, byId(data.focused, 'faults').faults.notRun], [true, scope === 'full' ? 1 : 0]);
+    assert.equal(data.scope, scope, data.reasons.join('\n'));
+    if (scope === 'full') assert.match(data.reasons.join(), /Check faults did not try 1 fault/);
+    else assert.doesNotMatch(data.evidence.join(), /Check faults/, 'a check with unclear inputs is no proof');
+  }
 });
