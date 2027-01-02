@@ -198,7 +198,7 @@ enum Limit {
     /// The wait after a second look. It doubles each time, up to the longest wait.
     static let lookAgain = 60
     static let longestWait = 300
-    /// Open commands that Lookout remembers for a worker while newer items hide them.
+    /// Commands that Lookout remembers for a worker while newer items hide them.
     static let hidden = 40
 }
 
@@ -344,8 +344,12 @@ struct RemoteWatch: Codable {
     var subjects: [String] = []
     /// Open commands of any run.
     var commands: [String: RemoteCommand] = [:]
-    /// The names of all background commands in T3's list, with their runs, also if nobody waits for them or no look shows them.
+    /// The names of the background commands in T3's list, with their runs, also if nobody waits for them or no look shows them.
     var tasks: [String: String]?
+    /// T3 can show one end twice, in the list and by the item, at different times. Only the first one counts. So these are the
+    /// names that the list still has after the item ended, and the latest ones that the list dropped.
+    var late: [String]?
+    var dropped: [String]?
     /// The last second look, and how many there were, until something changes.
     var second: SecondLook?
 }
@@ -1311,6 +1315,12 @@ struct Steering {
             return before != item.updated || !item.isOpen
         }
         func changed(_ item: RemoteActivity.Item) -> Int { steady && !isNew(item) ? estimate(item) : time }
+        /// The name of a background command, the same for its item and for T3's list.
+        func name(_ id: String, of run: String) -> String { digest(["task", run, call(id) ?? id]) }
+        /// Whether the end of this command counted when the list dropped it.
+        func isOld(_ item: RemoteActivity.Item) -> Bool {
+            item.kind == .command && !item.isOpen && earlier?.dropped?.contains(name(item.id, of: digest([item.run]))) == true
+        }
 
         var open: Set<String> = []
         for item in seen.items where item.kind == .command {
@@ -1333,17 +1343,26 @@ struct Steering {
             if !steady { (command.seen, command.from) = (time, time) }
             return command
         }
-        var awaited: [String] = [], tasks: [String: String] = [:]
+        let items = Dictionary(grouping: seen.items.filter { $0.kind == .command }) { name($0.id, of: digest([$0.run])) }
+        var awaited: [String] = [], tasks: [String: String] = [:], late: Set<String> = [], dated: Set<String> = []
         for task in seen.tasks {
             // The task can be a command that has an item too. Only one of the same run with the same ID will do.
-            let name = call(task.id).map { digest([$0]) }, owner = task.run.map { digest([$0]) } ?? ""
-            let same = Set((watch.commands.filter { $0.value.updated != nil } + past.map { $0 }).filter { name != nil && $0.value.call == name && $0.value.run == owner }.map(\.key))
-            let key = digest(["task", owner, task.id]), id = same.count == 1 ? same.first! : key
-            tasks[key] = owner
+            let call = call(task.id).map { digest([$0]) }, owner = task.run.map { digest([$0]) } ?? ""
+            let same = Set((watch.commands.filter { $0.value.updated != nil } + past.map { $0 }).filter { call != nil && $0.value.call == call && $0.value.run == owner }.map(\.key))
+            let key = name(task.id, of: owner), id = same.count == 1 ? same.first! : key
             if watch.commands[id] == nil {
-                // Without a wait, the list only keeps a command open that Lookout knows already, and the end of its item is its end.
-                let old = past[id], ended = shown.contains(id)
-                guard task.awaited || old.map({ !ended || $0.position == nil }) ?? false else { continue }
+                let old = past[id], ended = id == key ? items[key]?.allSatisfy { !$0.isOpen } ?? false : shown.contains(id) || old?.position == nil
+                // Without a wait, the end of its item is its end, however long the list still has it.
+                if !task.awaited, ended || earlier?.late?.contains(key) == true {
+                    late.insert(key)
+                    if id == key { dated.insert(key) } // Lookout did not know the item, so the item tells when.
+                    continue
+                }
+                tasks[key] = owner
+                // The list only keeps a command open that Lookout knows already.
+                guard task.awaited || old != nil else { continue }
+                // Without a wait, the item can have ended where only a second look finds it.
+                if !task.awaited, !deep, old?.position != nil { watch.unseen = (watch.unseen ?? []) + [id] }
                 var command = restarted(old ?? RemoteCommand(seen: time, from: time, run: owner))
                 if ended { (command.updated, command.position) = (nil, nil) } // Its item ended, so only the task is open now.
                 watch.commands[id] = command
@@ -1352,6 +1371,7 @@ struct Steering {
                 watch.commands[id]?.seen = min(old.seen, found.seen)
                 watch.commands[id]?.from = min(old.from, found.from)
             }
+            tasks[key] = owner
             watch.commands[id]?.lost = nil
             watch.commands[id]?.task = key
             guard task.run == seen.run else { continue }
@@ -1359,6 +1379,7 @@ struct Steering {
             if task.awaited || seen.phase == .active && watch.commands[id]?.position != nil { open.insert(id) }
         }
         if !tasks.isEmpty { watch.tasks = tasks }
+        if !late.isEmpty { watch.late = late.sorted() }
         // Newer items can hide an open command. It counts as open until a deeper look, which finds it, or finds its end, or does
         // not reach it either.
         let hidden = past.filter { id, command in
@@ -1373,14 +1394,19 @@ struct Steering {
         }
         /// Whether a command that Lookout knew by this name in T3's list is still open. Its item can have another key.
         func isOpen(task key: String) -> Bool { watch.commands.values.contains { $0.task == key } }
-        // The background commands that the list dropped.
-        let over = (earlier?.tasks ?? [:]).filter { tasks[$0.key] == nil && !isOpen(task: $0.key) }
+        // The background commands that ended. The list can drop one while the page still shows it as open. It then ends later.
+        let listed = past.values.reduce(into: earlier?.tasks ?? [:]) { all, command in if let task = command.task { all[task] = command.run } }
+        let over = listed.filter { tasks[$0.key] == nil && !isOpen(task: $0.key) && !dated.contains($0.key) }
+        let dropped = ((earlier?.dropped ?? []) + over.keys.sorted()).filter { name in
+            tasks[name] == nil && !late.contains(name) && !(items[name] ?? []).contains(where: \.isOpen)
+        }
+        if !dropped.isEmpty { watch.dropped = dropped.suffix(Limit.hidden) }
 
         func isStep(_ item: RemoteActivity.Item) -> Bool { item.kind == .command || item.kind == .work }
         func isTry(_ item: RemoteActivity.Item, of loop: String?) -> Bool {
             loop != nil && item.command.map { digest([$0]) } == loop && (item.status == "failed" || item.isOpen)
         }
-        let news = own.filter { item in known.map { isNew(item) || changed(item) > $0.moved } ?? true }
+        let news = own.filter { item in known.map { isNew(item) || changed(item) > $0.moved && !isOld(item) } ?? true }
         // The same command that fails again and again is no progress, and neither is what the worker says in between.
         let steps = own.filter(isStep), last = steps.last?.command.map { digest([$0]) }
         let failures = steps.reversed().prefix { isTry($0, of: last) }.count { $0.status == "failed" }
@@ -1410,8 +1436,8 @@ struct Steering {
             // when this Mac sees it. For one that Lookout finds only now, the linked machine's own time tells how recent that
             // is. It says nothing about a command of this run.
             if !quietTalk, seen.phase == .active {
-                let found = seen.items.filter { $0.kind == .command && $0.run != seen.run && past[digest([$0.id])] == nil }.map(changed)
-                let moved = past.contains { id, old in old.run != run && watch.commands[id].map { $0.updated != old.updated } ?? !isOpen(task: id) }
+                let found = seen.items.filter { $0.kind == .command && $0.run != seen.run && past[digest([$0.id])] == nil && !isOld($0) }.map(changed)
+                let moved = past.contains { id, old in old.run != run && watch.commands[id].map { $0.updated != old.updated } ?? !(isOpen(task: id) || dated.contains(id)) }
                 watch.moved = moved || over.count > ended.count ? time : found.reduce(watch.moved, max)
             }
             watch.spoke = (news.filter { $0.kind == .talk }.map(changed) + [known.spoke].compactMap { $0 }).max()

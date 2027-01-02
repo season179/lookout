@@ -357,6 +357,7 @@ struct SteeringTests {
             group.addTask { await stallLeads() }
             group.addTask { await stallsBesideApprovals() }
             group.addTask { await stallTaskList() }
+            group.addTask { await stallEndOrder() }
             for seed in seeds { group.addTask { await stallSplits(seed) } }
             for seed in seeds { group.addTask { await stallSequence(seed) } }
         }
@@ -3528,6 +3529,152 @@ extension SteeringTests {
                 expect(w.stalls.count == 1, "then its item, \(note): \(w.sent.map(\.time)) \(r.watch!)")
                 await ends(w, r, "then its end, \(note)", item: true)
             }
+        }
+    }
+
+    /// T3 can change the list of background commands and the item of a command at different times, in any order. The command
+    /// ends once. Without a wait, the first of the two that shows it counts. With one, the list decides.
+    static func stallEndOrder() async {
+        typealias Task = RemoteActivity.Task
+        enum Cover { case direction, talk, checkpoint }
+        func list(_ r: Remote, awaited: Bool = false) { r.tasks = [Task(id: "c1", run: "r1", awaited: awaited)]; r.show() }
+        func clear(_ r: Remote) { r.tasks = []; r.show() }
+        func finish(_ r: Remote) { let now = r.run; r.run = "r1"; r.step("c1", .command); r.run = now; r.show() }
+        func turn(_ w: World, _ r: Remote) { w.assign("x1", run: "r2", task: "task-r2"); r.turn("r2"); r.step("u-r2", .direction) }
+        /// Three newer items hide the command. They follow the last page without a gap.
+        func hide(_ r: Remote, _ cover: Cover) {
+            if cover == .checkpoint { r.ignored(3) } else { for n in 1...3 { r.step("h\(n)", cover == .talk ? .talk : .direction) } }
+        }
+        func world(reach: Int = 30) -> (World, Remote) {
+            let w = World(), r = Remote(w)
+            (r.first, r.second) = (3, reach)
+            return (w, r)
+        }
+
+        // The list drops the command, its item ends, and newer items hide it, each at one of three moments.
+        let covers: [(Cover, Int)] = [(.direction, 30), (.talk, 3), (.checkpoint, 30), (.checkpoint, 3)]
+        await withTaskGroup(of: Void.self) { group in
+            for (cover, reach) in covers { for told in [true, false] { for awaited in [true, false] { for next in [true, false] { group.addTask {
+                for order in 0..<27 {
+                    let (drop, end, cut) = (order / 9, order / 3 % 3, order % 3), gap = order % 2 == 0 ? 105 : 15
+                    let (w, r) = world(reach: reach), note = "list \(drop), item \(end), \(cover) \(cut), \(gap) s apart, reach \(reach), told \(told), awaited \(awaited), next run \(next)"
+                    r.step("c1", .command, "running"); list(r, awaited: awaited)
+                    await w.scan([])
+                    if told { await w.pass(300) { [] } }
+                    if next { turn(w, r); await w.pass(15) { [] } }
+                    let before = w.stalls.count, start = w.clock + 15
+                    for moment in 0..<3 {
+                        if end == moment { finish(r) }
+                        if drop == moment { clear(r) }
+                        if cut == moment { hide(r, cover) }
+                        await w.pass(gap) { [] }
+                    }
+                    await w.pass(900) { [] }
+                    // The page shows the end of the item only before newer items hide it.
+                    let ended = end < cut ? (awaited ? max(end, drop) : end) : max(drop, cut)
+                    let due = (cover == .checkpoint ? ended : max(ended, cut)) * gap + 300, after = Array(w.stalls(since: start).dropFirst(before))
+                    expect(before == (told ? 1 : 0) && after == [due] && w.text(before).contains("run active, no new step"), "\(note): \(after), not \(due)")
+                }
+            } } } } }
+        }
+
+        // Nobody waits for the command, and its item ended on the page. The list names it long after that, also after newer
+        // items hide the item. That is no second end.
+        for next in [true, false] {
+            for cover in [nil, .direction, .checkpoint] as [Cover?] {
+                for late in [285, 615, 2400] {
+                    let (w, r) = world(), note = "the list is \(late) s late, next run \(next), \(cover.map { "\($0)" } ?? "on the page")"
+                    r.step("c1", .command, "running"); list(r)
+                    await w.scan([])
+                    if next { turn(w, r); await w.pass(15) { [] } }
+                    finish(r)
+                    let start = w.clock + 15
+                    await w.pass(15) { [] }
+                    if let cover { hide(r, cover) }
+                    await w.pass(late - 15) { [] }
+                    clear(r)
+                    await w.pass(1500) { [] }
+                    expect(w.stalls(since: start) == [cover == .direction ? 315 : 300], "\(note): \(w.stalls(since: start))")
+                }
+            }
+        }
+        // The reported command ends behind the page, and the list never drops it. A second look finds the end.
+        for next in [true, false] {
+            for cover in [Cover.direction, .talk, .checkpoint] {
+                let (w, r) = world()
+                r.step("c1", .command, "running"); list(r)
+                await w.scan([])
+                await w.pass(300) { [] }
+                if next { turn(w, r); await w.pass(15) { [] } }
+                hide(r, cover)
+                await w.pass(900) { [] }
+                expect(w.stalls.count == 1, "open behind the page, next run \(next), \(cover): \(w.sent.map(\.time))")
+                finish(r)
+                let start = w.clock
+                await w.pass(3600) { [] }
+                let after = w.stalls(since: start).dropFirst()
+                expect(after.count == 1 && (300...615).contains(after.first!), "ended behind the page, next run \(next), \(cover): \(after)")
+            }
+        }
+        // Lookout starts after the end, so it knows only the name in the list. The item tells how long ago that was.
+        for next in [true, false] {
+            for shown in [true, false] {
+                let (w, r) = world()
+                r.items = []; r.step("c1", .command, ago: 900); list(r)
+                if next { w.assign("x1", run: "r2", task: "task-r2"); r.turn("r2"); r.step("u-r2", .direction, ago: 600) }
+                if !shown { for n in 1...3 { r.step("h\(n)", .work, ago: 600) } }
+                let start = w.clock
+                await w.scan([])
+                await w.pass(900) { [] }
+                clear(r)
+                await w.pass(1500) { [] }
+                expect(w.stalls(since: start) == [300], "ended before the first look, next run \(next), on the page \(shown): \(w.stalls(since: start))")
+            }
+        }
+        // The worker waited for it when its item ended, and then no more. The list stays. That is the end.
+        for next in [true, false] {
+            let (w, r) = world()
+            r.step("c1", .command, "running"); list(r, awaited: true)
+            await w.scan([])
+            await w.pass(300) { [] }
+            if next { turn(w, r); await w.pass(15) { [] } }
+            finish(r)
+            await w.pass(30) { [] }
+            list(r)
+            let start = w.clock + 15
+            await w.pass(1500) { [] }
+            clear(r)
+            await w.pass(1500) { [] }
+            expect(Array(w.stalls(since: start).dropFirst()) == [300], "no wait after the end, next run \(next): \(w.stalls(since: start))")
+        }
+        // Another command of the run is still open. What the worker says then is no progress, but the end is.
+        for cover in [Cover.talk, .checkpoint] {
+            let (w, r) = world(reach: 3)
+            r.step("c1", .command, "running"); r.step("c2", .command, "running"); list(r)
+            await w.scan([])
+            await w.pass(195) { [] }
+            clear(r)
+            await w.pass(15) { [] }
+            finish(r)
+            if cover == .talk { r.step("h1", .talk); r.step("h2", .talk) } else { r.ignored(2) } // The page still shows the other one.
+            let start = w.clock + 15
+            await w.pass(1200) { [] }
+            expect(w.stalls(since: start) == [300], "beside an open command, \(cover): \(w.stalls(since: start)) \(r.watch!)")
+        }
+        // What Lookout remembers about ended commands does not grow.
+        do {
+            let (w, r) = world()
+            var sizes: [Int] = []
+            for n in 1...150 {
+                r.step("b\(n)", .command, "running"); r.tasks = [Task(id: "b\(n)", run: "r1", awaited: false)]; r.show()
+                await w.pass(15) { [] }
+                hide(r, .checkpoint)
+                await w.pass(15) { [] }
+                clear(r)
+                await w.pass(15) { [] }
+                if n % 75 == 0 { sizes.append(w.savedText.utf8.count) }
+            }
+            expect(w.sent.isEmpty && abs(sizes[1] - sizes[0]) < 50, "the history of ended commands: \(sizes)")
         }
     }
 
