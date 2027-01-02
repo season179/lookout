@@ -371,6 +371,8 @@ struct RemoteCommand: Codable {
     var position: Int?
     /// It is further back than the second look reaches, so nobody knows whether it is still open.
     var lost: Bool?
+    /// T3's list of background tasks named it. Once the list does not, it has ended, also if no look reaches its item.
+    var listed: Bool?
 }
 
 /// How long a command took when it passed, newest last.
@@ -957,6 +959,8 @@ struct Steering {
             }
         }
         state.last = start
+        // This Mac's clock went back. Every wait after a message about a stall then begins again, and takes no longer than usual.
+        for (key, incident) in state.incidents where isStall(key) && incident.sent > start { state.incidents[key]?.sent = start }
 
         var held: [Int: Hold] = [:]
         let t3 = try? T3(path: database)
@@ -1327,30 +1331,34 @@ struct Steering {
             if !steady { (command.seen, command.from) = (time, time) }
             return command
         }
-        // Newer items can hide an open command. It counts as open until a deeper look, which finds it, or finds its end, or does
-        // not reach it either.
-        let hidden = past.filter { id, command in !shown.contains(id) && command.position.map { $0 < seen.first } ?? false }
-        for (id, command) in hidden.sorted(by: { ($0.value.position ?? 0, $0.key) > ($1.value.position ?? 0, $1.key) }).prefix(Limit.hidden) {
-            watch.commands[id] = restarted(command)
-            if deep { watch.commands[id]?.lost = true }
-            guard watch.commands[id]?.lost != true else { continue }
-            watch.unseen = (watch.unseen ?? []) + [id]
-            if command.run == run, seen.phase == .active { open.insert(id) }
-        }
-        var awaited: [String] = []
-        for task in seen.tasks where task.awaited {
+        var awaited: [String] = [], named: Set<String> = []
+        for task in seen.tasks {
             // The task can be a command that has an item too. Only one of the same run with the same ID will do.
             let name = call(task.id).map { digest([$0]) }, owner = task.run.map { digest([$0]) } ?? ""
             let same = Set((watch.commands.filter { $0.value.updated != nil } + past.map { $0 }).filter { name != nil && $0.value.call == name && $0.value.run == owner }.map(\.key))
             let id = same.count == 1 ? same.first! : digest(["task", owner, task.id])
+            named.insert(id)
+            guard task.awaited else { continue }
             if watch.commands[id] == nil {
                 var command = restarted(past[id] ?? RemoteCommand(seen: time, from: time, run: owner))
                 if shown.contains(id) { (command.updated, command.position) = (nil, nil) } // Its item ended, so only the task is open now.
                 watch.commands[id] = command
             }
             watch.commands[id]?.lost = nil
-            watch.unseen?.removeAll { $0 == id }
+            watch.commands[id]?.listed = true
             if task.run == seen.run { open.insert(id); awaited.append(digest([task.id])) }
+        }
+        // Newer items can hide an open command. It counts as open until a deeper look, which finds it, or finds its end, or does
+        // not reach it either.
+        let hidden = past.filter { id, command in
+            watch.commands[id] == nil && !shown.contains(id) && (command.listed != true || named.contains(id)) && command.position.map { $0 < seen.first } ?? false
+        }
+        for (id, command) in hidden.sorted(by: { ($0.value.position ?? 0, $0.key) > ($1.value.position ?? 0, $1.key) }).prefix(Limit.hidden) {
+            watch.commands[id] = restarted(command)
+            if deep { watch.commands[id]?.lost = true }
+            guard watch.commands[id]?.lost != true else { continue }
+            watch.unseen = (watch.unseen ?? []) + [id]
+            if command.run == run, seen.phase == .active { open.insert(id) }
         }
 
         func isStep(_ item: RemoteActivity.Item) -> Bool { item.kind == .command || item.kind == .work }
@@ -1383,10 +1391,13 @@ struct Steering {
                 watch.moved = (work.filter(isStep) + news.filter { $0.kind == .direction }).map(changed).reduce(known.moved, max)
             }
             // A run without a step can wait for a command of an earlier run. Then that one's output or end is progress too, from
-            // when this Mac sees it. It says nothing about a command of this run.
-            if !quietTalk, seen.phase == .active, past.contains(where: { id, old in
-                old.run != run && watch.commands[id].map { $0.updated != old.updated } ?? true
-            }) { watch.moved = time }
+            // when this Mac sees it. For one that Lookout finds only now, the linked machine's own time tells how recent that
+            // is. It says nothing about a command of this run.
+            if !quietTalk, seen.phase == .active {
+                let found = seen.items.filter { $0.kind == .command && $0.run != seen.run && past[digest([$0.id])] == nil }.map(changed)
+                watch.moved = past.contains { id, old in old.run != run && watch.commands[id].map { $0.updated != old.updated } ?? true }
+                    ? time : found.reduce(watch.moved, max)
+            }
             watch.spoke = (news.filter { $0.kind == .talk }.map(changed) + [known.spoke].compactMap { $0 }).max()
         }
         watch.since = quietTalk ? watch.moved : max(watch.moved, watch.spoke ?? 0)

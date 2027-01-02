@@ -352,6 +352,8 @@ struct SteeringTests {
             group.addTask { await stallGaps() }
             group.addTask { await stallTurns() }
             group.addTask { await stallClocks() }
+            group.addTask { await stallOldCommands() }
+            group.addTask { await stallClockAfterMessage() }
             for seed in seeds { group.addTask { await stallSplits(seed) } }
             for seed in seeds { group.addTask { await stallSequence(seed) } }
         }
@@ -3119,6 +3121,212 @@ extension SteeringTests {
             await w.pass(1800) { [] }
             expect(w.stalls.count == 1, "150 steps after a command, listed \(listed): \(w.sent)")
         }
+    }
+
+    /// The worker is silent in its next run, and only T3's list, or only the second look, shows what its older command does.
+    static func stallOldCommands() async {
+        func turn(_ w: World, _ r: Remote, ago: Int = 0) { w.assign("x1", run: "r2", task: "task-r2"); r.turn("r2"); r.step("u-r2", .direction, ago: ago) }
+        func old(_ r: Remote, _ status: String, ago: Int = 0) { r.run = "r1"; r.step("c1", .command, status, ago: ago); r.turn("r2") }
+
+        // The first run ended to wait for the command, and T3 lists it as a background task. Then the next run hides its item,
+        // for the page or for every look. Once the list does not name it, it has ended, and the silence starts there.
+        for told in [true, false] {
+            for (kind, count) in [(.work, 200), (.talk, 200), (.direction, 200), (.talk, 60), (.talk, 3)] as [(RemoteActivity.Kind, Int)] {
+                for left in [[], [RemoteActivity.Task(id: "other", run: "r1", awaited: false)]] {
+                    let w = World(), r = Remote(w), note = "told \(told), \(count) \(kind), \(left.count) other tasks"
+                    (r.first, r.second) = (40, 100)
+                    r.step("c1", .command, "running"); r.end(waiting: "c1")
+                    await w.scan([])
+                    if told { await w.pass(300) { [] } }
+                    turn(w, r)
+                    for n in 1...count { r.step("n\(n)", kind); if n % 40 == 0 { await w.pass(15) { [] } } }
+                    await w.pass(told ? 900 : 195) { [] }
+                    expect(w.stalls.count == (told ? 1 : 0), "\(note), while T3 lists the command: \(w.sent)")
+                    r.tasks = left
+                    if count < 100 { old(r, "completed") } else { r.show() }
+                    let ended = w.clock + 15
+                    await w.pass(3600) { [] }
+                    let after = w.stalls(since: ended).dropFirst(told ? 1 : 0)
+                    expect(after == [300] && w.text(w.stalls.count - 1).contains("run active, no new step"), "\(note), after its end: \(after) \(r.watch!)")
+                    expect(r.watch?.commands.isEmpty == true, "\(note): a command that ended stays open: \(r.watch!.commands)")
+                }
+            }
+        }
+        // A task that T3 still lists is not over, also when the worker does not wait for it any more.
+        do {
+            let w = World(), r = Remote(w)
+            (r.first, r.second) = (40, 100)
+            r.step("c1", .command, "running"); r.end(waiting: "c1")
+            await w.scan([])
+            await w.pass(300) { [] }
+            turn(w, r)
+            for n in 1...200 { r.step("n\(n)", .talk); if n % 40 == 0 { await w.pass(15) { [] } } }
+            r.tasks = [.init(id: "c1", run: "r1", awaited: false)]; r.show()
+            await w.pass(1800) { [] }
+            expect(w.stalls.count == 1, "a task without a wait: \(w.sent)")
+            r.tasks = []; r.show()
+            let ended = w.clock + 15
+            await w.pass(1800) { [] }
+            expect(w.stalls(since: ended).dropFirst() == [300], "then its end: \(w.stalls(since: ended))")
+        }
+
+        // No look reached a reported command any more. Then T3 lists it as a background task, so it is open after all, and the
+        // next run that says nothing waits for it.
+        do {
+            let w = World(), r = Remote(w)
+            (r.first, r.second) = (40, 100)
+            r.step("c1", .command, "running")
+            await w.scan([])
+            await w.pass(300) { [] }
+            for n in 1...200 { r.step("n\(n)", .work); if n % 40 == 0 { await w.pass(15) { [] } } }
+            await w.pass(900) { [] }
+            let told = w.stalls.count
+            expect(told == 2 && r.watch?.commands.values.contains { $0.lost == true } == true, "a lost command: \(w.sent) \(r.watch!.commands)")
+            r.end(waiting: "c1")
+            await w.pass(900) { [] }
+            turn(w, r)
+            await w.pass(3600) { [] }
+            expect(w.stalls.count == told, "T3 lists a lost command: \(w.sent)")
+        }
+
+        // Lookout never saw the command: 45 newer items hid it from the start, or from the sweep in which it began. Only the
+        // second look finds it, with the other machine's time of its output or end.
+        for burst in [false, true] {
+            func world() async -> (World, Remote, Int) {
+                let w = World(), r = Remote(w)
+                r.first = 40
+                if burst { await w.scan([]) }
+                r.step("c1", .command, "running", ago: burst ? 0 : 20); turn(w, r)
+                for n in 1...45 { r.step("n\(n)", n % 2 == 0 ? .talk : .work, ago: burst ? 0 : 10) }
+                let start = w.clock + (burst ? 15 : 0)
+                if !burst { await w.scan([]) }
+                return (w, r, start)
+            }
+            // It prints every minute, and then no more.
+            var (w, r, start) = await world()
+            for _ in 1...20 { await w.pass(60) { [] }; old(r, "running") }
+            expect(w.sent.isEmpty, "burst \(burst), an old command that prints: \(w.stalls(since: start))")
+            var last = w.clock
+            await w.pass(3600) { [] }
+            expect(w.stalls.count == 1 && (300...615).contains(w.stalls(since: last)[0]), "burst \(burst), then silence: \(w.stalls(since: last))")
+            // It ends or prints once, long before or just before the second look.
+            for status in ["completed", "failed", "running"] {
+                for at in [60, 150, 285] {
+                    (w, r, start) = await world()
+                    await w.pass(at) { [] }
+                    old(r, status)
+                    last = w.clock
+                    await w.pass(3600) { [] }
+                    expect(w.stalls.count == 1 && (300...330).contains(w.stalls(since: last)[0]), "burst \(burst), \(status) after \(at) s: \(w.stalls(since: last))")
+                }
+            }
+            // An old command that was quiet all the time, or ended before, is no reason to wait.
+            for (status, ago) in [("running", 20), ("running", 3600), ("completed", 15), ("completed", 3600), ("failed", 86400)] where !burst {
+                w = World(); r = Remote(w)
+                r.first = 40
+                r.step("c1", .command, status, ago: ago); turn(w, r, ago: 10)
+                for n in 1...45 { r.step("n\(n)", .work, ago: 10) }
+                start = w.clock
+                await w.scan([])
+                await w.pass(1800) { [] }
+                expect(w.stalls(since: start) == [300], "an old command, \(status) \(ago) s before: \(w.stalls(since: start))")
+            }
+            // A command of this run hangs. What the old one does makes no difference.
+            (w, r, _) = await world()
+            r.step("c2", .command, "running")
+            start = w.clock + 15
+            for _ in 1...20 { await w.pass(60) { [] }; old(r, "running") }
+            expect(w.stalls(since: start) == [300] && w.text().contains("a command open"), "burst \(burst), a new command beside an old one that prints: \(w.stalls(since: start))")
+        }
+        // This Mac sleeps after Lookout saw the last output. That output is then no news, although all items on the page are older.
+        do {
+            let w = World(), r = Remote(w)
+            r.first = 40
+            r.step("c1", .command, "running")
+            await w.scan([])
+            turn(w, r)
+            for n in 1...45 { r.step("n\(n)", .work) }
+            for _ in 1...10 { await w.pass(60) { [] }; old(r, "running") }
+            await w.pass(285) { [] }
+            expect(w.sent.isEmpty, "a known command that prints: \(w.sent)")
+            w.clock += 3600
+            let start = w.clock + 15
+            await w.pass(1800) { [] }
+            expect(w.stalls(since: start) == [300], "after a sleep: \(w.stalls(since: start))")
+        }
+        // Nobody looked for an hour, so nothing ties the clocks. One more wait is enough then.
+        do {
+            let w = World(), r = Remote(w)
+            r.first = 40
+            r.step("c1", .command, "completed", ago: 60); turn(w, r)
+            for n in 1...45 { r.step("n\(n)", .work, ago: 3600) }
+            let start = w.clock
+            await w.scan([])
+            await w.pass(3600) { [] }
+            expect(w.stalls.count == 1 && (300...600).contains(w.stalls(since: start)[0]), "a late first look: \(w.stalls(since: start))")
+        }
+    }
+
+    /// This Mac's clock goes back after a message. The waits between messages keep their length in real time.
+    static func stallClockAfterMessage() async {
+        /// Real seconds since the start, whatever the clock shows.
+        final class Time { var skew = 0 }
+        for back in [60, 330, 600, 7200] {
+            // A silent run works again, before or after the clock passes the time of the message once more.
+            for work in [15, 300, 600, 900] {
+                let w = World(), r = Remote(w), time = Time(), note = "back by \(back) s, work after \(work) s"
+                func real() -> Int { w.clock + time.skew }
+                await w.scan([])
+                await w.pass(300) { [] }
+                expect(w.stalls.count == 1, "a silent run: \(w.sent)")
+                let first = real()
+                w.clock -= back; time.skew += back
+                await w.pass(work) { [] }
+                expect(w.stalls.count == 1, "\(note), no new work: \(w.sent)")
+                r.step("f2", .work)
+                let worked = real()
+                var again: [Int] = []
+                for _ in 1...160 { let count = w.stalls.count; await w.pass(15) { [] }; if w.stalls.count > count { again.append(real()) } }
+                expect(again.count == 1 && again[0] - first >= 600 && (300...615 + 15).contains(again[0] - worked), "\(note), then silence: \(again.map { $0 - worked }) after work, \(again.map { $0 - first }) after the message")
+            }
+            // A send that failed is tried again after two minutes, three times in all. One that may have arrived is not.
+            for (answer, tries) in [("unavailable", 3), ("refused", 3), ("denied", 3), ("uncertain", 1), ("steered", 1)] {
+                let w = World(), r = Remote(w), time = Time(), note = "\(answer), back by \(back) s"
+                r.step("c1", .command, "running")
+                w.answer = answer
+                var sends: [Int] = []
+                await w.scan([])
+                for n in 1...240 {
+                    let count = w.stalls.count
+                    await w.pass(15) { [] }
+                    if w.stalls.count > count { sends.append(w.clock + time.skew) }
+                    // After the first and the second send, and once more.
+                    if [21, 60, 120].contains(n) { w.clock -= back; time.skew += back }
+                }
+                expect(sends.count == tries && zip(sends.dropFirst(), sends).allSatisfy { $0 - $1 >= 120 } && sends.last! - sends[0] <= 1500, "\(note): \(sends.map { $0 - sends[0] })")
+            }
+            // It works after the clock went back.
+            let w = World(), r = Remote(w)
+            r.step("c1", .command, "running")
+            w.answer = "unavailable"
+            await w.scan([])
+            await w.pass(300) { [] }
+            w.clock -= back; w.answer = "steered"
+            let start = w.clock + 15
+            await w.pass(3600) { [] }
+            expect(w.stalls.count == 2 && (105...315).contains(w.stalls(since: start)[1]), "a retry, back by \(back) s: \(w.stalls(since: start))")
+        }
+        // The clock was wrong during the message and then jumps back.
+        let w = World(), r = Remote(w)
+        await w.scan([])
+        w.clock += 7200
+        await w.pass(315) { [] }
+        expect(w.stalls.count == 1, "a clock that is ahead: \(w.sent)")
+        w.clock -= 7200
+        r.step("f2", .work)
+        let start = w.clock + 15
+        await w.pass(1800) { [] }
+        expect(w.stalls.count == 2 && w.stalls(since: start)[1] == 600, "the clock is right again: \(w.stalls(since: start))")
     }
 
     /// A clock that steps, just where a comparison could fail.

@@ -1085,11 +1085,11 @@ struct TransportTests {
         check("incident with a follow-up that waits: one wake", queued2.sends.count == 1 && (moment("07:43:50")...moment("07:44:10")).contains(queued2.sends.first?.at ?? 0), queued2.sends)
         // The command hangs in the first run, and the lead hears about it. Then the worker closes that run with 14 items, and its next
         // run adds more and falls silent. T3's pages hold 50 items here, and the command is the first one.
-        func nextRun(_ count: Int, _ type: String, ends: String? = nil, updated: String = "07:58:00") -> (Int) -> [String: Any] {
+        func nextRun(_ count: Int, _ type: String, ends: String? = nil, updated: String = "07:58:00", prints: String? = nil) -> (Int) -> [String: Any] {
             func stamp(_ time: String) -> [String: Any?] { ["updatedAt": "2027-01-02T\(time).000Z"] }
             return { now in
                 let over = ends.map { now >= moment($0) } ?? false
-                let hung = item(long, "command_execution", over ? "completed" : "running", at: 0, stamp(over ? updated : "07:38:26"))
+                let hung = item(long, "command_execution", over ? "completed" : "running", at: 0, stamp(over ? updated : prints ?? "07:38:26"))
                 let owner: [String: Any?] = ["delegatedFrom": ["environmentId": "mac", "threadId": "t1", "title": "CANARY"]]
                 if now < moment("07:45:00") { return page([hung], with: owner) }
                 let closing = (1...14).map { item("e\($0)", $0 % 2 == 0 ? "assistant_message" : "checkpoint", "completed", at: 0, stamp("07:45:00")) }
@@ -1105,6 +1105,31 @@ struct TransportTests {
             let note = "next run with \(count) \(type), the old command \(ends.map { _ in "ended, updated \(updated)" } ?? "open")", after = run.sends.dropFirst().first.map { $0.at - moment(ends ?? "07:45:00") }
             check("\(note): messages", run.sends.count == sends && (after.map { (300...615).contains($0) } ?? true), run.sends.map { $0.at - moment("07:45:00") })
             check("\(note): reads", run.reads["t2"]! - run.scans <= 4 * 10, "\(run.reads) \(run.scans)")
+        }
+        // T3's list of background tasks is all that shows the command, because 200 items hide it. Once the list is empty, it has ended.
+        for (type, silent) in [("file_change", 300), ("assistant_message", 300)] {
+            let open = nextRun(200, type), before = page([item(long, "command_execution", "running", at: 0, ["updatedAt": "2027-01-02T07:38:26.000Z"])], [("r1", "completed")], tasks: [waiting],
+                                                         with: ["delegatedFrom": ["environmentId": "mac", "threadId": "t1", "title": "CANARY"]])
+            let run = try await replay(from: "07:38:00", to: "08:20:00", turns: { now in
+                var found = now < moment("07:45:00") ? before : open(now)
+                if now >= moment("07:45:00"), now < moment("07:58:00") {
+                    var thread = found["thread"] as! [String: Any]
+                    thread["pendingBackgroundTasks"] = [waiting]
+                    found["thread"] = thread
+                }
+                return found
+            }) { content($0, receipt("steered", run: "r48")) }
+            let after = run.sends.map { $0.at - moment("07:58:00") }
+            check("a listed command behind 200 \(type)", after.count == 2 && after[0] < 0 && (silent...silent + 15).contains(after[1]), after)
+        }
+        // Lookout starts after the next run has hidden the command. It prints every minute until 08:00, or ends at 07:50:45.
+        for prints in [true, false] {
+            let run = try await replay(from: "07:46:00", to: "08:20:00", turns: { now in
+                let last = prints ? min(now / 60 * 60, moment("08:00:00")) : moment("07:50:45"), time = String(format: "%02d:%02d:%02d", last / 3600 % 24, last / 60 % 60, last % 60)
+                return nextRun(45, "file_change", ends: prints ? nil : "07:50:45", updated: time, prints: prints ? time : nil)(now)
+            }) { content($0, receipt("steered", run: "r48")) }
+            let after = run.sends.map { $0.at - moment(prints ? "08:00:00" : "07:50:45") }
+            check("a command that Lookout never saw, prints \(prints)", after.count == 1 && (300...615).contains(after[0]), after)
         }
         // Lookout's login has less access than the lead. The history says so, and holds nothing of T3's text.
         let refusal = try await replay(failure("runtime_mode_escalation_denied", denial))
