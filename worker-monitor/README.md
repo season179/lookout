@@ -51,7 +51,7 @@ The job runs at login and every 15 seconds while awake, with no concurrent insta
 
 ## Send guidance in T3
 
-Guidance delivery is off by default. To enable it, install the Xcode command line tools (`xcode-select --install`) so `service.sh` can build the optional Swift helper (`lookout-steer`). With T3 running, sign in once through the local approval page. Choose an access level that covers the threads to monitor. If T3 asks for a sign-in code, see **Settings → Sharing & access**. The helper saves the login in macOS Keychain. Sign in again after it expires or if T3 changes its server port.
+Guidance delivery is off by default. To enable it, install the Xcode command line tools (`xcode-select --install`) so `service.sh` can build the optional Swift helper (`lookout-steer`). With T3 running, sign in once through the local approval page. Choose an access level that covers the leads to monitor: a login with less access than a lead [cannot send it anything](#access-denied). If T3 asks for a sign-in code, see **Settings → Sharing & access**. The helper saves the login in macOS Keychain. Sign in again after it expires or if T3 changes its server port.
 
 ```sh
 blood build -o monitor
@@ -69,6 +69,7 @@ Each sweep checks local facts even when a model decision is cached. It selects o
 | Result ready with an outstanding command | The lead can read the result and check whether the command matters. |
 | No start after a minute, or a finished run left its assignment open | The lead checks the last result, account recovery, and any remaining work before replacing anyone. A recent provider limit is a clue only. |
 | A worker is waiting for approval, on this Mac or on a [linked machine](#workers-on-linked-machines) | The lead hears on the first eligible sweep and every two minutes until the approval clears. |
+| A worker on a [linked machine](#stalled-work-on-linked-machines) shows no new progress for five minutes | The lead checks the log, process or result there. The wait can be normal. |
 | A worker's question has waited a minute, or a run asked for three approvals in ten minutes, even if resolved | The lead checks for a path that is already allowed. A thread with an open request cannot receive a message. |
 | Identical pending commands under one lead, overlapping assignments, or review outside scope | The lead checks ownership, the original request, and whether the issue also occurs on the base version. |
 | A lead ended its turn without a result, and its command has been quiet for 15 minutes | The lead checks the command's log, process or result, once. |
@@ -80,7 +81,21 @@ An active lead doing its own work gets guidance directly. Lookout can wake a nor
 
 A command with two quiet minutes, a run with three quiet minutes, or three repeated commands can warrant a check. Lookout compares one outstanding command with recent successful runs in the same project. Three times the usual duration raises a stronger warning. The local process check includes child CPU use, so busy commands normally get more time. Missing matches, shell wrappers, and remote builds limit what it can tell. A gap in scans or several tasks going quiet together delays intervention.
 
-Run `lookout alerts` for the advice and delivery outcome. The menu marks unfamiliar signals with a general flag. In `latest.json`, `steered` means T3 accepted guidance during a run and `notified` means it accepted a new lead turn. Neither proves the recipient acted. A held message includes the reason. If delivery is unavailable, check T3 and the login. A refusal can mean the run changed or the login lacks access. An uncertain send is never blindly repeated. A local record in `steering.json` limits repeated messages, including across restarts.
+Run `lookout alerts` for the advice and delivery outcome. The menu marks unfamiliar signals with a general flag. In `latest.json`, `steered` means T3 accepted guidance during a run and `notified` means it accepted a new lead turn. Neither proves the recipient acted. A held message includes the reason. If delivery is unavailable, check T3 and the login. `access denied` means that the [login has less access than the lead](#access-denied). A refusal usually means that the run changed. An uncertain send is never blindly repeated. A local record in `steering.json` limits repeated messages, including across restarts.
+
+### Access denied
+
+T3 rejects a message to a thread that has more access than the sender. If you approved Lookout's login with less than full access and a lead runs with full access, every message to that lead fails. T3 checks this before it stores the message, so nothing was sent. Lookout records `denied`, shows `access denied`, and tries at most three times.
+
+It does not fix itself, and Lookout never changes access. To fix it, run `./service.sh login` again and choose an access level that covers your leads. New alerts then go out. An alert that already failed three times stays closed.
+
+To see whether this affects you, also for workers on linked machines, which have no row in the report:
+
+```sh
+jq '[.incidents[] | select(.outcome == "denied")] | length' ~/.local/state/t3-worker-monitor/steering.json
+```
+
+T3 uses the same error code when a thread's access changes during the send. The message may have arrived then, so that outcome stays unconfirmed and is not repeated. With T3 0.1.18, earlier versions of Lookout recorded every rejection as unconfirmed.
 
 ### A command left open by a lead
 
@@ -120,7 +135,7 @@ If Lookout tried to tell the lead about an approval and cannot confirm that it a
 - **Limits:** If the worker returns to a lead that already had its notification, Lookout does not show it again, even if nothing is on screen then. Lookout remembers the last eight earlier leads, so after nine other leads it can repeat one. If macOS showed a notification but did not confirm it, and the worker then goes to another lead and back, the first lead's notification can appear twice.
 - **What it leaves out:** A message that Lookout only holds back, for example because the lead has an open request of its own. The report gives the reason.
 
-T3 refuses every message to a lead that has more access than Lookout's login. If you get a notification for each approval, run `./service.sh login` and choose an access level that covers your leads.
+T3 refuses every message to a lead that has more access than Lookout's login ([access denied](#access-denied)). If you get a notification for each approval, run `./service.sh login` and choose an access level that covers your leads.
 
 The report adds T3's error code to an unconfirmed send, if T3 gave one. To see which approvals ended this way, with that code (`reason`) and the notification (`notice`):
 
@@ -130,7 +145,7 @@ jq '.incidents | map_values(select(.notice))' ~/.local/state/t3-worker-monitor/s
 
 ### Workers on linked machines
 
-A lead on this Mac can delegate work to a machine that you linked in T3, such as WSL on a Windows PC. T3 on the Mac stores only the open assignment, so the scan and `latest.json` never show these workers. With `--steer`, each sweep also finds those assignments and asks T3 for the worker's open approvals. The lead gets the same message and reminders, even if it is idle and no worker runs on the Mac. Nothing changes without `--steer`.
+A lead on this Mac can delegate work to a machine that you linked in T3, such as WSL on a Windows PC. T3 on the Mac stores only the open assignment, so the scan and `latest.json` never show these workers. With `--steer`, each sweep also finds those assignments and asks T3 for the worker's open approvals and for [signs that its work stopped](#stalled-work-on-linked-machines). The lead gets the same messages, even if it is idle and no worker runs on the Mac. Nothing changes without `--steer`.
 
 - **What it reads:** Lookout uses its saved T3 login and talks only to T3 on this Mac, which forwards the read. The read marks no result as delivered. Lookout sends messages only to the lead on this Mac.
 - **What counts:** T3 must show an open approval in the worker's active run, and must name this lead as the one that delegated it. T3 must also count more open requests than open questions. Lookout asks for the exact list of open questions before it looks for the approval and again after it. If the list changed or cannot be read, nothing goes out in that sweep. T3 itself passes a linked worker's questions to the lead, so Lookout does not repeat them.
@@ -145,7 +160,31 @@ To see when Lookout last asked about each linked worker (`tried`) and last got a
 jq .remote ~/.local/state/t3-worker-monitor/steering.json
 ```
 
-The names there are hashes. If `read` is missing or stays behind `tried`, check the link in T3 and the login. This part was checked with T3 Code 0.1.18 on the Mac. An older T3 on the linked machine may not report who delegated the work or list the open questions, and Lookout then sends nothing.
+The names there are hashes. `watch` holds the cause of a silence once it lasts two minutes (`signal`), and why the lead has no message yet (`hold`). If `read` is missing or stays behind `tried`, check the link in T3 and the login. This part was checked with T3 Code 0.1.18 on the Mac. An older T3 on the linked machine may not report who delegated the work or list the open questions, and Lookout then sends nothing.
+
+### Stalled work on linked machines
+
+A worker on a linked machine can hang without an error. For example, it starts a test, ends its turn to wait for the result, and the test never ends. Nothing then wakes the lead on this Mac.
+
+Lookout already reads one page about each of these workers in turn. It compares that page with the one before. After two minutes without progress, it records the likely cause in `steering.json`. After five minutes, it tells the lead once, and wakes the lead if it is idle. The message says that the wait can be normal, and not to stop the work or start a second copy because of the time alone.
+
+| What T3 shows | What the lead reads | What it cannot tell |
+| --- | --- | --- |
+| The run is active, without an open command or a new step | No new step seen | A model that thinks for a long time looks the same. |
+| A command is open, without new output or another step | A command is open | Output can be buffered. T3 shows neither CPU use nor the process. |
+| The turn ended normally, and T3 waits for a background command of that run | The turn ended to wait for a command | Other work that runs without such a wait is unknown, so it gets no message. |
+| The run is queued or starting | No start seen | The reason, such as a provider limit. |
+| The run ended or failed with nothing pending, but the assignment is open | The assignment is still open | Whether the result is usable. |
+| The same command failed three times in a row, with no other step between | The same command keeps failing | Different commands that fail for one reason. Long commands are cut, so they cannot be compared. |
+
+- **Progress:** New output, a finished command, an edit or another step. While a command is open, the worker's own messages do not count. New instructions to the worker restart the clock. If a run is silent without an open command of its own, the output or the end of a command from an earlier run counts too, because the worker can wait for it. A background command stays open while T3 lists it, also if the worker no longer waits for it. Once T3 no longer lists it, it has ended. Without a wait, the end of its own item is its end too. A command ends only once, even if T3 updates its list and the item at different times. All times come from this Mac's clock, from when Lookout first saw the state. A change to a command that Lookout already knows counts from when Lookout sees it, even if the other machine's clock went back.
+- **Known durations:** If Lookout saw the same command pass before in the same project on that machine, the message waits for at least three times the usual duration. Lookout keeps only hashes and times, for 500 commands and 30 days. A command longer than about 400 characters counts as unknown.
+- **When Lookout waits:** An open request, a pending subagent or monitor, work that needs you, a stopped run, and an archived, snoozed or settled worker all explain the silence. Afterwards the five minutes start again. They also start again after the Mac slept, or after the machine gave no answer for more than 90 seconds (longer with more than 24 workers). If three workers fell silent at the same moment, the message waits until ten minutes, because an outage is more likely. They also start again if the worker added more items than one page shows, or if T3 removed some, because the hidden ones can be real work.
+- **Before the message:** Lookout reads that worker again, up to three pages back, also into earlier runs, and then the newest page once more. Each page must share an item with the next one. If the pages moved and do not meet, an item can be missing, so Lookout sends nothing and tries again later. Older steps that it finds there can name a better cause, such as a command that is still open, but only a recent change restarts the clock and cancels the message. A command that was open and is now hidden by newer items counts as open until this second look. An open command that Lookout no longer finds is not reported, and does not hold back a message about one that it does find. Lookout also checks on this Mac that the assignment is open, that the lead can take a message, and that you did not write to the lead since the sweep began. An idle lead is woken only directly after its latest turn, and never while it waits for you.
+- **Repeats:** One wait gets one message, also if the turn ends, the lead sends a follow-up, or Lookout restarts. If T3 moves the worker to another lead, that lead hears about it once too. Another command, or silence after new work, is a new case. Silence of the same run gets a message every ten minutes at most. A run that is silent while a reported command is still open waits for that command, also in a later turn, so it gets no message. If that command is further back than the three pages, this holds until the worker's next step. Only a send that certainly failed is tried again, up to three times. If this Mac's clock goes back, these waits begin again, and take no longer than usual.
+- **Cost:** Healthy workers need no extra request. The second look is for at most three workers in a sweep, and takes at most four reads for each and five seconds in all. If it leads to no message, Lookout waits one minute before the next one, then two, four and at most five. A reported command that newer items hide is looked up every five minutes at most. The wait ends when the worker does something, or when this Mac's clock changes. Approvals and all other guidance go first, and the history of these messages has its own space.
+
+Lookout sends nothing if T3 does not show enough: a worker whose thread is missing, a background command without a run ID, or background work of an earlier run. A follow-up that has no run ID yet does not hide the run that the worker is in, but Lookout sends nothing once that run ended or if none of the worker's assignments has a run ID. It leaves a worker's own subagents to that worker. T3 does not always show that background work waits for a sign-in, so the lead can hear about such a wait too. Other ways to watch these workers are weaker. The thread list shows no open commands, its timestamps change with every message, and local process checks cannot reach the other machine.
 
 ## Choose a decision model
 
