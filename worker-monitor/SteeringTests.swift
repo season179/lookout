@@ -19,6 +19,8 @@ final class World {
     var sent: [Sent] = []
     var answer = "steered"
     var duringSend: () -> Void = {}
+    /// Shows notifications about approvals that a lead may not know about.
+    let mac = Mac()
     /// Runs each time that a delivery reads the clock.
     var onClock: () -> Void = {}
     /// The open approvals that linked machines report, by "machine/thread". A missing entry is a machine that cannot be read.
@@ -216,7 +218,7 @@ final class World {
             self.sent.append(Sent(thread: thread, run: run, after: after, text: text, request: request, time: self.clock))
             self.duringSend()
             return self.answer
-        }, approvals: { await self.ask($0) }, remoteTime: remoteTime).deliver()
+        }, approvals: { await self.ask($0) }, remoteTime: remoteTime, notify: { self.mac.show($0, $1, at: self.clock) }).deliver()
     }
 
     /// Repeats a scan every 15 seconds.
@@ -234,6 +236,10 @@ let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "che
 struct SteeringTests {
     static func main() async {
         setvbuf(stdout, nil, _IOLBF, 0)
+        if CommandLine.arguments.dropFirst().first == "notices" {
+            await notices()
+            finish()
+        }
         if CommandLine.arguments.dropFirst().first == "leads" {
             await idleLeads()
             await idleLeadSequences()
@@ -260,6 +266,7 @@ struct SteeringTests {
         await vetoes()
         await leads()
         await outcomes()
+        await notices()
         await approvals()
         await approvalRecovery()
         await approvalSequences()

@@ -217,9 +217,33 @@ struct Incident: Codable {
     /// Sends since the last one that arrived.
     var attempts: Int
     var request: String
+    /// The error code that T3 gave for an unconfirmed send. Absent when it gave none.
+    var reason: String?
+    /// What the person at this Mac was told about this approval. Absent until the lead may not know.
+    var notice: Notice?
 
     var reached: Bool { outcome == "steered" || outcome == "notified" }
     var notSent: Bool { outcome == "unavailable" || outcome == "refused" }
+}
+
+/// A notification on this Mac about an approval. The attempt is on disk before it is made.
+struct Notice: Codable {
+    /// Nil once the approval has cleared and the notification is withdrawn.
+    var id: String?
+    var tried: Int
+    /// An approval is shown once, even if its notification is withdrawn.
+    var shown = false
+}
+
+/// A notification on this Mac. Unlike a message, it goes to a person, so it can name the lead's thread.
+struct MacNotice: Codable, Equatable { let id, thread, text: String }
+
+/// It never asks for a decision about the request: the lead still deals with that. `failed` means that nothing was sent.
+func noticeText(workers: Int, linked: Bool, failed: Bool) -> String {
+    let one = workers == 1, whose = one ? "its" : "their"
+    return (one ? "A worker\(linked ? " on a linked machine" : "") has stopped at an approval request. " : "\(workers) workers have stopped at approval requests. ")
+        + (failed ? "Lookout could not tell \(whose) lead. " : "Lookout could not confirm that \(whose) lead knows. ")
+        + "Ask the lead in T3 Code to check on \(one ? "it" : "them")."
 }
 
 /// When Lookout last asked a linked machine about a worker, and last got a usable answer. An older answer means that
@@ -506,6 +530,13 @@ final class T3 {
         try value("SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id=? AND status='pending'", request) != nil
     }
 
+    /// For the person at this Mac only. A message to an agent never has it.
+    func title(of thread: String) throws -> String {
+        let title = try value("SELECT json_extract(payload_json,'$.title') FROM orchestration_v2_projection_threads WHERE thread_id=?", thread)?[0] ?? ""
+        let line = title.split { $0.isWhitespace || $0.unicodeScalars.contains { $0.properties.generalCategory == .control } }.joined(separator: " ")
+        return line.count > 80 ? line.prefix(79) + "…" : line
+    }
+
     /// When the run's oldest open question started, or nil without one. An item that outlived its request does not count.
     func questionStart(_ row: Row) throws -> Int? {
         guard let found = try value("""
@@ -650,6 +681,10 @@ struct Steering {
     private var latestFile: URL { folder.appending(path: "latest.json") }
     private var stateFile: URL { folder.appending(path: "steering.json") }
 
+    /// Shows these notifications on this Mac and keeps those with the given IDs. Withdraws every other one about an approval.
+    /// Returns false when it is not certain that all of them are on screen.
+    var notify: ([MacNotice], [String]) async -> Bool = { _, _ in false }
+
     private struct Group {
         let rule: Rule, target: String
         /// A lead can share a signal with its workers. It gets one message about all of them.
@@ -696,8 +731,8 @@ struct Steering {
         var held: [Int: Hold] = [:]
         let t3 = try? T3(path: database)
         let remote = try? t3?.remoteWorkers()
-        state.incidents = state.incidents.filter { key, incident in
-            if start - incident.seen <= Limit.keep { return true }
+        let applies = { (key: String, incident: Incident) -> Bool in
+            if start - incident.seen <= Limit.keep || incident.notice?.id != nil { return true }
             // A long sleep must not repeat a message that a run gets only once.
             if key.hasSuffix("|background"), rows.contains(where: { $0.map { key == "\($0.run)|background" } ?? false }) { return true }
             guard isApproval(key) else { return false }
@@ -706,11 +741,15 @@ struct Steering {
             if isRemote(key) { return remote?.contains { key.hasPrefix(remoteKey($0)) } ?? true }
             return (try? t3?.isPending(String(key.dropLast("|approval".count)))) ?? true
         }
+        state.incidents = state.incidents.filter(applies)
         if let remote {
             let open = Set(remote.map(remoteKey))
             state.remote = state.remote?.filter { open.contains($0.key) }
         }
         let (approvals, woken) = await deliverApprovals(rows, t3, remote?.filter(\.watched) ?? [], &state)
+        await tellUser(rows, t3, remote, start, &state)
+        // An old record can have waited only for its notification to go.
+        state.incidents = state.incidents.filter(applies)
         // Approvals have their own messages. The general one is for a worker's question only, and counts from its start.
         var noQuestion: Set<Int> = []
         for (index, row) in rows.enumerated() {
@@ -749,6 +788,78 @@ struct Steering {
             }
         }
         try annotate(&report, rows, state, held, approvals, original)
+    }
+
+    /// Tells the person at this Mac about an open approval when the latest message about it failed or was not confirmed.
+    /// T3's server takes no part in this. Nothing is sent to a thread again, and the request is left alone.
+    /// Each approval is shown once, also across restarts. Its notification is withdrawn when the approval clears.
+    private func tellUser(_ rows: [Row?], _ t3: T3?, _ remote: [RemoteWorker]?, _ start: Int, _ state: inout State) async {
+        let time = now(), known = state.incidents.filter { isApproval($0.key) && (!$0.value.reached || $0.value.notice?.id != nil) }
+        guard let t3, !known.isEmpty else { return }
+        // For each lead, what is due: the history key and its worker.
+        var due: [String: [(key: String, worker: String)]] = [:], titles: [String: String] = [:], next = state
+        do {
+            try t3.snapshot {
+                // Read again, because an approval can clear while the message about it is sent.
+                var open: [String: Row] = [:], complete = true
+                for case let row? in rows where !row.parent.isEmpty {
+                    guard let found = try? t3.approvals(row) else { complete = false; continue }
+                    for id in found.keys { open[approvalKey(id)] = row }
+                }
+                for (key, incident) in known {
+                    let worker = remote?.first { key.hasPrefix(remoteKey($0)) }, row = open[key]
+                    do {
+                        if isRemote(key) {
+                            guard remote != nil else { continue }
+                            guard let worker else { throw Hold.taskClosed }
+                            _ = try t3.target(of: worker, after: start - 5)
+                            if incident.seen < start {
+                                // Without an answer in this sweep, nobody knows whether the approval is still open.
+                                guard let read = next.remote?[remoteKey(worker)]?.read, read >= start else { continue }
+                                throw Hold.resolved
+                            }
+                        } else {
+                            guard let row else { throw complete ? Hold.resolved : .unreadable }
+                            _ = try t3.target(incident.target, for: row, approvalRule)
+                        }
+                    } catch let reason as Hold {
+                        switch reason {
+                        case .request, .notReady: break // The lead cannot take a message now, so a person is the only one left.
+                        case .closed, .newerRun, .ended, .interrupted, .taskClosed, .resolved:
+                            next.incidents[key]?.notice?.id = nil
+                            continue
+                        default: continue
+                        }
+                    }
+                    // One notification for each lead at a time, so that several approvals or a failed attempt cannot flood the screen.
+                    let recent = state.incidents.contains { other, earlier in
+                        isApproval(other) && earlier.target == incident.target && earlier.notice.map { (0..<Limit.cooldown).contains(time - $0.tried) } ?? false
+                    }
+                    guard !incident.reached, incident.notice?.shown != true, !recent else { continue }
+                    due[incident.target, default: []].append((key, row?.id ?? worker.map(remoteKey) ?? key))
+                    titles[incident.target] = try? t3.title(of: incident.target)
+                }
+            }
+        } catch { return }
+
+        var notices: [MacNotice] = [], told: [String] = []
+        for (lead, found) in due.sorted(by: { $0.key < $1.key }) {
+            let keys = found.map(\.key).sorted()
+            // A repeated attempt keeps its ID, so macOS never shows the same one twice.
+            let id = keys.compactMap { next.incidents[$0]?.notice?.id }.first ?? "approval-\(UUID().uuidString.lowercased())"
+            for key in keys { next.incidents[key]?.notice = Notice(id: id, tried: time) }
+            notices.append(MacNotice(id: id, thread: titles[lead] ?? "", text: noticeText(
+                workers: Set(found.map(\.worker)).count, linked: keys.allSatisfy(isRemote), failed: keys.allSatisfy { next.incidents[$0]?.notSent == true })))
+            told += keys
+        }
+        func shown(_ state: State) -> Set<String> { Set(state.incidents.values.compactMap(\.notice?.id)) }
+        guard !notices.isEmpty || shown(next) != shown(state) else { return }
+        // Without a record, every sweep would show it again.
+        do { try save(next) } catch { return }
+        state = next
+        guard await notify(notices, shown(state).sorted()) else { return }
+        for key in told { state.incidents[key]?.notice?.shown = true }
+        try? save(state)
     }
 
     /// Sends each lead one message about all approvals that are due now. Each approval keeps its own clock and history.
@@ -801,6 +912,7 @@ struct Steering {
                     for answer in answers ?? [] where answer.worker.lead == lead {
                         let open = (answer.approvals ?? [:]).map { (approvalKey($0.key, of: answer.worker), $0.value) }
                         var due = Dictionary(uniqueKeysWithValues: open).filter { isDue(state.incidents[$0.key], time) }
+                        for (key, _) in open { state.incidents[key]?.seen = start }
                         guard !due.isEmpty, (0...Limit.scanAge).contains(now() - start) else { continue }
                         do { run = try t3.target(of: answer.worker, after: start - 5) } catch { continue }
                         for key in due.keys where state.incidents[key] == nil {
@@ -913,7 +1025,7 @@ struct Steering {
             let earlier = state.incidents[key].flatMap { $0.stage == stage && !$0.reached ? $0.attempts : nil } ?? 0
             reserved.incidents[key] = Incident(
                 stage: stage, target: target, outcome: "reserved", sent: time, since: time, seen: time,
-                event: event, revision: revision, attempts: earlier + 1, request: request)
+                event: event, revision: revision, attempts: earlier + 1, request: request, notice: state.incidents[key]?.notice)
         }
         // No record, no message. The reservation then must not reach a later save, or it would count as a send.
         do { try save(reserved) } catch { return false }
@@ -921,6 +1033,10 @@ struct Steering {
         let answer = await send(target, run, after, text, request)
         let outcome = ["steered", "notified", "unavailable", "refused"].contains(answer) ? answer : "uncertain"
         for issue in issues { state.incidents[issue.key]?.outcome = outcome }
+        // T3's own code can follow an unconfirmed outcome. Anything that does not look like a code stays out of the history.
+        if let code = answer.wholeMatch(of: #/uncertain:([a-z][a-z0-9_]{0,63})/#)?.output.1 {
+            for issue in issues { state.incidents[issue.key]?.reason = String(code) }
+        }
         // If this write fails, the reservation stays on disk and counts as uncertain.
         try? save(state)
         return true
@@ -1030,6 +1146,8 @@ struct Steering {
                     case "uncertain": "not confirmed"
                     default: delivery
                     }
+                    if let code = incident.reason { label += ", " + code.replacing("_", with: " ") }
+                    if let notice = incident.notice, !incident.reached { label += notice.shown ? ", shown on this Mac" : ", not shown on this Mac" }
                 } else if let reason {
                     delivery = "held"
                     label = "held, \(reason.rawValue)"
@@ -1062,7 +1180,8 @@ struct LookoutSteer {
                 guard let home = ProcessInfo.processInfo.environment["HOME"], home.hasPrefix("/") else {
                     throw CocoaError(.fileNoSuchFile)
                 }
-                try await Steering(
+                let app = URL(filePath: home).appending(path: "Applications/Lookout.app/Contents/MacOS/Lookout")
+                var steering = Steering(
                     folder: URL(filePath: home).appending(path: ".local/state/t3-worker-monitor"),
                     database: home + "/.t3/userdata/statev2.sqlite",
                     now: { Int(Date().timeIntervalSince1970) },
@@ -1070,7 +1189,9 @@ struct LookoutSteer {
                     approvals: { worker in
                         await SteeringTransport.approvals(environment: worker.environment, thread: worker.thread, lead: worker.lead, runs: worker.runs)
                     }
-                ).deliver()
+                )
+                steering.notify = { MacAlert.show($0, keep: $1, app: app) }
+                try await steering.deliver()
             default:
                 FileHandle.standardError.write(Data("Usage: lookout-steer login | deliver\n".utf8))
                 exit(2)

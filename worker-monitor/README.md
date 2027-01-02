@@ -107,6 +107,25 @@ T3 queues a turn for a busy lead when a worker asks a question, and cancels it i
 
 An approval in a top-level thread stays with you. A worker's question still gets one message to its lead after a minute. The message names the worker and the waiting time, never the command.
 
+### When the lead may not know
+
+If Lookout tried to tell the lead about an approval and cannot confirm that it arrived, it shows a macOS notification on this Mac. It asks you to have the lead check on its worker. It does not ask you to judge the command. This covers workers on this Mac and on linked machines, and active and idle leads.
+
+- **When it appears:** In the same sweep as the send that failed or was not confirmed. A message that T3 accepted never causes one. Lookout first checks again that the approval is open.
+- **Repeats:** Each approval gets one notification at most, also after a restart. Approvals of the same lead share one, and a lead gets a new one at most every two minutes. If macOS does not confirm that it was shown, Lookout tries again every two minutes under the same ID, so a second copy replaces the first.
+- **When it goes away:** Lookout removes it once the approval is closed, or the run or assignment ends. If a later message reaches the lead, it stays while the approval is open. While a linked machine is offline, Lookout neither shows nor removes anything.
+- **What it says:** The lead's title and one fixed sentence, never the command. Clicking it opens T3 Code. It does not take focus by itself, answer or cancel anything, or send anything to T3.
+- **What it needs:** The installed `Lookout.app`, with notifications allowed in System Settings. Run `./install.sh all` or `./disk-app/install.sh` from the repository root. Without the app, the report says `not shown on this Mac`.
+- **What it leaves out:** A message that Lookout only holds back, for example because the lead has an open request of its own. The report gives the reason.
+
+T3 refuses every message to a lead that has more access than Lookout's login. If you get a notification for each approval, run `./service.sh login` and choose an access level that covers your leads.
+
+The report adds T3's error code to an unconfirmed send, if T3 gave one. To see which approvals ended this way, with that code (`reason`) and the notification (`notice`):
+
+```sh
+jq '.incidents | map_values(select(.notice))' ~/.local/state/t3-worker-monitor/steering.json
+```
+
 ### Workers on linked machines
 
 A lead on this Mac can delegate work to a machine that you linked in T3, such as WSL on a Windows PC. T3 on the Mac stores only the open assignment, so the scan and `latest.json` never show these workers. With `--steer`, each sweep also finds those assignments and asks T3 for the worker's open approvals. The lead gets the same message and reminders, even if it is idle and no worker runs on the Mac. Nothing changes without `--steer`.
