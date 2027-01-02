@@ -358,6 +358,7 @@ struct SteeringTests {
             group.addTask { await stallsBesideApprovals() }
             group.addTask { await stallTaskList() }
             group.addTask { await stallEndOrder() }
+            group.addTask { await stallListOnlyWait() }
             for seed in seeds { group.addTask { await stallSplits(seed) } }
             for seed in seeds { group.addTask { await stallSequence(seed) } }
         }
@@ -3415,17 +3416,16 @@ extension SteeringTests {
             expect(w.sent.isEmpty, "a task alone, next run \(next): \(w.sent.map(\.time))")
             await ends(w, r, "a task alone, next run \(next)")
         }
-        // Nobody waits for that one, or not any more, so it explains no silence, and what the worker says still counts.
-        for first in [false, true] {
+        // Nobody waits for that one, so it explains no silence, and what the worker says still counts.
+        do {
             let (w, r) = world()
-            list(r, "b1", awaited: first)
-            await w.scan([])
             list(r, "b1")
+            await w.scan([])
             for n in 1...5 { await w.pass(240) { [] }; r.step("m\(n)", .talk) }
-            expect(w.sent.isEmpty, "a worker that talks beside a task, awaited first \(first): \(w.sent.map(\.time))")
+            expect(w.sent.isEmpty, "a worker that talks beside a task: \(w.sent.map(\.time))")
             let start = w.clock + 15
             await w.pass(900) { [] }
-            expect(w.stalls(since: start) == [300] && w.text().contains("run active, no new step"), "silence beside a task, awaited first \(first): \(w.stalls(since: start)) \(w.text())")
+            expect(w.stalls(since: start) == [300] && w.text().contains("run active, no new step"), "silence beside a task: \(w.stalls(since: start)) \(w.text())")
         }
         // A run that ended with such a command still says nothing, wherever its item is.
         for count in [0, 60, 200] {
@@ -3675,6 +3675,160 @@ extension SteeringTests {
                 if n % 75 == 0 { sizes.append(w.savedText.utf8.count) }
             }
             expect(w.sent.isEmpty && abs(sizes[1] - sizes[0]) < 50, "the history of ended commands: \(sizes)")
+        }
+    }
+
+    /// Lookout knows a command only by its name in T3's list, because newer items hide its item or the item ended before the
+    /// first look. Then the worker no longer waits for it, and the list keeps it. While the worker waited, the list decided.
+    /// From then on, the end of the item counts, wherever it is.
+    static func stallListOnlyWait() async {
+        typealias Task = RemoteActivity.Task
+        enum Place { case page, near, far }
+        enum Turn { case same, next, starts }
+        func list(_ r: Remote, _ awaited: Bool, _ id: String = "c1", run: String = "r1") { r.tasks = [Task(id: id, run: run, awaited: awaited)]; r.show() }
+        func clear(_ r: Remote) { r.tasks = []; r.show() }
+        func finish(_ r: Remote) { let now = r.run; r.run = "r1"; r.step("c1", .command); r.run = now; r.show() }
+        func begin(_ w: World, _ r: Remote, ago: Int = 0) { w.assign("x1", run: "r2", task: "task-r2"); r.turn("r2"); r.step("u-r2", .direction, ago: ago) }
+        /// The worker waits for the command. Its item is on the page, or in reach of a second look, or further back.
+        func world(_ place: Place, _ turn: Turn, _ status: String = "running", ago: Int = 0) -> (World, Remote) {
+            let w = World(), r = Remote(w)
+            (r.first, r.second) = (place == .page ? nil : 3, place == .far ? 3 : 30)
+            r.items = []
+            r.step("c1", .command, status, ago: 900)
+            if place != .page { for n in 1...4 { r.step("f\(n)", .work, ago: ago) } }
+            if turn == .next { begin(w, r, ago: ago); r.step("f5", .work, ago: ago) }
+            if turn == .starts { r.end() }
+            list(r, true)
+            return (w, r)
+        }
+        /// The worker no longer waits. That can be the start of its next run.
+        func free(_ w: World, _ r: Remote, _ turn: Turn) { if turn == .starts { begin(w, r) }; list(r, false) }
+
+        // The item ended while the worker waited. So the end of the wait is the end, and the late list adds nothing.
+        for turn in [Turn.same, .next, .starts] {
+            // With old items on the page, Lookout cannot tell when the item ended, only that it did.
+            for (place, early, ago) in [(.page, true, 0), (.near, true, 0), (.near, false, 0), (.near, false, 800)] as [(Place, Bool, Int)] {
+                for wait in [45, 195, 270, 450, 900] where (wait > 300 ? turn != .next : turn != .starts) && (ago == 0 || wait == 900) {
+                    let (w, r) = world(place, turn, early ? "completed" : "running", ago: ago), note = "\(turn) run, \(place), ended before the first look \(early), items \(ago) s old, after \(wait) s"
+                    await w.scan([])
+                    if !early { finish(r) }
+                    await w.pass(wait) { [] }
+                    let count = w.stalls.count
+                    expect(count == (wait > 300 ? 1 : 0), "\(note), before: \(w.sent.map(\.time))")
+                    free(w, r, turn)
+                    let start = w.clock + 15
+                    await w.pass(1500) { [] }
+                    clear(r)
+                    await w.pass(1500) { [] }
+                    let after = Array(w.stalls(since: start).dropFirst(count))
+                    expect(after == [300] && w.text(count).contains("run active, no new step"), "\(note): \(after)")
+                }
+            }
+        }
+
+        // The look before the message saw the ended item. No look reaches it after the wait.
+        for turn in [Turn.same, .starts] {
+            let (w, r) = world(.near, turn, "completed")
+            await w.scan([])
+            await w.pass(450) { [] }
+            r.second = 3
+            free(w, r, turn)
+            let start = w.clock + 15
+            await w.pass(1500) { [] }
+            expect(w.stalls(since: start) == [-165, 300], "\(turn) run, an ended item out of reach: \(w.stalls(since: start))")
+        }
+
+        // It still runs. The lead knows about it, so nothing more goes out until it ends. Second looks stay rare.
+        for turn in [Turn.same, .starts] {
+            for place in [Place.near, .far] {
+                let (w, r) = world(place, turn), note = "\(turn) run, \(place), still open"
+                await w.scan([])
+                await w.pass(450) { [] }
+                free(w, r, turn)
+                let looks = w.confirmed.count
+                await w.pass(1800) { [] }
+                expect(w.stalls.count == 1 && w.confirmed.count - looks <= 7, "\(note): \(w.sent.map(\.time)) \(w.confirmed.count - looks)")
+                if place == .near { finish(r) } else { clear(r) }
+                let start = w.clock + 15
+                await w.pass(1800) { [] }
+                clear(r)
+                await w.pass(1500) { [] }
+                let after = Array(w.stalls(since: start).dropFirst())
+                expect(after.count == 1 && (place == .far ? 300...300 : 285...600).contains(after[0]), "\(note), then its end: \(after)")
+            }
+        }
+        // The lead does not know about it. It is an open command of this run, and what the worker says is no progress.
+        for (place, id) in [(.near, "c1"), (.far, "c1"), (.page, "b1")] as [(Place, String)] {
+            for talks in [false, true] {
+                let (w, r) = world(place, .same, id == "c1" ? "running" : "completed"), note = "\(id), \(place), talks \(talks)"
+                list(r, true, id)
+                await w.scan([])
+                await w.pass(195) { [] }
+                list(r, false, id)
+                let start = w.clock + 15
+                for n in 1...8 { await w.pass(120) { [] }; if talks { r.step("m\(n)", .talk) } }
+                expect(w.stalls(since: start) == [300] && w.text().contains("a command open"), "an open command, \(note): \(w.stalls(since: start)) \(w.text())")
+            }
+        }
+        // It ends behind the page after the wait. The item tells when.
+        do {
+            let (w, r) = world(.near, .same)
+            await w.scan([])
+            await w.pass(195) { [] }
+            list(r, false)
+            await w.pass(105) { [] }
+            finish(r)
+            let start = w.clock
+            await w.pass(1500) { [] }
+            clear(r)
+            await w.pass(1500) { [] }
+            expect(w.stalls.count == 1 && (300...315).contains(w.stalls(since: start)[0]) && w.text().contains("run active, no new step"), "ended after the wait: \(w.stalls(since: start)) \(w.text())")
+        }
+        // The worker waits again, so the list decides again. A second look reaches the item only after that.
+        do {
+            let (w, r) = world(.far, .same)
+            await w.scan([])
+            await w.pass(450) { [] }
+            list(r, false)
+            await w.pass(60) { [] }
+            list(r, true); finish(r)
+            await w.pass(900) { [] }
+            r.second = 30; list(r, false)
+            let start = w.clock + 15
+            await w.pass(1500) { [] }
+            expect(w.stalls(since: start).last == 300 && w.stalls.count == 2, "a second wait: \(w.stalls(since: start))")
+        }
+        do {
+            let (w, r) = world(.near, .next)
+            await w.scan([])
+            await w.pass(45) { [] }
+            list(r, false)
+            await w.pass(45) { [] }
+            list(r, true); finish(r)
+            await w.pass(105) { [] }
+            list(r, false)
+            let start = w.clock + 15
+            await w.pass(1500) { [] }
+            expect(w.stalls(since: start) == [300], "a second wait for a command of the earlier run: \(w.stalls(since: start))")
+        }
+        // After the run ended, a command without a wait still explains nothing.
+        for place in [Place.page, .near, .far] {
+            let (w, r) = world(place, .starts, place == .page ? "completed" : "running")
+            await w.scan([])
+            await w.pass(195) { [] }
+            list(r, false)
+            await w.pass(1500) { [] }
+            expect(w.sent.isEmpty && r.watch?.signal == nil && r.watch?.hold == Hold.otherWork.rawValue, "a run that ended, \(place): \(w.sent.map(\.time)) \(r.watch!)")
+        }
+        // A command of another run with the same ID ended. That says nothing about the one in the list.
+        do {
+            let (w, r) = world(.far, .starts)
+            await w.scan([])
+            await w.pass(450) { [] }
+            free(w, r, .starts)
+            r.step("other%3Ac1", .command)
+            await w.pass(1800) { [] }
+            expect(w.stalls.count == 1, "the same ID in another run: \(w.sent.map(\.time)) \(r.watch!)")
         }
     }
 
