@@ -23,11 +23,12 @@ struct SteeringTransport {
     /// The open approvals of a worker on a linked machine, as item ID and start time, and what it does now. With `again`,
     /// only what it does, but from more pages. Nil when nothing is known.
     /// Only T3 on this Mac gets the request, and it asks the linked machine. Because Lookout is not a thread, the read
-    /// marks no result as delivered. `lead` is the thread here that assigned the worker, and `runs` its open assignments.
-    static func look(environment: String, thread: String, lead: String, runs: [String], again: Bool) async -> RemoteReading? {
+    /// marks no result as delivered. `lead` is the thread here that assigned the worker, `runs` are its open assignments, and
+    /// `known` are those of them that have a run.
+    static func look(environment: String, thread: String, lead: String, runs: [String], known: [String], again: Bool) async -> RemoteReading? {
         guard let origin = LocalT3.origin(), let login, login.origin == origin, let home = LocalT3.environment() else { return nil }
         return await MCPClient(origin: origin, token: login.token)
-            .look(environment: environment, thread: thread, home: home, lead: lead, runs: runs, again: again)
+            .look(environment: environment, thread: thread, home: home, lead: lead, runs: runs, known: known, again: again)
     }
 
     /// Read from Keychain once for all workers of a sweep.
@@ -204,13 +205,13 @@ final class MCPClient {
     }
 
     /// See `SteeringTransport.look`. `home` is the ID of this Mac.
-    func look(environment: String, thread: String, home: String, lead: String, runs: [String], again: Bool) async -> RemoteReading? {
-        let worker = Worker(environment: environment, thread: thread, home: home, lead: lead, runs: runs)
+    func look(environment: String, thread: String, home: String, lead: String, runs: [String], known: [String], again: Bool) async -> RemoteReading? {
+        let worker = Worker(environment: environment, thread: thread, home: home, lead: lead, runs: runs, known: known)
         var reading: RemoteReading?
         do {
             try await open()
             if again {
-                reading = RemoteReading(activity: try await wholeRun(worker))
+                reading = RemoteReading(activity: try await deepLook(worker))
             } else {
                 // One page answers both questions. Each answer stands on its own, so an unknown detail in one leaves the other.
                 let page = try await read(worker)
@@ -305,8 +306,9 @@ final class MCPClient {
         return Set(ids)
     }
 
-    /// A worker on a linked machine, this Mac as `home`, and the runs of the worker that `lead` still waits for.
-    private struct Worker { let environment, thread, home, lead: String, runs: [String] }
+    /// A worker on a linked machine, this Mac as `home`, and the runs of the worker that `lead` still waits for. `runs` is
+    /// empty if T3 has no run for one of the assignments yet. `known` then still has the others.
+    private struct Worker { let environment, thread, home, lead: String, runs, known: [String] }
 
     /// One page of the worker's latest items, or of those before a position. 400 characters hold most commands, and T3
     /// ends a page after about 30,000 bytes.
@@ -385,23 +387,22 @@ final class MCPClient {
 
     // MARK: Activity on a linked machine
 
-    /// Up to three pages, so that an open command or wait further back is not missed. The pages must agree.
-    private func wholeRun(_ worker: Worker) async throws -> RemoteActivity {
+    /// Up to three pages, so that an open command or wait further back is not missed. What happens meanwhile is only on the
+    /// first page, so that one is read again at the end.
+    private func deepLook(_ worker: Worker) async throws -> RemoteActivity {
         var pages = [try await read(worker, limit: 100)]
-        var whole = try activity(pages, worker)
-        while !whole.complete, pages.count < 3, let position = pages[0]["earlierPosition"] as? Int {
+        while try !activity(pages, worker).complete, pages.count < 3, let position = pages[0]["earlierPosition"] as? Int {
             pages.insert(try await read(worker, before: position, limit: 100), at: 0)
-            let next = try activity(pages, worker)
-            guard (next.run, next.phase) == (whole.run, whole.phase), next.tasks == whole.tasks else { throw Failure.invalidReply }
-            whole = next
         }
-        return whole
+        if pages.count > 1 { pages[pages.count - 1] = try await read(worker, limit: 100) }
+        return try activity(pages, worker)
     }
 
-    /// What the worker does, from pages in T3's order. State and runs come from the page that T3 sent last, which is the first
-    /// one here. Throws when a field that matters is missing or has another type, or when the parts do not agree.
+    /// What the worker does, from pages in T3's order. The newest page is the last one that T3 sent, so the state and the runs
+    /// come from there. Throws when a field that matters is missing or has another type, or when the parts do not agree.
     private func activity(_ pages: [[String: Any]], _ worker: Worker) throws -> RemoteActivity {
-        guard let page = pages.first else { throw Failure.invalidReply }
+        guard let page = pages.last else { throw Failure.invalidReply }
+        for page in pages.dropLast() { _ = try thread(page, worker) }
         let state = try thread(page, worker), history = try history(page)
         guard let archived = state["archived"] as? Bool, let snoozed = state["snoozed"] as? Bool, let settled = state["settled"] as? Bool,
               let requests = state["pendingRequestCount"] as? Int, let active = state["activeRunId"], active is String || active is NSNull,
@@ -415,7 +416,7 @@ final class MCPClient {
             guard active is NSNull else { throw Failure.invalidReply }
             current = queued
             // Another message than the assignment waits to start.
-            if !worker.runs.contains(history[queued].id) { waits = .newerRun }
+            if !worker.known.contains(history[queued].id) { waits = .newerRun }
         } else if let current {
             switch history[current].status {
             case "preparing", "starting": phase = .unstarted
@@ -429,22 +430,25 @@ final class MCPClient {
                         : active as? String == history[current].id else { throw Failure.invalidReply }
         }
         guard let current else { throw Failure.invalidReply }
-        let run = history[current].id
+        let run = history[current].id, over = phase == .completed || phase == .failed
         // An assignment stays open while the worker continues in later runs. Without its run, nothing ties it to this work.
-        if worker.runs.isEmpty {
+        if worker.known.isEmpty {
             waits = waits ?? .unclear
-        } else if !history[current...].contains(where: { worker.runs.contains($0.id) }) {
-            guard history.contains(where: { worker.runs.contains($0.id) }) else { throw Failure.invalidReply }
+        } else if !history[current...].contains(where: { worker.known.contains($0.id) }) {
+            guard history.contains(where: { worker.known.contains($0.id) }) else { throw Failure.invalidReply }
             waits = waits ?? .newerRun
+        } else if worker.runs.isEmpty {
+            // Another assignment has no run yet. A later run can be that one, and after the end of this one it comes next.
+            if !worker.known.contains(run) { waits = waits ?? .unclear } else if over, list.isEmpty { waits = waits ?? .newerRun }
         }
 
-        var items: [RemoteActivity.Item] = [], complete = false, signIn = false, others = false
+        var items: [RemoteActivity.Item] = [], places: [String: Int] = [:], complete = false, signIn = false, others = false
         for (index, page) in pages.enumerated() {
             guard let list = page["items"] as? [[String: Any]] else { throw Failure.invalidReply }
             if index == 0 { complete = page["earlierPosition"] as? Int == nil }
             for item in list {
-                guard let id = item["itemId"] as? String, let type = item["type"] as? String, let status = item["status"] as? String,
-                      let visibility = item["visibility"] as? String, let source = item["sourceThreadId"] as? String,
+                guard let id = item["itemId"] as? String, let position = item["position"] as? Int, let type = item["type"] as? String,
+                      let status = item["status"] as? String, let visibility = item["visibility"] as? String, let source = item["sourceThreadId"] as? String,
                       let updated = (item["updatedAt"] as? String).flatMap(time) else { throw Failure.invalidReply }
                 let owner = item["runId"] as? String ?? ""
                 // The run began on this page if an item of an earlier run comes first.
@@ -479,7 +483,10 @@ final class MCPClient {
                 case "approval_request", "user_input_request", "run_interrupt_result", "checkpoint", "notification", "system_notice", "error", "handoff", "fork": continue
                 default: break
                 }
-                items.append(.init(id: id, run: owner, kind: kind, status: status, updated: Int(updated.timeIntervalSince1970), command: command))
+                let found = RemoteActivity.Item(id: id, run: owner, position: position, kind: kind, status: status,
+                                                updated: Int((updated.timeIntervalSince1970 * 1000).rounded()), command: command)
+                // Two pages can show the same item if T3 cut them at another place.
+                if let place = places[id] { items[place] = found } else { places[id] = items.count; items.append(found) }
             }
         }
 
@@ -490,7 +497,7 @@ final class MCPClient {
             kinds.insert(needsUser ? "user" : kind)
             if kind == "command" { tasks.append(.init(id: id, run: task["runId"] as? String, awaited: awaited)) }
         }
-        if archived || snoozed || settled && !(ended && list.isEmpty) { waits = waits ?? .closed }
+        if archived || snoozed || settled && !(over && list.isEmpty) { waits = waits ?? .closed }
         if requests > 0 { waits = waits ?? .request }
         if kinds.contains("user") || signIn && !list.isEmpty { waits = waits ?? .needsUser }
         if kinds.contains("subagent") || others || blocked { waits = waits ?? .delegates }

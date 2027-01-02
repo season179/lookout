@@ -193,6 +193,9 @@ enum Limit {
     static let failures = 3
     /// Workers that one sweep asks a second time, just before a message about them.
     static let confirmations = 3
+    /// The wait after a second look without an answer. It doubles each time, up to the longest wait.
+    static let unanswered = 60
+    static let longestWait = 300
 }
 
 // MARK: - Report and saved state
@@ -270,17 +273,27 @@ enum Diagnosis: String, Codable {
     case repeated = "repeat"
 }
 
-/// How long a worker on a linked machine has shown no progress. All times are this Mac's. Every name is a hash.
+/// How long a worker on a linked machine has shown no progress. Times are this Mac's unless noted. Every name is a hash.
 struct RemoteWatch: Codable {
-    /// Changes with progress, a new turn and new instructions.
-    var mark = ""
-    /// When Lookout first saw the worker in this state, without a gap since.
+    /// The start of the quiet time that counts for `signal`, without a gap in the looks since.
     var since: Int
+    /// The last change of any kind except talk, and the last talk. Talk is progress only while no command is open.
+    var moved: Int
+    var spoke: Int?
     var checked: Int
-    /// The run with its newest work. Unlike `mark`, it stays the same when the turn ends or someone writes to the worker.
-    var work = ""
     var run = ""
-    var direction = ""
+    /// The run's phase, what explains its silence, and the background commands that it waits for.
+    var state = ""
+    /// The newest work. It stays the same when the turn ends or someone writes to the worker.
+    var work = ""
+    /// The highest position and the latest time of that machine among all items. An item is news only beyond one of them, so
+    /// an older item that a deeper look finds is none.
+    var top = -1
+    var newest = 0
+    /// When Lookout first saw an item with the time `newest`. It ties that machine's clock to this one.
+    var newestSeen = 0
+    /// The command that failed again and again, until the worker does something else.
+    var loop: String?
     /// The linked machine's own time of the newest work. Only good for a comparison with other workers.
     var last: Int?
     /// Set after `Limit.investigate`, for whoever reads the history.
@@ -291,19 +304,23 @@ struct RemoteWatch: Codable {
     var subjects: [String] = []
     /// Open commands of any run.
     var commands: [String: RemoteCommand] = [:]
-    /// When Lookout last asked again before a message.
+    /// When Lookout last asked again before a message, and how often in a row that gave no answer.
     var asked: Int?
+    var unanswered: Int?
 }
 
 struct RemoteCommand: Codable {
-    /// When Lookout first saw it open, and when it looked the last time before that. It started in between.
+    /// When it was surely open already.
     var seen: Int
+    /// The last look before it started. If Lookout did not see it start, it is the same as `seen`, so its duration can be longer.
     var from: Int
     var run: String
     /// The same command in the same project on the same machine. Absent when T3 cut the command short.
     var name: String?
-    /// False for a command that only T3's list of background tasks names.
-    var item: Bool
+    /// The provider's ID, which a background task can have as well.
+    var call: String?
+    /// The linked machine's time of its last output. Absent for a command that only T3's list of background tasks names.
+    var updated: Int?
 }
 
 /// How long a command took when it passed, newest last.
@@ -330,6 +347,8 @@ struct RemoteWorker: Hashable {
     let task: String
     /// The runs that the open assignments started. Empty when T3 did not record one of them.
     let runs: [String]
+    /// The runs that T3 did record, also when another assignment has none yet, such as a follow-up that still waits.
+    let known: [String]
     /// False when nobody can hear about the worker, because its lead is archived or deleted, or when T3's record of its
     /// run is damaged. Lookout then does not ask about it, but still remembers which alerts it had.
     let watched: Bool
@@ -347,9 +366,12 @@ struct RemoteActivity: Equatable {
     }
     struct Item: Equatable {
         let id, run: String
+        /// T3's order in the thread. A new item is always last.
+        let position: Int
         let kind: Kind
         /// T3's status.
         let status: String
+        /// In milliseconds, by that machine's clock.
         let updated: Int
         /// The exact command, or nil when T3 cut it short.
         var command: String?
@@ -480,9 +502,9 @@ final class T3 {
     }
 
     /// The same for a worker that shows no progress, with the lead's latest run. Nobody waits for an answer here, so a
-    /// lead that the user put away, or that waits for the user, is left alone.
-    func stallTarget(of worker: RemoteWorker, at time: Int) throws -> (run: String?, latest: String) {
-        let run = try leadRun(worker.lead, root: root(of: worker.lead), for: stallRule, after: time - 5) { try remoteWorkers().contains(worker) }
+    /// lead that the user put away, or that waits for the user, is left alone. `evidence` is the time of the first look.
+    func stallTarget(of worker: RemoteWorker, after evidence: Int, at time: Int) throws -> (run: String?, latest: String) {
+        let run = try leadRun(worker.lead, root: root(of: worker.lead), for: stallRule, after: evidence) { try remoteWorkers().contains(worker) }
         if try isPutAway(worker.lead, at: time) { throw Hold.closed }
         if try backgroundTasks(worker.lead, run.id, at: time)?.needsUser == true { throw Hold.needsUser }
         return (try reachable(worker.lead, run, canWake: true), run.id)
@@ -531,7 +553,7 @@ final class T3 {
                 .sorted { ($0[5] == "pending" ? 0 : 1, $0[6] ?? "", $0[3] ?? "") < ($1[5] == "pending" ? 0 : 1, $1[6] ?? "", $1[3] ?? "") }
             let runs = tasks.compactMap { $0[4] }
             return RemoteWorker(lead: worker[0], environment: worker[1], thread: worker[2], task: tasks.last?[3] ?? "",
-                                runs: runs.count == tasks.count ? runs : [], watched: !tasks.isEmpty && all[0][8] != nil)
+                                runs: runs.count == tasks.count ? runs : [], known: runs, watched: !tasks.isEmpty && all[0][8] != nil)
         }
     }
 
@@ -804,12 +826,12 @@ struct Steering {
     /// Thread, run to steer, completed run that a new turn must directly follow, message and request ID. Returns the outcome.
     let send: (String, String?, Follow?, String, String) async -> String
     /// What a worker's linked machine shows: its open approvals, as item ID and start time, and its activity. The flag asks
-    /// for the activity only, but for all of the current run. Nil when the machine cannot be read.
+    /// for the activity only, but from further back. Nil when the machine cannot be read.
     let look: (RemoteWorker, Bool) async -> RemoteReading?
     /// The most that linked machines can delay the messages to their own leads. Other approvals do not wait for them.
     var remoteTime = Duration.seconds(6)
     /// The most that the second look before a message about progress can take. A sweep without such a message has none.
-    var confirmTime = Duration.seconds(3)
+    var confirmTime = Duration.seconds(5)
 
     private var latestFile: URL { folder.appending(path: "latest.json") }
     private var stateFile: URL { folder.appending(path: "steering.json") }
@@ -942,7 +964,7 @@ struct Steering {
                     let key = remoteKey(answer.worker)
                     var watch = checks[key]?.watch
                     if let seen = answer.reading?.activity {
-                        watch = observe(seen, of: answer.worker, watch, at: start, gap: max(Limit.gap, 45 * sweeps), resumed: state.resumed, &state.passes).watch
+                        watch = observe(seen, of: answer.worker, watch, at: start, gap: max(Limit.gap, 45 * sweeps), resumed: state.resumed, deep: false, &state.passes)
                     } else {
                         watch?.hold = Hold.unreadable.rawValue
                     }
@@ -1035,69 +1057,107 @@ struct Steering {
 
     // MARK: Workers on linked machines that show no progress
 
-    /// Compares what a machine shows with what it showed before. Everything that could be progress restarts the quiet time,
-    /// and so does everything that explains the silence. `sure` is false if a command that was open is now on no page.
-    private func observe(_ seen: RemoteActivity, of worker: RemoteWorker, _ earlier: RemoteWatch?, at time: Int, gap: Int, resumed: Int,
-                         _ passes: inout [String: Passes]?) -> (watch: RemoteWatch, sure: Bool) {
+    /// Compares what a machine shows with what it showed before. Only news restarts the quiet time: a new item, a change of
+    /// an item, or a new state of the run. A `deep` look finds older items as well. They explain the silence better, but
+    /// they are no news.
+    private func observe(_ seen: RemoteActivity, of worker: RemoteWorker, _ earlier: RemoteWatch?, at time: Int, gap: Int, resumed: Int, deep: Bool,
+                         _ passes: inout [String: Passes]?) -> RemoteWatch {
+        let run = digest([seen.run]), known = earlier.flatMap { $0.run == run ? $0 : nil }, past = earlier?.commands ?? [:]
         // Nobody knows what happened while this Mac slept or the other one did not answer, so the time starts again.
-        let run = digest([seen.run]), before = earlier.flatMap { (0...gap).contains(time - $0.checked) && resumed <= $0.checked ? $0 : nil }
-        let same = before?.run == run ? before : nil
-        var watch = RemoteWatch(since: time, checked: time, run: run, asked: earlier?.asked), open: Set<String> = [], sure = true
+        let steady = earlier.map { (0...gap).contains(time - $0.checked) && resumed <= $0.checked } ?? false
+        let own = seen.items.filter { $0.run == seen.run }
+        var watch = RemoteWatch(since: time, moved: time, checked: time, run: run, asked: earlier?.asked, unanswered: earlier?.unanswered)
+        var open: Set<String> = []
+        /// When a change happened, at the latest. A deeper look can find one that is older than this look.
+        func when(_ item: RemoteActivity.Item) -> Int {
+            guard deep, steady, let earlier, item.position <= earlier.top else { return time }
+            return min(time, earlier.newestSeen + (item.updated - earlier.newest + 999) / 1000)
+        }
 
         for item in seen.items where item.kind == .command {
-            let id = digest([call(item.id)]), known = before?.commands[id]
-            let name = seen.project.isEmpty ? known?.name : item.command.map { digest([worker.environment, seen.project, $0]) } ?? known?.name
+            let id = digest([item.id]), old = past[id]
+            let name = seen.project.isEmpty ? old?.name : item.command.map { digest([worker.environment, seen.project, $0]) } ?? old?.name
             if item.isOpen {
-                watch.commands[id] = RemoteCommand(seen: known?.seen ?? time, from: known?.from ?? before?.checked ?? time, run: digest([item.run]), name: name, item: true)
+                // An older item that was out of sight was open at the last change already.
+                let since = item.position > known?.top ?? -1 ? time : known?.moved ?? time
+                watch.commands[id] = RemoteCommand(
+                    seen: steady ? old?.seen ?? since : time, from: steady ? old?.from ?? (since == time ? earlier?.checked : nil) ?? since : time,
+                    run: digest([item.run]), name: name, call: call(item.id).map { digest([$0]) }, updated: item.updated)
                 if item.run == seen.run, seen.phase == .active { open.insert(id) }
-            } else if item.status == "completed", let known, let name {
-                remember(time - known.from, name, time, &passes)
+            } else if item.status == "completed", steady, let old, let name {
+                remember(when(item) - old.from, name, time, &passes)
             }
         }
+        var awaited: [String] = []
+        let shown = Set(seen.items.filter { $0.kind == .command }.map { digest([$0.id]) })
         for task in seen.tasks where task.awaited {
-            let id = digest([call(task.id)])
+            // The task can be a command that has an item too. Only one of the same run with the same ID will do.
+            let name = call(task.id).map { digest([$0]) }, owner = task.run.map { digest([$0]) } ?? ""
+            let same = Set((watch.commands.filter { $0.value.updated != nil } + past.map { $0 }).filter { name != nil && $0.value.call == name && $0.value.run == owner }.map(\.key))
+            let id = same.count == 1 ? same.first! : digest(["task", owner, task.id])
             if watch.commands[id] == nil {
-                watch.commands[id] = before?.commands[id] ?? RemoteCommand(seen: time, from: before?.checked ?? time, run: task.run.map { digest([$0]) } ?? "", item: false)
+                var command = past[id] ?? RemoteCommand(seen: time, from: time, run: owner)
+                if !steady { (command.seen, command.from) = (time, time) }
+                if shown.contains(id) { command.updated = nil } // Its item ended, so only the task is open now.
+                watch.commands[id] = command
             }
-            if task.run == seen.run { open.insert(id) }
+            if task.run == seen.run { open.insert(id); awaited.append(digest([task.id])) }
         }
-        // Newer items can push an open command off the page. It is open until T3 shows otherwise.
-        if seen.phase == .active, !seen.complete, let same {
-            let shown = Set(seen.items.map { digest([call($0.id)]) })
-            for (id, command) in same.commands where command.item && command.run == run && watch.commands[id] == nil && !shown.contains(id) {
+        // Newer items can push an open command off the page. It is open until a deeper look does not find it either.
+        if seen.phase == .active, !seen.complete, !deep, let known {
+            for (id, command) in known.commands where command.updated != nil && command.run == run && watch.commands[id] == nil && !shown.contains(id) {
+                var command = command
+                if !steady { (command.seen, command.from) = (time, time) }
                 watch.commands[id] = command
                 open.insert(id)
-                sure = false
             }
         }
 
-        let own = seen.items.filter { $0.run == seen.run }, steps = own.filter { $0.kind == .command || $0.kind == .work }
+        func isStep(_ item: RemoteActivity.Item) -> Bool { item.kind == .command || item.kind == .work }
+        func isTry(_ item: RemoteActivity.Item, of loop: String?) -> Bool {
+            loop != nil && item.command.map { digest([$0]) } == loop && (item.status == "failed" || item.isOpen)
+        }
+        let news = own.filter { item in
+            guard let known else { return true }
+            if item.position > known.top || item.updated > known.newest { return true }
+            // The other machine's clock can go back. What was open is compared by itself.
+            guard item.kind == .command, let before = past[digest([item.id])]?.updated else { return false }
+            return before != item.updated || !item.isOpen
+        }
         // The same command that fails again and again is no progress, and neither is what the worker says in between.
-        let last = steps.last?.command, streak = last == nil ? [] : steps.reversed().prefix { $0.command == last && ($0.status == "failed" || $0.isOpen) }
-        let repeated = streak.count { $0.status == "failed" } >= Limit.failures
-        var work: String?, waiting = open
-        if let last, repeated {
-            work = digest([seen.run, "repeat", last])
-            // The next try of the same command is not a new state.
-            waiting.subtract(streak.filter(\.isOpen).map { digest([call($0.id)]) })
-        } else {
-            let news = open.isEmpty ? own.filter { $0.kind != .direction } : steps
-            if let newest = news.enumerated().max(by: { ($0.element.updated, $0.offset) < ($1.element.updated, $1.offset) })?.element {
-                work = digest([seen.run, newest.id, newest.status, String(newest.updated)])
-                watch.last = newest.updated
+        let steps = own.filter(isStep), last = steps.last?.command.map { digest([$0]) }
+        let failures = steps.reversed().prefix { isTry($0, of: last) }.count { $0.status == "failed" }
+        watch.loop = failures >= Limit.failures ? last : known?.loop.flatMap { loop in news.filter(isStep).allSatisfy { isTry($0, of: loop) } ? loop : nil }
+        let quietTalk = !open.isEmpty || watch.loop != nil
+        let work = news.filter { item in
+            switch item.kind {
+            case .command, .work: known?.loop == nil || known?.loop != watch.loop || !isTry(item, of: watch.loop)
+            case .talk: !quietTalk
+            case .direction: false
             }
         }
-        if work == nil, !seen.complete, let same { work = same.work; watch.last = same.last }
-        watch.work = work ?? digest([seen.run])
-        watch.direction = own.last { $0.kind == .direction }.map { digest([$0.id]) } ?? (seen.complete ? "" : same?.direction ?? "")
-        watch.subjects = open.sorted()
+
+        watch.state = digest(["\(seen.phase)", seen.waits?.rawValue ?? ""] + awaited.sorted())
+        watch.top = max(earlier?.top ?? -1, seen.items.map(\.position).max() ?? -1)
+        (watch.newest, watch.newestSeen) = (earlier?.newest ?? 0, earlier?.newestSeen ?? time)
+        if let newest = seen.items.max(by: { $0.updated < $1.updated }), newest.updated > watch.newest {
+            (watch.newest, watch.newestSeen) = (newest.updated, when(newest))
+        }
+        let latest = work.max { ($0.updated, $0.position) < ($1.updated, $1.position) }
+        watch.work = latest.map { digest([seen.run, $0.id, $0.status, String($0.updated)]) } ?? known?.work ?? run
+        watch.last = latest?.updated ?? known?.last
+        if let known, steady {
+            watch.moved = (work.filter(isStep) + news.filter { $0.kind == .direction }).map(when).reduce(watch.state == known.state ? known.moved : time, max)
+            watch.spoke = (news.filter { $0.kind == .talk }.map(when) + [known.spoke].compactMap { $0 }).max()
+        }
+        watch.since = quietTalk ? watch.moved : max(watch.moved, watch.spoke ?? 0)
 
         let signal: Diagnosis
         do {
             if let waits = seen.waits { throw waits }
             switch seen.phase {
             case .unstarted: signal = .notStarted
-            case .active: signal = repeated ? .repeated : open.isEmpty ? .silent : .command
+            case .active: signal = watch.loop != nil ? .repeated : open.isEmpty ? .silent : .command
             case .completed where seen.tasks.isEmpty: signal = .unclosed
             case .failed where seen.tasks.isEmpty: signal = .failed
             case .completed:
@@ -1108,19 +1168,18 @@ struct Steering {
             case .failed: throw Hold.otherWork
             }
         } catch {
+            (watch.since, watch.moved) = (time, time)
             watch.hold = (error as? Hold ?? .unclear).rawValue
-            return (watch, sure)
+            return watch
         }
-        switch signal {
-        case .command, .background: break
-        case .repeated: watch.subjects = [watch.work]
-        case .silent: watch.subjects = [digest([seen.run, "silent"])]
-        case .notStarted, .unclosed, .failed: watch.subjects = [digest([seen.run, signal.rawValue])]
+        watch.subjects = switch signal {
+        case .command, .background: open.sorted()
+        case .repeated: [digest([seen.run, "repeat", watch.loop ?? ""])]
+        case .silent: [digest([seen.run, "silent"])]
+        case .notStarted, .unclosed, .failed: [digest([seen.run, signal.rawValue])]
         }
-        watch.mark = digest([run, "\(seen.phase)", watch.work, watch.direction] + waiting.sorted())
-        if let same, same.mark == watch.mark { watch.since = same.since }
         if time - watch.since >= Limit.investigate { watch.signal = signal }
-        return (watch, sure)
+        return watch
     }
 
     /// Short passes cannot delay a message, so they are not kept.
@@ -1132,15 +1191,15 @@ struct Steering {
         passes = all
     }
 
-    /// The provider's own ID at the end of an item ID, which T3 can use for the background task as well.
-    private func call(_ id: String) -> String {
-        var tail = id
+    /// The provider's own ID at the end of an item ID, which T3 can use for the background task as well. Nil for a plain
+    /// number, because many items can end with the same one.
+    private func call(_ id: String) -> String? {
+        var plain = id
         for _ in 0..<8 {
-            let next = String(tail.split(separator: ":").last ?? ""), plain = next.removingPercentEncoding ?? next
-            if plain == tail || plain.isEmpty { break }
-            tail = plain
+            guard let next = plain.removingPercentEncoding, next != plain else { break }
+            plain = next
         }
-        return tail
+        return plain.split(separator: ":").last.flatMap { $0.allSatisfy(\.isNumber) ? nil : String($0) }
     }
 
     /// The usual time of the slowest open command that passed before. The middle of the last few, so that one odd pass does not count.
@@ -1149,7 +1208,7 @@ struct Steering {
     }
 
     /// The history keys of what the lead must still hear about this worker. Throws the reason when it is nothing for now.
-    private func stallKeys(_ worker: RemoteWorker, _ watch: RemoteWatch, _ state: inout State, _ time: Int) throws -> [String] {
+    private func stallKeys(_ worker: RemoteWorker, _ watch: RemoteWatch, _ state: State, _ time: Int) throws -> [String] {
         guard let signal = watch.signal, time - watch.since >= Limit.stalled else { throw Hold.early }
         for id in watch.subjects {
             guard let command = watch.commands[id], let times = command.name.flatMap({ state.passes?[$0]?.times.sorted() }) else { continue }
@@ -1157,7 +1216,7 @@ struct Steering {
         }
         if [.silent, .command].contains(signal), time - watch.since < Limit.sharedPause, let last = watch.last {
             let others = (state.remote ?? [:]).values.compactMap(\.watch).filter {
-                [.silent, .command].contains($0.signal) && $0.last.map { abs($0 - last) <= Limit.together } ?? false
+                [.silent, .command].contains($0.signal) && $0.last.map { abs($0 - last) <= Limit.together * 1000 } ?? false
             }
             if others.count >= 3 { throw Hold.sharedPause }
         }
@@ -1171,16 +1230,17 @@ struct Steering {
             }
             if told { throw Hold.told }
         }
-        // A run can fall silent again after new work.
-        if signal == .silent, let key = keys.first, let incident = state.incidents[key], incident.event != watch.work, time - incident.sent >= Limit.rearm {
-            state.incidents[key] = nil
-        }
         let due = keys.filter { key in
             guard let incident = state.incidents[key] else { return true }
-            return incident.notSent && incident.attempts < Limit.attempts && time - incident.sent >= Limit.cooldown
+            return isOver(incident, watch, time) || incident.notSent && incident.attempts < Limit.attempts && time - incident.sent >= Limit.cooldown
         }
         guard due.isEmpty else { return due }
         throw reason(keys.compactMap { state.incidents[$0]?.outcome })
+    }
+
+    /// A run can fall silent again after new work. The record of the earlier silence stays until the next message has its own.
+    private func isOver(_ incident: Incident, _ watch: RemoteWatch, _ time: Int) -> Bool {
+        watch.signal == .silent && incident.event != watch.work && time - incident.sent >= Limit.rearm
     }
 
     /// Why a worker that had its message has no other one now.
@@ -1193,14 +1253,14 @@ struct Steering {
     private func deliverStalls(_ remote: [RemoteWorker], _ t3: T3?, _ woken: Set<String>, _ start: Int, _ state: inout State) async {
         func hold(_ worker: RemoteWorker, _ reason: Hold?) { state.remote?[remoteKey(worker)]?.watch?.hold = reason?.rawValue }
         func ready(_ worker: RemoteWorker, _ watch: RemoteWatch, _ time: Int, taken: Int = 0) throws -> (keys: [String], run: String?, latest: String) {
-            let keys = try stallKeys(worker, watch, &state, time)
+            let keys = try stallKeys(worker, watch, state, time)
             guard !state.incidents.contains(where: { !isApproval($0.key) && $0.value.target == worker.lead && time - $0.value.sent < Limit.cooldown }) else {
                 throw Hold.cooldown
             }
             guard !woken.contains(worker.lead) else { throw Hold.notReady }
             guard room(in: state, .stall) - taken >= keys.count(where: { state.incidents[$0] == nil }) else { throw Hold.full }
             guard let t3 else { throw Hold.unreadable }
-            let target = try t3.snapshot { try t3.stallTarget(of: worker, at: time) }
+            let target = try t3.snapshot { try t3.stallTarget(of: worker, after: start - 5, at: time) }
             return (keys, target.run, target.latest)
         }
 
@@ -1212,6 +1272,9 @@ struct Steering {
         var due: [(worker: RemoteWorker, watch: RemoteWatch)] = []
         for (worker, watch) in quiet {
             do {
+                if let asked = watch.asked, let count = watch.unanswered, now() - asked < min(Limit.unanswered << min(count - 1, 4), Limit.longestWait) {
+                    throw Hold.unreadable
+                }
                 _ = try ready(worker, watch, now())
                 due.append((worker, watch))
             } catch { hold(worker, error as? Hold ?? .unreadable) }
@@ -1225,33 +1288,40 @@ struct Steering {
         var found: [RemoteWorker: RemoteWatch] = [:]
         for answer in await ask(due.map(\.worker), again: true, within: confirmTime) {
             guard let earlier = state.remote?[remoteKey(answer.worker)]?.watch else { continue }
-            guard let seen = answer.reading?.activity else { hold(answer.worker, .unreadable); continue }
-            let (watch, sure) = observe(seen, of: answer.worker, earlier, at: now(), gap: Limit.gap, resumed: state.resumed, &state.passes)
+            guard let seen = answer.reading?.activity else {
+                state.remote?[remoteKey(answer.worker)]?.watch?.unanswered = (earlier.unanswered ?? 0) + 1
+                hold(answer.worker, .unreadable)
+                continue
+            }
+            // The cause can be another one now, because this look goes further back. Only news takes the message away.
+            let time = now()
+            var watch = observe(seen, of: answer.worker, earlier, at: time, gap: Limit.gap, resumed: state.resumed, deep: true, &state.passes)
+            watch.unanswered = nil
             state.remote?[remoteKey(answer.worker)]?.watch = watch
             if watch.hold != nil { continue }
-            guard watch.mark == earlier.mark, watch.signal == earlier.signal else { hold(answer.worker, .activity); continue }
-            guard sure else { hold(answer.worker, .unclear); continue }
-            found[answer.worker] = watch
+            if time - watch.since < Limit.stalled { hold(answer.worker, .activity) } else { found[answer.worker] = watch }
         }
 
         for lead in Set(found.keys.map(\.lead)).sorted() {
             let time = now()
             var facts: [(id: String, diagnosis: Diagnosis, quiet: Int, commands: Int, usual: Int?)] = []
             var issues: [(key: String, stage: Stage, event: String, revision: String)] = [], told: [RemoteWorker] = [], run: String?, latest = ""
+            var fresh: Set<String> = []
             for (worker, watch) in found.filter({ $0.key.lead == lead }).sorted(by: { $0.key.task < $1.key.task }) {
                 guard let signal = watch.signal else { continue }
                 do {
                     guard (0...Limit.scanAge).contains(time - watch.checked) else { throw Hold.stale }
-                    let target = try ready(worker, watch, time, taken: issues.count)
+                    let target = try ready(worker, watch, time, taken: issues.count { state.incidents[$0.key] == nil })
                     guard told.isEmpty || (run, latest) == (target.run, target.latest) else { throw Hold.notReady }
                     (run, latest) = (target.run, target.latest)
                     issues += target.keys.map { ($0, .lead, watch.work, "") }
+                    fresh.formUnion(target.keys.filter { state.incidents[$0].map { isOver($0, watch, time) } ?? false })
                     facts.append((worker.task, signal, time - watch.since, watch.subjects.count, usual(watch, state.passes)))
                     told.append(worker)
                 } catch { hold(worker, error as? Hold ?? .unreadable) }
             }
             guard !told.isEmpty else { continue }
-            let sent = await transmit(stallMessage(facts), to: lead, run: run, after: run == nil ? Follow(run: latest, workers: true) : nil, issues, time, &state)
+            let sent = await transmit(stallMessage(facts), to: lead, run: run, after: run == nil ? Follow(run: latest, workers: true) : nil, issues, fresh: fresh, time, &state)
             for worker in told { hold(worker, sent ? reason(issues.compactMap { state.incidents[$0.key]?.outcome }) : .unreadable) }
         }
         try? save(state)
@@ -1303,13 +1373,15 @@ struct Steering {
         return (incident.reached || incident.notSent && incident.attempts < Limit.attempts) && time - incident.sent >= Limit.cooldown
     }
 
-    /// Records the message, sends it and records the outcome. Returns false when nothing was sent for lack of a record.
+    /// Records the message, sends it and records the outcome. Returns false when nothing was sent for lack of a record. The
+    /// `fresh` issues replace an older one with the same key, so their tries start again.
     private func transmit(_ text: String, to target: String, run: String?, after: Follow? = nil,
-                          _ issues: [(key: String, stage: Stage, event: String, revision: String)], _ time: Int, _ state: inout State) async -> Bool {
+                          _ issues: [(key: String, stage: Stage, event: String, revision: String)], fresh: Set<String> = [],
+                          _ time: Int, _ state: inout State) async -> Bool {
         let request = "lookout-\(UUID().uuidString.lowercased())"
         var reserved = state
         for (key, stage, event, revision) in issues {
-            let earlier = state.incidents[key].flatMap { $0.stage == stage && !$0.reached ? $0.attempts : nil } ?? 0
+            let earlier = state.incidents[key].flatMap { $0.stage == stage && !$0.reached && !fresh.contains(key) ? $0.attempts : nil } ?? 0
             reserved.incidents[key] = Incident(
                 stage: stage, target: target, outcome: "reserved", sent: time, since: time, seen: time,
                 event: event, revision: revision, attempts: earlier + 1, request: request)
@@ -1472,7 +1544,7 @@ struct LookoutSteer {
                     now: { Int(Date().timeIntervalSince1970) },
                     send: SteeringTransport.send,
                     look: { worker, again in
-                        await SteeringTransport.look(environment: worker.environment, thread: worker.thread, lead: worker.lead, runs: worker.runs, again: again)
+                        await SteeringTransport.look(environment: worker.environment, thread: worker.thread, lead: worker.lead, runs: worker.runs, known: worker.known, again: again)
                     }
                 ).deliver()
             default:

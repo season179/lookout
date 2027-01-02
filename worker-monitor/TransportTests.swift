@@ -507,7 +507,7 @@ struct TransportTests {
         // The approvals of a worker on a linked machine. `pages` answers each read in turn, and then its last page repeats.
         // `questions` does the same for the exact list of open questions.
         let noon = 1_798_701_420 // 2026-12-31T07:17:00Z
-        func look(_ pages: [[String: Any]], questions: [[String]] = [[]], runs: [String] = ["r1"], lead: String = "lead", home: String = "mac", again: Bool = false,
+        func look(_ pages: [[String: Any]], questions: [[String]] = [[]], runs: [String] = ["r1"], known: [String]? = nil, lead: String = "lead", home: String = "mac", again: Bool = false,
                   _ change: @escaping (String, Request) -> Reply?? = { _, _ in nil }) async -> (RemoteReading?, [String], [Request]) {
             final class Reads: @unchecked Sendable { var count = 0, lists = 0; let lock = NSLock() }
             let reads = Reads()
@@ -522,7 +522,7 @@ struct TransportTests {
                 return content(request, pages[min(index, pages.count - 1)])
             }
             defer { server.stop() }
-            let found = await MCPClient(origin: server.origin, token: "tok").look(environment: "wsl", thread: "t2", home: home, lead: lead, runs: runs, again: again)
+            let found = await MCPClient(origin: server.origin, token: "tok").look(environment: "wsl", thread: "t2", home: home, lead: lead, runs: runs, known: known ?? runs, again: again)
             return (found, server.requests.map(step), server.requests)
         }
         func approvals(_ pages: [[String: Any]], questions: [[String]] = [[]], runs: [String] = ["r1"], lead: String = "lead", home: String = "mac",
@@ -669,7 +669,7 @@ struct TransportTests {
         // The caller ran out of time. The read ends at once and still closes its session.
         let slow = fakeT3 { name, _ in name == "t3_thread_read" ? .some(Reply(headers: ["Content-Type": "text/event-stream"], hold: 5)) : nil }
         let began = Date()
-        let reading = Task { await MCPClient(origin: slow.origin, token: "tok").look(environment: "wsl", thread: "t2", home: "mac", lead: "lead", runs: ["r1"], again: false) }
+        let reading = Task { await MCPClient(origin: slow.origin, token: "tok").look(environment: "wsl", thread: "t2", home: "mac", lead: "lead", runs: ["r1"], known: ["r1"], again: false) }
         try await Task.sleep(for: .milliseconds(300))
         reading.cancel()
         let cut = await reading.value
@@ -677,7 +677,7 @@ struct TransportTests {
         slow.stop()
 
         // What the worker does, from the same first page. The command and its background task are as on 2 January 2027.
-        func activity(_ page: [String: Any], runs: [String] = ["r1"]) async -> RemoteActivity? { await look([page], runs: runs).0?.activity }
+        func activity(_ page: [String: Any], runs: [String] = ["r1"], known: [String]? = nil) async -> RemoteActivity? { await look([page], runs: runs, known: known).0?.activity }
         func show(_ found: RemoteActivity?) -> String { found.map { "\($0)" } ?? "nothing" }
         func page(_ items: [[String: Any]] = [], _ runs: [(String, String)] = [("r1", "running")], tasks: [[String: Any]] = [], earlier: Int? = nil,
                   with changes: [String: Any?] = [:]) -> [String: Any] {
@@ -690,7 +690,8 @@ struct TransportTests {
         let talk = item("m1", "assistant_message", "completed", at: 50), point = item("p1", "checkpoint", "completed", at: 50)
         let (incident, incidentSteps, incidentReads) = await look([page([stuck, talk, point], [("r1", "completed")], tasks: [waiting])])
         check("activity: the incident", incident?.activity == RemoteActivity(project: "p", run: "r1", phase: .completed, items: [
-            .init(id: long, run: "r1", kind: .command, status: "running", updated: noon + 26), .init(id: "m1", run: "r1", kind: .talk, status: "completed", updated: noon + 50),
+            .init(id: long, run: "r1", position: 1, kind: .command, status: "running", updated: (noon + 26) * 1000 + 60),
+            .init(id: "m1", run: "r1", position: 1, kind: .talk, status: "completed", updated: (noon + 50) * 1000 + 60),
         ], tasks: [.init(id: "call_7f", run: "r1", awaited: true)]), show(incident?.activity))
         check("activity: no extra request for it", incident?.approvals == [:] && incidentSteps == ["initialize", "notifications/initialized", "t3_thread_read", "DELETE"], incidentSteps)
         check("activity: one bounded page", incidentReads.filter { step($0) == "t3_thread_read" }.allSatisfy { arguments($0)["limit"] as? Int == 40 }, incidentSteps)
@@ -729,6 +730,19 @@ struct TransportTests {
             let found = await activity(page([], runs), runs: open)
             check("activity: \(label)", found?.run == run && found?.phase == phase && found?.waits == waits, show(found))
         }
+        // A follow-up without a run: `known` has the others. What the worker does must belong to one of those.
+        let mixed: [(label: String, runs: Turns, tasks: [[String: Any]], run: String, phase: RemoteActivity.Phase, waits: Hold?)] = [
+            ("the known run works", [("r1", "running")], [], "r1", .active, nil), ("the known run did not start", [("r1", "starting")], [], "r1", .unstarted, nil),
+            ("the known run waits for a command", [("r1", "completed")], [waiting], "r1", .completed, nil),
+            ("the known run ended, so the follow-up is next", [("r1", "completed")], [], "r1", .completed, .newerRun), ("the known run failed", [("r1", "failed")], [], "r1", .failed, .newerRun),
+            ("a later run, maybe of the follow-up", [("r2", "running"), ("r1", "completed")], [], "r2", .active, .unclear),
+            ("a queued run, maybe of the follow-up", [("r2", "queued"), ("r1", "completed")], [], "r2", .unstarted, .newerRun),
+            ("a queued run behind the known one", [("r2", "queued"), ("r1", "running")], [], "r1", .active, nil),
+        ]
+        for (label, runs, tasks, run, phase, waits) in mixed {
+            let found = await activity(page([], runs, tasks: tasks), runs: [], known: ["r1"])
+            check("activity: a follow-up without a run, \(label)", found?.run == run && found?.phase == phase && found?.waits == waits, show(found))
+        }
         let skipped = timed(page([], [("r1", "completed")]), latest: "r1", [("r2", "cancelled", nil, 9), ("r1", "completed", 1, 20)])
         let passed2 = await activity(skipped)
         check("activity: a withdrawn turn", passed2?.run == "r1" && passed2?.phase == .completed && passed2?.waits == nil, show(passed2))
@@ -743,6 +757,8 @@ struct TransportTests {
         var reasons: [(label: String, page: [String: Any], waits: Hold?)] = [
             ("nothing", page(), nil), ("archived", page(with: ["archived": true]), .closed), ("snoozed", page(with: ["snoozed": true]), .closed), ("settled", page(with: ["settled": true]), .closed),
             ("settled after the run", page([], [("r1", "completed")], with: ["settled": true]), nil),
+            ("settled after a failure", page([], [("r1", "failed")], with: ["settled": true]), nil),
+            ("settled with a queued run", page([], [("r1", "queued"), ("r0", "completed")], with: ["settled": true]), .closed),
             ("settled with a command", page([], [("r1", "completed")], tasks: [waiting], with: ["settled": true]), .closed),
             ("a request", page(with: ["pendingRequestCount": 1]), .request), ("a wait for a thread", page(with: ["blockedOnThreadWait": true]), .delegates),
             ("a background command", page(tasks: [waiting]), nil), ("a background subagent", page(tasks: [waiting, task("subagent")]), .delegates),
@@ -812,38 +828,46 @@ struct TransportTests {
             let (found, _, _) = await look([page([stuck], with: ["pendingBackgroundTasks": wrong])])
             check("activity: a damaged list \(wrong)", found?.activity == nil && found?.approvals == [:], show(found?.activity))
         }
-        for name in ["itemId", "type", "status", "visibility", "sourceThreadId", "updatedAt"] {
+        for name in ["itemId", "position", "type", "status", "visibility", "sourceThreadId", "updatedAt"] {
             let (found, _, _) = await look([page([item("c1", "command_execution", "running", [name: nil])])])
             check("activity: an item without \(name)", found?.activity == nil && found?.approvals == [:], show(found?.activity))
         }
         let unnamed = await activity(page(tasks: [["kind": "command", "taskId": "b1"]], with: ["projectId": nil]))
         check("activity: a task without a run, no project", unnamed?.tasks == [.init(id: "b1", run: nil, awaited: false)] && unnamed?.project == "", show(unnamed))
 
-        // The second look: no approvals, and up to three pages that agree.
+        // The second look: no approvals, and up to three pages. Then the newest page again, because only that one shows what
+        // happened meanwhile.
         func more(_ pages: [[String: Any]]) async -> (RemoteActivity?, [String], [Request]) {
             let (found, steps, requests) = await look(pages, again: true)
             check("second look: no approvals", found?.approvals == nil && !steps.contains("t3_pending_request"), steps)
             return (found?.activity, steps, requests)
         }
-        let newer2 = item("f1", "file_change", "completed", at: 40)
         for depth in 1...4 {
-            let pages = (1..<depth).map { page([item("f\($0)", "file_change", "completed", at: 50 - $0)], earlier: 900 - $0) } + [page([stuck])]
-            let (found, steps, sent) = await more(pages)
+            let pages = (1..<depth).map { page([item("f\($0)", "file_change", "completed", at: 50 - $0, ["position": 900 - $0])], earlier: 900 - $0) } + [page([stuck])]
+            let read = min(depth, 3), (found, steps, sent) = await more(Array(pages.prefix(read)) + [pages[0]])
             let ids = [long] + (1..<depth).reversed().map { "f\($0)" }, reads = sent.filter { step($0) == "t3_thread_read" }.map(arguments)
             check("second look: \(depth) pages", found?.complete == (depth <= 3) && found?.items.map(\.id) == (depth <= 3 ? ids : Array(ids.dropFirst())), show(found))
-            check("second look: positions \(depth)", reads.map { $0["beforePosition"] as? Int } == [nil] + (1..<min(depth, 3)).map { 900 - $0 } && reads.allSatisfy { $0["limit"] as? Int == 100 }, steps)
+            check("second look: positions \(depth)", reads.map { $0["beforePosition"] as? Int } == [nil] + (1..<read).map { 900 - $0 } + (depth > 1 ? [nil] : []) && reads.allSatisfy { $0["limit"] as? Int == 100 }, steps)
         }
-        let (moved, _, _) = await more([page([newer2], earlier: 9), page([stuck], [("r1", "completed")])])
-        check("second look: the run ended between pages", moved == nil, show(moved))
-        let (cleared, _, _) = await more([page([newer2], tasks: [waiting], earlier: 9), page([stuck])])
-        check("second look: the background command ended between pages", cleared == nil, show(cleared))
-        let (asked2, _, _) = await more([page([newer2], earlier: 9), page([stuck], with: ["pendingRequestCount": 1])])
+        let edited = item("f1", "file_change", "completed", at: 40, ["position": 9]), newest = page([edited], earlier: 9)
+        let done = item(long, "command_execution", "completed", at: 45, ["commandInput": "CANARY command that T3 cut sho"])
+        let (moved, _, _) = await more([newest, page([stuck]), page([edited], [("r1", "completed")], earlier: 9)])
+        check("second look: the run ended between pages", moved?.phase == .completed && moved?.items.count == 2, show(moved))
+        let (cleared, _, _) = await more([page([edited], tasks: [waiting], earlier: 9), page([stuck]), newest])
+        check("second look: the background command ended between pages", cleared?.tasks.isEmpty == true, show(cleared))
+        let (asked2, _, _) = await more([newest, page([stuck]), page([edited], earlier: 9, with: ["pendingRequestCount": 1])])
         check("second look: a request came between pages", asked2?.waits == .request, show(asked2))
+        let (added, _, _) = await more([newest, page([stuck]), page([edited, item("f2", "file_change", "completed", at: 50, ["position": 10])], earlier: 9)])
+        check("second look: a step came between pages", added?.items.map(\.id) == [long, "f1", "f2"], show(added))
+        let (twice, _, _) = await more([newest, page([stuck]), page([done, edited], earlier: 1)])
+        check("second look: two pages with the same item", twice?.items.map(\.id) == [long, "f1"] && twice?.items.first?.status == "completed", show(twice))
+        let (other2, _, _) = await more([newest, page([stuck]), page([edited], earlier: 9, with: ["delegatedFrom": NSNull()])])
+        check("second look: another lead between pages", other2 == nil, show(other2))
 
         // The whole path on 2 January 2027: T3's answers as they were, the real reads, the real policy and the real send. The
         // worker's command hung at 07:38:26, and its turn ended at 07:38:50 to wait for it. The lead resumed by itself at 07:44:41.
         func moment(_ time: String) -> Int { Int(try! Date("2027-01-02T\(time)Z", strategy: .iso8601).timeIntervalSince1970) }
-        func replay(_ reply: @escaping (Request) -> Reply?) async throws -> (sends: [(at: Int, arguments: [String: Any])], reads: [String: Int], scans: Int, history: String) {
+        func replay(from first: String = "07:37:05", older: Int = 0, followUp: Bool = false, _ reply: @escaping (Request) -> Reply?) async throws -> (sends: [(at: Int, arguments: [String: Any])], reads: [String: Int], scans: Int, history: String) {
             final class Clock: @unchecked Sendable { var now = 0, sends: [(at: Int, arguments: [String: Any])] = [], reads: [String: Int] = [:]; let lock = NSLock() }
             let folder = FileManager.default.temporaryDirectory.appending(path: "transport-\(UUID().uuidString)"), clock = Clock()
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -860,12 +884,30 @@ struct TransportTests {
                 INSERT INTO orchestration_v2_projection_subagents VALUES('t1',NULL,'node:task:0a1b2c3d','app_owned','running','2027-01-02T07:29:00.000Z','2027-01-02T07:29:00.000Z',
                   '{"status":"running","result":null,"remoteChild":{"environmentId":"wsl","threadId":"t2","runId":"r1","title":"CANARY"}}');
                 """)
+            if followUp {
+                sql("""
+                    INSERT INTO orchestration_v2_projection_subagents VALUES('t1',NULL,'node:task:4e5f6a7b','app_owned','pending',NULL,'2027-01-02T07:38:40.000Z',
+                      '{"status":"pending","result":null,"remoteChild":{"environmentId":"wsl","threadId":"t2","runId":null,"title":"CANARY"}}');
+                    """)
+            }
             func stamp(_ time: String) -> [String: Any?] { ["updatedAt": "2027-01-02T\(time)Z"] }
             let edit = item("f65", "file_change", "completed", at: 0, stamp("07:38:20.100"))
             let hung = item("node%3At2%3Atool%3Acall_7f", "command_execution", "running", at: 0, stamp("07:38:26.621").merging(["commandInput": "CANARY long comm"]) { $1 })
             let failed = item("node%3At2%3Atool%3Acall_7f", "command_execution", "failed", at: 0, stamp("07:50:32.000").merging(["commandInput": "CANARY long comm"]) { $1 })
             let says = item("m67", "assistant_message", "completed", at: 0, stamp("07:38:49.000")), saved = item("p68", "checkpoint", "completed", at: 0, stamp("07:38:50.400"))
             let owner: [String: Any?] = ["delegatedFrom": ["environmentId": "mac", "threadId": "t1", "title": "CANARY"]]
+            // The task and the steps before them, oldest first.
+            let start = (0..<older).map { item("s\($0)", $0 == 0 ? "user_message" : "file_change", "completed", at: 0, stamp("07:3\($0 / 20):\(10 + $0 % 20 * 2).000")) }
+            /// One page as T3 cuts it: the newest items before a position, up to the limit, and where the next older page starts.
+            /// T3 also ends a page after about 30,000 bytes. That is after 50 items here.
+            func cut(_ whole: [String: Any], _ arguments: [String: Any]) -> [String: Any] {
+                var all = start + (whole["items"] as! [[String: Any]]), page = whole
+                for index in all.indices { all[index]["position"] = index }
+                let earlier = all.prefix(arguments["beforePosition"] as? Int ?? all.count), shown = earlier.suffix(min(arguments["limit"] as! Int, 50))
+                page["items"] = Array(shown)
+                if shown.count < earlier.count { page["earlierPosition"] = shown.startIndex }
+                return page
+            }
             func worker(_ now: Int) -> [String: Any] {
                 if now < moment("07:38:26") { return page([edit], with: owner) }
                 if now < moment("07:38:50") { return page([edit, hung], with: owner) }
@@ -879,7 +921,7 @@ struct TransportTests {
                     if name == "t3_thread_send" { clock.sends.append((clock.now, arguments)); return .some(reply(request)) }
                     guard name == "t3_thread_read" else { return nil }
                     clock.reads[arguments["threadId"] as? String ?? "", default: 0] += 1
-                    if arguments["environmentId"] as? String == "wsl" { return content(request, worker(clock.now)) }
+                    if arguments["environmentId"] as? String == "wsl" { return content(request, cut(worker(clock.now), arguments)) }
                     let busy = clock.now >= moment("07:44:41"), turns = [("r47", "completed"), ("r46", "completed")]
                     return content(request, threadPage(idle: !busy, runs: busy ? [("r48", "running")] + turns : turns,
                                                        busy ? ["latestRunId": "r48", "activeRunId": "r48"] : ["latestRunId": "r47"]))
@@ -887,7 +929,7 @@ struct TransportTests {
             }
             defer { server.stop() }
             var scans = 0, resumed = false
-            for now in stride(from: moment("07:37:05"), to: moment("07:53:00"), by: 15) {
+            for now in stride(from: moment(first), to: moment("07:53:00"), by: 15) {
                 clock.lock.withLock { clock.now = now }
                 if !resumed, now >= moment("07:44:41") {
                     resumed = true
@@ -897,7 +939,7 @@ struct TransportTests {
                 try await Steering(folder: folder, database: database, now: { now }, send: { thread, run, after, message, id in
                     await MCPClient(origin: server.origin, token: "tok").deliver(thread: thread, run: run, after: after, message: message, requestID: id)
                 }, look: { worker, again in
-                    await MCPClient(origin: server.origin, token: "tok").look(environment: worker.environment, thread: worker.thread, home: "mac", lead: worker.lead, runs: worker.runs, again: again)
+                    await MCPClient(origin: server.origin, token: "tok").look(environment: worker.environment, thread: worker.thread, home: "mac", lead: worker.lead, runs: worker.runs, known: worker.known, again: again)
                 }).deliver()
                 scans += 1
             }
@@ -910,6 +952,16 @@ struct TransportTests {
         check("incident: the message", told.contains("- Worker 0a1b2c3d on a linked machine: turn ended to wait for a command in the background") && !told.contains("CANARY"), told)
         check("incident: one read for each scan, and one more before the wake", wake2.reads == ["t2": wake2.scans + 1, "t1": 1], wake2.reads)
         check("incident: nothing private in the history", wake2.history.contains("notified") && !wake2.history.contains("CANARY") && !wake2.history.contains("call_7f"), wake2.history)
+        // The same with the 68 items that the thread had. The task is the first one, so only the second look finds it.
+        for first in ["07:37:05", "07:38:00", "07:38:55"] {
+            let paged = try await replay(from: first, older: 65) { content($0, receipt("started", run: "r48")) }
+            let at = paged.sends.first?.at ?? 0
+            check("incident with 68 items, first look at \(first): one wake", paged.sends.count == 1 && (moment("07:43:50")...moment("07:44:10")).contains(at), paged.sends)
+            check("incident with 68 items: one second look with two pages", paged.reads == ["t2": paged.scans + 3, "t1": 1], paged.reads)
+        }
+        // A follow-up waited meanwhile, and T3 had no run for it yet.
+        let queued2 = try await replay(older: 65, followUp: true) { content($0, receipt("started", run: "r48")) }
+        check("incident with a follow-up that waits: one wake", queued2.sends.count == 1 && (moment("07:43:50")...moment("07:44:10")).contains(queued2.sends.first?.at ?? 0), queued2.sends)
         // Lookout's login has less access than the lead. The history says so, and holds nothing of T3's text.
         let refusal = try await replay(failure("runtime_mode_escalation_denied", denial))
         check("incident: access denied, three tries", refusal.sends.count == 3 && zip(refusal.sends.dropFirst(), refusal.sends).allSatisfy { $0.at - $1.at == 120 }, refusal.sends.map(\.at))
