@@ -92,3 +92,27 @@ test('the plan is the only source of commands', (t) => {
   appendFileSync(box.at('plan.json'), 'x');
   assert.match(box.cli('select').err, /damaged/);
 });
+
+test('a final check must use the same folder of faults, wherever the repository is', (t) => {
+  const box = make(t);
+  const check = (id, [cwd, folder], ...only) => ({ ...PLAN.checks.find((item) => item.id === id), cwd, argv: ['oracle-gaps', '--package', '.', '--mutants', folder, ...only, '--out', '{report}'] });
+  const select = (focused, final) => {
+    box.savePlan({ ...PLAN, checks: [check('faults', focused, '--only', 'authored:x'), check('all-faults', final)] });
+    return box.cli('select');
+  };
+  const root = undefined;
+  for (const [focused, final] of [
+    [[root, '../faults'], [root, '../../faults']], [[root, '../faults'], [root, '/faults']], [[root, '../repository/faults'], [root, 'faults']],
+    [['src', '../../../faults'], ['src', '../../faults']], [['src', '../../faults'], [root, '../../faults']], [[root, 'repository/faults'], [root, '/repository/faults']], [[root, '..'], [root, '/']],
+  ]) {
+    for (const [one, two] of [[focused, final], [final, focused]]) {
+      const result = select(one, two);
+      assert.equal(result.code, 2, JSON.stringify([one, two]));
+      assert.match(result.err, /uses the same folder/);
+    }
+  }
+  for (const [focused, final] of [
+    [['src', '../../faults'], [root, '../faults']], [['src/deep/', '../../../faults/'], ['oracles', './../../faults']], [['src', '..'], [root, './']], [['src', '../src/./faults//'], ['./src', 'faults']],
+    [['src', '/shared/x/../faults/'], [root, '/shared/faults']],
+  ]) assert.equal(select(focused, final).code, 0, JSON.stringify([focused, final]));
+});

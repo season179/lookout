@@ -50,3 +50,12 @@ test('the search gives exact rows for any name, text and setting', (t) => {
   }
   assert.deepEqual(search(openRepo(box.repo), 'nothing-has-this', head), []);
 });
+
+test('a search row ends only at a line feed', (t) => {
+  const box = make(t);
+  const ends = { windows: 'widget;\r', 'old mac': 'a\rwidget\rb', 'line separator': 'a\u2028widget\u2028b', 'paragraph separator': 'a\u2029widget\u2029b', 'zero byte': 'a\0widget\0b', 'next line': 'a\u0085widget' };
+  const head = box.commit(Object.fromEntries(Object.entries(ends).map(([name, text]) => [`docs/${name}\nx.txt`, `first\r\n${text}\nlast`])));
+  const expected = Object.entries(ends).map(([name, text]) => ({ path: `docs/${name}\nx.txt`, line: 2, text }));
+  const byPath = (a, b) => (a.path < b.path ? -1 : 1);
+  assert.deepEqual(search(openRepo(box.repo), 'widget', head).sort(byPath), expected.sort(byPath));
+});

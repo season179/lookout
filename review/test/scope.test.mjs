@@ -108,3 +108,12 @@ test('a fault check with unclear inputs cannot hide the faults that it skipped',
     else assert.doesNotMatch(data.evidence.join(), /Check faults/, 'a check with unclear inputs is no proof');
   }
 });
+
+test('a caller with Windows lines counts like any other', (t) => {
+  const windows = PAGE.replaceAll('\n', '\r\n');
+  const known = second(t, { files: { 'src/page.js': windows }, repair: label });
+  assert.deepEqual([known.scope, known.callers], ['delta', ['src/page.js']], known.reasons);
+  const other = second(t, { files: { 'src/other.js': windows }, repair: label });
+  assert.equal(other.scope, 'full');
+  assert.match(other.reasons, /src\/label\.js is used outside its area, for example in src\/other\.js/);
+});

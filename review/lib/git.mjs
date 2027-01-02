@@ -166,8 +166,8 @@ export function blobsOf(run, ids) {
  */
 export function search(repo, word, at) {
   const out = git(repo.top, ['grep', '--text', '--no-color', '--no-column', '-n', '-z', '-i', '--full-name', '-F', '-e', word, at, '--', '.'], { codes: [0, 1] });
-  // The name comes first and can hold a line break.
-  const row = /([^\0]+)\0([^\0]*)\0(.*)(?:\n|$)/gy;
+  // The name comes first and can hold a line break. The text ends only at a line feed, and can hold any other character.
+  const row = /([^\0]+)\0([^\0]*)\0([^\n]*)(?:\n|$)/gy;
   const rows = [];
   for (let end = 0; end < out.length; end = row.lastIndex) {
     const [, name, line, text] = row.exec(out) ?? [];

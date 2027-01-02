@@ -75,7 +75,11 @@ export function validatePlan(plan) {
     return { ...check, timeoutMinutes, gaps, suite: check.report ? (check.suite ?? check.id) : undefined };
   });
   if (!checks.some((check) => check.stage === 'final')) refuse('The plan needs at least one final check.');
-  const mutantsOf = ({ cwd, gaps }) => gaps?.options.mutants && posix.resolve('/repository', cwd ?? '.', gaps.options.mutants);
+  // Relative to the repository, with every leading "..", because the place of the repository is not part of the plan.
+  const mutantsOf = ({ cwd, gaps }) => {
+    const folder = gaps?.options.mutants;
+    return folder && (posix.isAbsolute(folder) ? posix.resolve(folder) : posix.join(cwd ?? '.', folder).replace(/\/$/, ''));
+  };
   for (const check of checks.filter((item) => item.targeted)) {
     const { id, suite } = check;
     const finals = checks.filter((item) => item.stage === 'final' && item.suite === suite);
@@ -141,7 +145,7 @@ export function inputResolver(plan, snapshot) {
       } catch {
         continue;
       }
-      if (value?.name && manifests[index].includes('/')) names.own.set(value.name, posix.dirname(manifests[index]));
+      if (value?.name && typeof value.name === 'string' && manifests[index].includes('/')) names.own.set(value.name, posix.dirname(manifests[index]));
       for (const field of ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'])
         for (const [name, version] of Object.entries(value?.[field] ?? {})) if (!/^(workspace|file|link|portal):/.test(version)) names.installed.add(name);
     }

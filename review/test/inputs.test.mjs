@@ -117,3 +117,15 @@ test('a pass is not reused after a change to a file that it loads in an unusual 
   box.write('src/other.js', 'export const o = 2;\n');
   assert.deepEqual(run(), all('reused', 'ran', 'ran'), 'an unclear import makes every file an input');
 });
+
+test('a package.json with a name that is not text names no package', (t) => {
+  const names = [1, true, null, ['@work/ui'], { a: 1 }, ''];
+  const box = sandbox(t, {
+    files: { 'src/a.js': "import './b.js';\n", 'src/b.js': 'export const b = 1;\n', ...Object.fromEntries(names.map((name, index) => [`fixtures/${index}/package.json`, JSON.stringify({ name })])) },
+    plan: { schema: 1, checks: [{ id: 'a', stage: 'focused', argv: ['check', 'a'], inputs: ['src/a.js'], environment }, { id: 'full', stage: 'final', argv: ['check', 'full'], environment }] },
+  });
+  box.write('src/b.js', 'export const b = 2;\n');
+  const { code, err, data } = box.cli('select');
+  assert.equal(code, 0, err);
+  assert.deepEqual(data.checks.map((item) => item.id), ['a']);
+});
