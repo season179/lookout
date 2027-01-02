@@ -356,6 +356,7 @@ struct SteeringTests {
             group.addTask { await stallClockAfterMessage() }
             group.addTask { await stallLeads() }
             group.addTask { await stallsBesideApprovals() }
+            group.addTask { await stallTaskList() }
             for seed in seeds { group.addTask { await stallSplits(seed) } }
             for seed in seeds { group.addTask { await stallSequence(seed) } }
         }
@@ -3325,6 +3326,208 @@ extension SteeringTests {
             expect(w.mac.screen.isEmpty, "\(answer), cleared: \(w.mac.screen)")
             for _ in 1...1100 { w.clock += 90; await w.scan([]) }
             expect(w.saved.incidents.keys.map { $0.hasSuffix("|stall") } == [true] && w.sent.count == tries * 2, "\(answer), a day later: \(w.saved.incidents.keys) \(w.sent.count)")
+        }
+    }
+
+    /// T3's list names a background command also when the worker does not wait for it. It is open until the list drops it, on
+    /// the page or behind it, and then the silence starts again.
+    static func stallTaskList() async {
+        typealias Task = RemoteActivity.Task
+        func list(_ r: Remote, _ id: String = "c1", run: String? = "r1", awaited: Bool = false) { r.tasks = [Task(id: id, run: run, awaited: awaited)]; r.show() }
+        func clear(_ r: Remote) { r.tasks = []; r.show() }
+        func turn(_ w: World, _ r: Remote, ago: Int = 0) { w.assign("x1", run: "r2", task: "task-r2"); r.turn("r2"); r.step("u-r2", .direction, ago: ago) }
+        func hide(_ w: World, _ r: Remote, _ kind: RemoteActivity.Kind, _ count: Int) async {
+            for n in 1...count { r.step("n\(n)", kind); if n % 40 == 0 { await w.pass(15) { [] } } }
+        }
+        func world() -> (World, Remote) {
+            let w = World(), r = Remote(w)
+            (r.first, r.second) = (40, 100)
+            return (w, r)
+        }
+        /// The list drops the command. The lead hears about the silence once, five minutes after that.
+        func ends(_ w: World, _ r: Remote, _ note: String, item: Bool = false) async {
+            let count = w.stalls.count, now = r.run
+            if item { r.run = "r1"; r.step("c1", .command); r.run = now }
+            clear(r)
+            let start = w.clock + 15
+            await w.pass(1500) { [] }
+            let after = Array(w.stalls(since: start).dropFirst(count))
+            expect(after == [300] && w.text(count).contains("run active, no new step"), "\(note), after its end: \(after) \(r.watch!)")
+        }
+
+        // A command of the earlier run. The worker waits for it at first, or never. The next run starts, its items hide the
+        // command from the page or from every look, and T3 says before or after that that nobody waits.
+        for told in [true, false] {
+            for (kind, count) in [(.talk, 200), (.work, 200), (.direction, 200), (.talk, 60), (.work, 60), (.talk, 3)] as [(RemoteActivity.Kind, Int)] {
+                for change in ["always", "on the page", "behind it"] where told ? change != "always" : true {
+                    let (w, r) = world(), note = "told \(told), \(count) \(kind), not awaited \(change)"
+                    r.step("c1", .command, "running"); r.end(waiting: "c1")
+                    if change == "always" { list(r) }
+                    await w.scan([])
+                    if told { await w.pass(300) { [] } }
+                    turn(w, r)
+                    if change == "on the page" { list(r); await w.pass(15) { [] } }
+                    await hide(w, r, kind, count)
+                    if change == "behind it" { await w.pass(15) { [] }; list(r) }
+                    await w.pass(told ? 900 : 180) { [] }
+                    expect(w.stalls.count == (told ? 1 : 0), "\(note), while T3 lists it: \(w.sent.map(\.time)) \(r.watch!)")
+                    await ends(w, r, note, item: count < 100)
+                }
+            }
+        }
+
+        // A command of the same run. Its end is new work, so the silence after it is a new case.
+        for told in [true, false] {
+            for (kind, count) in [(.talk, 200), (.work, 200), (.talk, 60)] as [(RemoteActivity.Kind, Int)] where !told || kind == .talk {
+                for change in ["always", "on the page", "behind it"] {
+                    let (w, r) = world(), note = "the same run, told \(told), \(count) \(kind), not awaited \(change)"
+                    r.step("c1", .command, "running"); list(r, awaited: change != "always")
+                    await w.scan([])
+                    if told { await w.pass(300) { [] } }
+                    if change == "on the page" { list(r); await w.pass(15) { [] } }
+                    await hide(w, r, kind, count)
+                    if change == "behind it" { list(r) }
+                    await w.pass(told ? 900 : 180) { [] }
+                    expect(w.stalls.count == (told ? 1 : 0), "\(note), while T3 lists it: \(w.sent.map(\.time)) \(r.watch!)")
+                    await ends(w, r, note, item: count < 100)
+                }
+            }
+        }
+
+        // Only the list shows the command, because its ID is another one than that of its item.
+        do {
+            let (w, r) = world()
+            r.end(waiting: "b1")
+            await w.scan([])
+            await w.pass(300) { [] }
+            turn(w, r); list(r, "b1")
+            await w.pass(1800) { [] }
+            expect(w.stalls.count == 1, "the next run does not wait for a reported task: \(w.sent.map(\.time)) \(r.watch!)")
+            await ends(w, r, "a reported task")
+        }
+        for next in [true, false] {
+            let (w, r) = world()
+            list(r, "b1")
+            if next { turn(w, r) }
+            await w.scan([])
+            await w.pass(285) { [] }
+            expect(w.sent.isEmpty, "a task alone, next run \(next): \(w.sent.map(\.time))")
+            await ends(w, r, "a task alone, next run \(next)")
+        }
+        // Nobody waits for that one, or not any more, so it explains no silence, and what the worker says still counts.
+        for first in [false, true] {
+            let (w, r) = world()
+            list(r, "b1", awaited: first)
+            await w.scan([])
+            list(r, "b1")
+            for n in 1...5 { await w.pass(240) { [] }; r.step("m\(n)", .talk) }
+            expect(w.sent.isEmpty, "a worker that talks beside a task, awaited first \(first): \(w.sent.map(\.time))")
+            let start = w.clock + 15
+            await w.pass(900) { [] }
+            expect(w.stalls(since: start) == [300] && w.text().contains("run active, no new step"), "silence beside a task, awaited first \(first): \(w.stalls(since: start)) \(w.text())")
+        }
+        // A run that ended with such a command still says nothing, wherever its item is.
+        for count in [0, 60, 200] {
+            let (w, r) = world()
+            r.step("c1", .command, "running"); list(r)
+            await w.scan([])
+            if count > 0 { await hide(w, r, .work, count) }
+            r.end(); list(r)
+            await w.pass(1200) { [] }
+            expect(w.sent.isEmpty && r.watch?.signal == nil && r.watch?.hold == Hold.otherWork.rawValue, "a run that ended, \(count) items: \(w.sent.map(\.time)) \(r.watch!)")
+        }
+
+        // No look reached a reported command any more. Then the list names it, so it is open after all.
+        do {
+            let (w, r) = world()
+            r.step("c1", .command, "running")
+            await w.scan([])
+            await w.pass(300) { [] }
+            await hide(w, r, .work, 200)
+            await w.pass(900) { [] }
+            let count = w.stalls.count
+            expect(count == 2 && r.watch?.commands.values.contains { $0.lost == true } == true, "a lost command: \(w.sent.map(\.time)) \(r.watch!)")
+            list(r)
+            await w.pass(30) { [] }
+            turn(w, r)
+            await w.pass(1800) { [] }
+            expect(w.stalls.count == count, "the list names a lost command: \(w.sent.map(\.time)) \(r.watch!)")
+            await ends(w, r, "a lost command")
+        }
+        // The list dropped the command while the page still showed it as open. Once no look shows it, it has ended.
+        do {
+            let (w, r) = world()
+            r.step("c1", .command, "running"); r.end(waiting: "c1")
+            await w.scan([])
+            await w.pass(300) { [] }
+            turn(w, r); clear(r)
+            await w.pass(900) { [] }
+            expect(w.stalls.count == 1, "the page still shows it: \(w.sent.map(\.time)) \(r.watch!)")
+            await hide(w, r, .talk, 200)
+            await w.pass(1500) { [] }
+            expect(w.stalls.count == 2, "then no look shows it: \(w.sent.map(\.time)) \(r.watch!)")
+        }
+        // The same ID in another run is another command, and so is one without a run.
+        for run in ["r0", nil] {
+            let (w, r) = world(), note = "the same ID, run \(run ?? "unknown")"
+            r.step("c1", .command, "running"); r.end(waiting: "c1")
+            await w.scan([])
+            await w.pass(300) { [] }
+            turn(w, r); list(r)
+            await hide(w, r, .talk, 200)
+            await w.pass(300) { [] }
+            expect(w.stalls.count == 1, "\(note), before: \(w.sent.map(\.time))")
+            list(r, run: run)
+            let start = w.clock + 15
+            await w.pass(1200) { [] }
+            expect(Array(w.stalls(since: start).dropFirst()) == [300], "\(note): \(w.stalls(since: start)) \(r.watch!)")
+        }
+        // The item ended, and the list is late. The item is right.
+        do {
+            let (w, r) = world()
+            r.step("c1", .command, "running"); r.end(waiting: "c1")
+            await w.scan([])
+            await w.pass(300) { [] }
+            turn(w, r); list(r)
+            await w.pass(600) { [] }
+            r.run = "r1"; r.step("c1", .command); r.run = "r2"; r.show()
+            let start = w.clock + 15
+            await w.pass(1200) { [] }
+            expect(Array(w.stalls(since: start).dropFirst()) == [300], "a late list: \(w.stalls(since: start)) \(r.watch!)")
+        }
+
+        // Lookout starts when newer items already hide the command, so it knows only the name in the list. The second look finds
+        // the item. That is the same command and no progress, but its later output is.
+        for awaited in [true, false] {
+            for prints in [false, true] {
+                let (w, r) = world(), note = "awaited \(awaited), prints \(prints)"
+                r.step("c1", .command, "running", ago: 900); turn(w, r, ago: 90); list(r, awaited: awaited)
+                for n in 1...45 { r.step("n\(n)", .work, ago: 60) }
+                let start = w.clock
+                await w.scan([])
+                await w.pass(195) { [] }
+                if prints { r.run = "r1"; r.step("c1", .command, "running"); r.run = "r2"; r.show() }
+                await w.pass(1500) { [] }
+                let sent = w.stalls(since: start)
+                expect(sent.count == 1 && (prints ? 495...615 : 300...300).contains(sent[0]), "the item of a listed command, \(note): \(sent) \(r.watch!)")
+            }
+        }
+        // The lead heard about the name in the list. A look that reaches further then finds the item, which is no new case.
+        for next in [true, false] {
+            for page in [true, false] {
+                let (w, r) = world(), note = "next run \(next), on the page \(page)"
+                r.step("c1", .command, "running", ago: 900)
+                for n in 1...200 { r.step("n\(n)", .work, ago: 60) }
+                if next { r.end(waiting: "c1") } else { list(r, awaited: true) }
+                await w.scan([])
+                await w.pass(300) { [] }
+                expect(w.stalls.count == 1, "a name in the list, \(note): \(w.sent.map(\.time)) \(r.watch!)")
+                if next { turn(w, r) } else { r.step("f1", .work) }
+                (r.first, r.second) = (page ? nil : 40, nil); r.show()
+                await w.pass(1800) { [] }
+                expect(w.stalls.count == 1, "then its item, \(note): \(w.sent.map(\.time)) \(r.watch!)")
+                await ends(w, r, "then its end, \(note)", item: true)
+            }
         }
     }
 
