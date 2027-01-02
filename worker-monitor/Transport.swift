@@ -387,10 +387,11 @@ final class MCPClient {
 
     // MARK: Activity on a linked machine
 
-    /// Up to three pages back, so that an open command or wait further back is not missed. What happens meanwhile is only on
-    /// the newest page, so that one is read again at the end. T3 numbers the items by their place in the thread, and ends a
-    /// page after a number of bytes, so both can move between two reads. Only an item that two pages show at the same place
-    /// proves that nothing between them is missing. Without one, nothing is known.
+    /// Up to three pages back, also into earlier runs, so that an open command or wait further back is not missed. What happens
+    /// meanwhile is only on the newest page, so that one is read again at the end. T3 numbers the items by their place in the
+    /// thread, and ends a page after a number of bytes, so both can move between two reads. Two pages therefore have to show one
+    /// item at the same place. Otherwise something between them can be missing, and nothing is known. This is no proof: items
+    /// that come and go between the reads can cancel each other out.
     private func deepLook(_ worker: Worker) async throws -> RemoteActivity {
         struct Place: Equatable { let id: String, position: Int }
         func items(_ page: [String: Any]) throws -> [(place: Place, item: [String: Any])] {
@@ -459,15 +460,13 @@ final class MCPClient {
 
         guard let raw = page["items"] as? [[String: Any]] else { throw Failure.invalidReply }
         var items: [RemoteActivity.Item] = [], range: (first: Int, last: Int)?, signIn = false, others = false
-        var complete = page["earlierPosition"] as? Int == nil
+        let complete = page["earlierPosition"] as? Int == nil
         for item in raw {
             guard let id = item["itemId"] as? String, let position = item["position"] as? Int, let type = item["type"] as? String,
                   let status = item["status"] as? String, let visibility = item["visibility"] as? String, let source = item["sourceThreadId"] as? String,
                   let updated = (item["updatedAt"] as? String).flatMap(time) else { throw Failure.invalidReply }
             range = (range?.first ?? position, position)
             let owner = item["runId"] as? String ?? ""
-            // The run began on this page if an item of an earlier run comes first.
-            if items.isEmpty, !owner.isEmpty, owner != run, history.dropFirst(current + 1).contains(where: { $0.id == owner }) { complete = true }
             // A thread also shows what it inherited from another one.
             guard visibility == "local", source == worker.thread else { continue }
             let text = item["text"] as? String ?? "", whole = item["textTruncated"] as? Bool == false

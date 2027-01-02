@@ -288,6 +288,8 @@ struct RemoteWatch: Codable {
     var state = ""
     /// The newest work. It stays the same when the turn ends or someone writes to the worker.
     var work = ""
+    /// The newest step of any run that a look showed. It stays the same when the step gets a later time.
+    var step: String?
     /// The position of the thread's last item. T3 numbers all items without gaps, so a page that starts later skipped some.
     var top = -1
     /// Items were skipped, and no deeper look has shown them yet.
@@ -335,6 +337,8 @@ struct RemoteCommand: Codable {
     /// of background tasks names.
     var updated: Int?
     var position: Int?
+    /// It is further back than the second look reaches, so nobody knows whether it is still open.
+    var lost: Bool?
 }
 
 /// How long a command took when it passed, newest last.
@@ -404,7 +408,7 @@ struct RemoteActivity: Equatable {
     var waits: Hold?
     /// In T3's order.
     var items: [Item] = []
-    /// Whether `items` reaches back to the start of the run.
+    /// Whether `items` reaches back to the start of the thread.
     var complete = true
     /// The places of the first and the last item that T3 sent, also if `items` leaves them out.
     var first = 0
@@ -1125,14 +1129,15 @@ struct Steering {
             if !steady { (command.seen, command.from) = (time, time) }
             return command
         }
-        // Newer items can hide an open command. It counts as open until a deeper look does not find it either.
-        if !deep {
-            let hidden = past.filter { id, command in !shown.contains(id) && command.position.map { $0 < seen.first } ?? false }
-            for (id, command) in hidden.sorted(by: { ($0.value.position ?? 0, $0.key) > ($1.value.position ?? 0, $1.key) }).prefix(Limit.hidden) {
-                watch.commands[id] = restarted(command)
-                if command.run == run, seen.phase == .active { open.insert(id) }
-            }
-            watch.unseen = hidden.keys.filter { watch.commands[$0] != nil }.sorted()
+        // Newer items can hide an open command. It counts as open until a deeper look, which finds it, or finds its end, or does
+        // not reach it either.
+        let hidden = past.filter { id, command in !shown.contains(id) && command.position.map { $0 < seen.first } ?? false }
+        for (id, command) in hidden.sorted(by: { ($0.value.position ?? 0, $0.key) > ($1.value.position ?? 0, $1.key) }).prefix(Limit.hidden) {
+            watch.commands[id] = restarted(command)
+            if deep { watch.commands[id]?.lost = true }
+            guard watch.commands[id]?.lost != true else { continue }
+            watch.unseen = (watch.unseen ?? []) + [id]
+            if command.run == run, seen.phase == .active { open.insert(id) }
         }
         var awaited: [String] = []
         for task in seen.tasks where task.awaited {
@@ -1145,6 +1150,7 @@ struct Steering {
                 if shown.contains(id) { (command.updated, command.position) = (nil, nil) } // Its item ended, so only the task is open now.
                 watch.commands[id] = command
             }
+            watch.commands[id]?.lost = nil
             watch.unseen?.removeAll { $0 == id }
             if task.run == seen.run { open.insert(id); awaited.append(digest([task.id])) }
         }
@@ -1173,14 +1179,20 @@ struct Steering {
         watch.work = latest.map { digest([seen.run, $0.id, $0.status, String($0.updated)]) }
             ?? (skipped ? digest([seen.run, "skipped", String(seen.last)]) : known?.work ?? run)
         watch.last = latest?.updated ?? known?.last
+        watch.step = seen.items.last(where: isStep).map { digest([$0.id]) } ?? earlier?.step
         if let known, steady {
             if !skipped, watch.state == known.state {
                 watch.moved = (work.filter(isStep) + news.filter { $0.kind == .direction }).map(changed).reduce(known.moved, max)
             }
+            // A run without a step can wait for a command of an earlier run. Then that one's output or end is progress too, from
+            // when this Mac sees it. It says nothing about a command of this run.
+            if !quietTalk, seen.phase == .active, past.contains(where: { id, old in
+                old.run != run && watch.commands[id].map { $0.updated != old.updated } ?? true
+            }) { watch.moved = time }
             watch.spoke = (news.filter { $0.kind == .talk }.map(changed) + [known.spoke].compactMap { $0 }).max()
         }
         watch.since = quietTalk ? watch.moved : max(watch.moved, watch.spoke ?? 0)
-        if watch.moved == known?.moved { watch.second = known?.second }
+        if steady, watch.moved == known?.moved { watch.second = known?.second }
 
         let signal: Diagnosis
         do {
@@ -1256,10 +1268,13 @@ struct Steering {
         let hidden = Set((watch.unseen ?? []).map { stallKey($0, of: worker) }), skipped = watch.skipped == true
         if [.silent, .command, .background].contains(signal) {
             // One wait can look like several: the turn ends, or the command gets another ID. Without new work it is the same one.
-            // A later turn that is silent while the command is still open waits for it too.
+            // A later turn that is silent while the command is still open waits for it too. If no look reaches the command any
+            // more, that is only sure until the worker's next step.
             let told = state.incidents.contains { key, incident in
                 key.hasPrefix(prefix) && isStall(key) && !keys.contains(key) && !incident.notSent
-                    && (incident.event == watch.work || signal == .silent && !hidden.contains(key) && watch.commands.keys.contains { stallKey($0, of: worker) == key })
+                    && (incident.event == watch.work || signal == .silent && !hidden.contains(key) && watch.commands.contains { id, command in
+                        stallKey(id, of: worker) == key && (command.lost != true || incident.revision == watch.step)
+                    })
             }
             if told, !skipped { throw Hold.told }
         }
@@ -1341,7 +1356,7 @@ struct Steering {
                     let target = try ready(worker, watch, time, taken: issues.count { state.incidents[$0.key] == nil })
                     guard told.isEmpty || (run, latest) == (target.run, target.latest) else { throw Hold.notReady }
                     (run, latest) = (target.run, target.latest)
-                    issues += target.keys.map { ($0, .lead, watch.work, "") }
+                    issues += target.keys.map { ($0, .lead, watch.work, watch.step ?? "") }
                     fresh.formUnion(target.keys.filter { state.incidents[$0].map { isOver($0, watch, time) } ?? false })
                     facts.append((worker.task, signal, time - watch.since, watch.subjects.count, usual(watch, state.passes)))
                     told.append(worker)

@@ -823,7 +823,7 @@ struct TransportTests {
             check("activity: not this thread's item", found?.items.isEmpty == true, show(found))
         }
         for (label, items, earlier, whole) in [
-            ("one page", [stuck], nil, true), ("more pages", [stuck], 9, false), ("the start of the run", [item("c0", "command_execution", "completed", run: "r0"), stuck], 9, true),
+            ("one page", [stuck], nil, true), ("more pages", [stuck], 9, false), ("an earlier run before it", [item("c0", "command_execution", "completed", run: "r0"), stuck], 9, false),
         ] as [(String, [[String: Any]], Int?, Bool)] {
             let found = await activity(page(items, [("r1", "running"), ("r0", "completed")], earlier: earlier))
             check("activity: \(label)", found?.complete == whole, show(found))
@@ -851,10 +851,10 @@ struct TransportTests {
         // what happened meanwhile. This thread answers as T3 does: a position is the place of an item among all items, and a
         // page also ends after a number of bytes. `sizes` has the items that fit, for each read.
         struct Thread { var items: [[String: Any]], runs = [("r1", "running")], tasks: [[String: Any]] = [], changes: [String: Any?] = [:] }
-        func more(_ thread: Thread, _ sizes: [Int], then: [Int: (inout Thread) -> Void] = [:]) async -> (found: RemoteActivity?, last: Thread, reads: [[String: Any]]) {
+        func more(_ thread: Thread, _ sizes: [Int], runs: [String] = ["r1"], then: [Int: (inout Thread) -> Void] = [:]) async -> (found: RemoteActivity?, last: Thread, reads: [[String: Any]]) {
             final class Live: @unchecked Sendable { var thread: Thread, count = 0; let lock = NSLock(); init(_ thread: Thread) { self.thread = thread } }
             let live = Live(thread)
-            let (found, steps, sent) = await look([], again: true) { name, request in
+            let (found, steps, sent) = await look([], runs: runs, again: true) { name, request in
                 guard name == "t3_thread_read" else { return nil }
                 return live.lock.withLock {
                     then[live.count]?(&live.thread)
@@ -880,6 +880,15 @@ struct TransportTests {
             check("second look: \(count) items", found?.complete == complete && ids(found) == whole.suffix(28).map { $0["itemId"] as! String } && found?.last == count - 1
                   && found?.first == count - min(count, 28), show(found))
             check("second look: positions for \(count) items", at(reads) == before, reads)
+        }
+
+        // The same pages reach back into earlier runs. Their stops and waits are over, but a command can still be open.
+        for (closing, now, before, complete) in [(14, 45, [nil, 11, nil], true), (14, 3, [nil], true), (60, 60, [nil, 72, 23, nil], true), (14, 200, [nil, 166, 117, nil], false)] as [(Int, Int, [Int?], Bool)] {
+            let old = [stuck] + (1...closing).map { item("e\($0)", $0 % 7 == 3 ? "run_interrupt_request" : $0 % 2 == 0 ? "assistant_message" : "checkpoint", "completed", at: 30) }
+            let new = (1...now).map { item("n\($0)", $0 % 2 == 0 ? "assistant_message" : "file_change", "completed", run: "r2", at: 40) }
+            let (found, _, reads) = await more(Thread(items: old + new, runs: [("r2", "running"), ("r1", "completed")]), [50], runs: ["r1", "r2"])
+            check("second look: \(now) items after an earlier run", found?.run == "r2" && found?.waits == nil && found?.complete == complete && at(reads) == before
+                  && found?.items.contains { $0.id == long && $0.run == "r1" && $0.isOpen } == complete, "\(at(reads)) \(show(found))")
         }
 
         // What happens between the reads is in the answer.
@@ -919,6 +928,9 @@ struct TransportTests {
                 ("the user took the last turn back", [50], [1: { $0.items.removeLast(60) }]),
                 ("an item disappeared", [50], [2: { $0.items.remove(at: 20) }]),
                 ("nothing is left", [50], [2: { $0.items = [] }]),
+                // These cancel each other out before the next read, so only the two pages themselves show it.
+                ("an item came and went", [50, 50, 49], [1: { $0.items.insert(item("late", "file_change", "completed", at: 50), at: 20) }, 2: { $0.items.remove(at: 20) }]),
+                ("items went and came back", [50, 50, 49], [1: { $0.items.remove(at: 20); $0.items.removeLast(49) }, 2: { $0.items = whole.items }]),
             ]
             for (why, sizes, then) in breaks {
                 let (found, _, _) = await more(whole, sizes, then: then)
@@ -964,7 +976,7 @@ struct TransportTests {
         // The whole path on 2 January 2027: T3's answers as they were, the real reads, the real policy and the real send. The
         // worker's command hung at 07:38:26, and its turn ended at 07:38:50 to wait for it. The lead resumed by itself at 07:44:41.
         func moment(_ time: String) -> Int { Int(try! Date("2027-01-02T\(time)Z", strategy: .iso8601).timeIntervalSince1970) }
-        func replay(from first: String = "07:37:05", older: Int = 0, followUp: Bool = false, _ reply: @escaping (Request) -> Reply?) async throws -> (sends: [(at: Int, arguments: [String: Any])], reads: [String: Int], scans: Int, history: String) {
+        func replay(from first: String = "07:37:05", to last: String = "07:53:00", older: Int = 0, followUp: Bool = false, turns: ((Int) -> [String: Any])? = nil, _ reply: @escaping (Request) -> Reply?) async throws -> (sends: [(at: Int, arguments: [String: Any])], reads: [String: Int], scans: Int, history: String) {
             final class Clock: @unchecked Sendable { var now = 0, sends: [(at: Int, arguments: [String: Any])] = [], reads: [String: Int] = [:]; let lock = NSLock() }
             let folder = FileManager.default.temporaryDirectory.appending(path: "transport-\(UUID().uuidString)"), clock = Clock()
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -1018,7 +1030,7 @@ struct TransportTests {
                     if name == "t3_thread_send" { clock.sends.append((clock.now, arguments)); return .some(reply(request)) }
                     guard name == "t3_thread_read" else { return nil }
                     clock.reads[arguments["threadId"] as? String ?? "", default: 0] += 1
-                    if arguments["environmentId"] as? String == "wsl" { return content(request, cut(worker(clock.now), arguments)) }
+                    if arguments["environmentId"] as? String == "wsl" { return content(request, cut(turns?(clock.now) ?? worker(clock.now), arguments)) }
                     let busy = clock.now >= moment("07:44:41"), turns = [("r47", "completed"), ("r46", "completed")]
                     return content(request, threadPage(idle: !busy, runs: busy ? [("r48", "running")] + turns : turns,
                                                        busy ? ["latestRunId": "r48", "activeRunId": "r48"] : ["latestRunId": "r47"]))
@@ -1026,8 +1038,14 @@ struct TransportTests {
             }
             defer { server.stop() }
             var scans = 0, resumed = false
-            for now in stride(from: moment(first), to: moment("07:53:00"), by: 15) {
+            for now in stride(from: moment(first), to: moment(last), by: 15) {
                 clock.lock.withLock { clock.now = now }
+                if turns != nil, now == moment(first) {
+                    sql("""
+                        INSERT INTO orchestration_v2_projection_subagents VALUES('t1',NULL,'node:task:4e5f6a7b','app_owned','running','2027-01-02T07:29:00.000Z','2027-01-02T07:29:00.000Z',
+                          '{"status":"running","result":null,"remoteChild":{"environmentId":"wsl","threadId":"t2","runId":"r2","title":"CANARY"}}');
+                        """)
+                }
                 if !resumed, now >= moment("07:44:41") {
                     resumed = true
                     sql("INSERT INTO orchestration_v2_projection_runs VALUES('r48','t1',48,'running',NULL,'{\"startedAt\":\"2027-01-02T07:44:41.000Z\"}')")
@@ -1059,6 +1077,29 @@ struct TransportTests {
         // A follow-up waited meanwhile, and T3 had no run for it yet.
         let queued2 = try await replay(older: 65, followUp: true) { content($0, receipt("started", run: "r48")) }
         check("incident with a follow-up that waits: one wake", queued2.sends.count == 1 && (moment("07:43:50")...moment("07:44:10")).contains(queued2.sends.first?.at ?? 0), queued2.sends)
+        // The command hangs in the first run, and the lead hears about it. Then the worker closes that run with 14 items, and its next
+        // run adds more and falls silent. T3's pages hold 50 items here, and the command is the first one.
+        func nextRun(_ count: Int, _ type: String, ends: String? = nil, updated: String = "07:58:00") -> (Int) -> [String: Any] {
+            func stamp(_ time: String) -> [String: Any?] { ["updatedAt": "2027-01-02T\(time).000Z"] }
+            return { now in
+                let over = ends.map { now >= moment($0) } ?? false
+                let hung = item(long, "command_execution", over ? "completed" : "running", at: 0, stamp(over ? updated : "07:38:26"))
+                let owner: [String: Any?] = ["delegatedFrom": ["environmentId": "mac", "threadId": "t1", "title": "CANARY"]]
+                if now < moment("07:45:00") { return page([hung], with: owner) }
+                let closing = (1...14).map { item("e\($0)", $0 % 2 == 0 ? "assistant_message" : "checkpoint", "completed", at: 0, stamp("07:45:00")) }
+                let next = (1...count).map { item("n\($0)", type, "completed", run: "r2", at: 0, stamp("07:45:01")) }
+                return page([hung] + closing + next, [("r2", "running"), ("r1", "completed")], with: owner)
+            }
+        }
+        for (count, type, ends, updated, sends) in [
+            (45, "file_change", nil, "", 1), (45, "assistant_message", nil, "", 1), (200, "assistant_message", nil, "", 1), (200, "file_change", nil, "", 2),
+            (45, "file_change", "07:58:00", "07:58:00", 2), (45, "file_change", "07:58:00", "07:38:26", 2), (45, "assistant_message", "07:58:00", "07:20:00", 2), (3, "file_change", "07:58:00", "07:20:00", 2),
+        ] as [(Int, String, String?, String, Int)] {
+            let run = try await replay(from: "07:38:00", to: "08:10:00", turns: nextRun(count, type, ends: ends, updated: updated)) { content($0, receipt("steered", run: "r48")) }
+            let note = "next run with \(count) \(type), the old command \(ends.map { _ in "ended, updated \(updated)" } ?? "open")", after = run.sends.dropFirst().first.map { $0.at - moment(ends ?? "07:45:00") }
+            check("\(note): messages", run.sends.count == sends && (after.map { (300...615).contains($0) } ?? true), run.sends.map { $0.at - moment("07:45:00") })
+            check("\(note): reads", run.reads["t2"]! - run.scans <= 4 * 10, "\(run.reads) \(run.scans)")
+        }
         // Lookout's login has less access than the lead. The history says so, and holds nothing of T3's text.
         let refusal = try await replay(failure("runtime_mode_escalation_denied", denial))
         check("incident: access denied, three tries", refusal.sends.count == 3 && zip(refusal.sends.dropFirst(), refusal.sends).allSatisfy { $0.at - $1.at == 120 }, refusal.sends.map(\.at))
