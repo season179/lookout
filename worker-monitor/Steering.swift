@@ -221,6 +221,8 @@ struct Incident: Codable {
     var request: String
     /// The error code that T3 gave for an unconfirmed send. Absent when it gave none.
     var reason: String?
+    /// For a linked approval: T3 has shown that nothing is open there. Absent as long as nobody knows.
+    var cleared: Bool?
     /// What the person at this Mac was told about this approval. Absent until the lead may not know.
     var notice: Notice?
 
@@ -425,6 +427,9 @@ final class T3 {
                                 runs: runs.count == tasks.count ? runs : [], watched: !tasks.isEmpty && all[0][8] != nil)
         }
     }
+
+    /// T3 can give a running worker to another lead, or to none.
+    func isLead(_ thread: String, of worker: String) throws -> Bool { try parent(of: worker) == thread }
 
     /// The lead's thread, "" for a top-level thread, or nil when the thread is archived, deleted or missing.
     private func parent(of thread: String) throws -> String? {
@@ -738,27 +743,31 @@ struct Steering {
         let start = now()
         if state.last == 0 { state.since = start }
         if state.last > 0, abs(start - state.last) > Limit.gap { state.resumed = start }
+        // Nobody could see a linked approval while this Mac slept, so that time does not age its record.
+        if state.last > 0, start - state.last > Limit.gap {
+            for (key, incident) in state.incidents where isRemote(key) && mayBeOpen(incident) {
+                state.incidents[key]?.seen = min(start, incident.seen + start - state.last)
+            }
+        }
         state.last = start
 
         var held: [Int: Hold] = [:]
         let t3 = try? T3(path: database)
-        let remote = try? t3?.remoteWorkers()
+        let remote = try? t3?.remoteWorkers(), threads = remote.map { Set($0.map(remoteKey)) }
         let applies = { (key: String, incident: Incident) -> Bool in
             if start - incident.seen <= Limit.keep || incident.notice?.id != nil { return true }
             // A long sleep must not repeat a message that a run gets only once.
             if key.hasSuffix("|background"), rows.contains(where: { $0.map { key == "\($0.run)|background" } ?? false }) { return true }
             guard isApproval(key) else { return false }
             // A long sleep must not erase the record of an unconfirmed send. For a linked machine, which may be offline
-            // now, the record stays for as long as the worker has an open assignment.
-            if isRemote(key) { return remote?.contains { key.hasPrefix(remoteKey($0)) } ?? true }
+            // now, the record stays for as long as the worker has an open assignment, unless the approval has cleared.
+            if isRemote(key) { return incident.cleared != true && threads?.contains(thread(of: key)) ?? true }
             return (try? t3?.isPending(String(key.dropLast("|approval".count)))) ?? true
         }
         state.incidents = state.incidents.filter(applies)
-        if let remote {
-            let open = Set(remote.map(remoteKey))
-            state.remote = state.remote?.filter { open.contains($0.key) }
-        }
+        if let threads { state.remote = state.remote?.filter { threads.contains($0.key) } }
         let (approvals, woken, answers) = await deliverApprovals(rows, t3, remote?.filter(\.watched) ?? [], &state)
+        retain(remote, answers, start, &state)
         await tellUser(rows, t3, answers, start, &state)
         // An old record can have waited only for its notification to go.
         state.incidents = state.incidents.filter(applies)
@@ -802,6 +811,36 @@ struct Steering {
         try annotate(&report, rows, state, held, approvals, original)
     }
 
+    /// Lookout must not forget an unconfirmed message, or three failed ones, while the approval may still be open. Its machine
+    /// can be offline for days, and then a short gap between two assignments would otherwise erase the record. So `seen` moves
+    /// on until T3 shows that nothing is open there, and the record has a day left after that, or after the assignment.
+    /// This decides only how long the record stays. Every message and notification needs proof from its own sweep.
+    private func retain(_ remote: [RemoteWorker]?, _ answers: [RemoteWorker: Set<String>], _ start: Int, _ state: inout State) {
+        let assigned = remote?.map { (thread: remoteKey($0), lead: $0.lead) }
+        let known = answers.map { (thread: remoteKey($0.key), lead: $0.key.lead, open: $0.value) }
+        for (key, incident) in state.incidents where isRemote(key) {
+            let thread = thread(of: key), answers = known.filter { $0.thread == thread }, assigned = assigned?.filter { $0.thread == thread }
+            let leads = [incident.target] + (incident.notice.map { [$0.lead ?? incident.target] + ($0.told ?? []) } ?? [])
+            // An answer that has only other approvals proves less, because T3 can leave one out. Another lead's answer counts
+            // once the leads that this record is about have no assignment there.
+            let cleared = answers.contains { answer in
+                answer.open.isEmpty && (leads.contains(answer.lead) || assigned?.contains { leads.contains($0.lead) } == false)
+            }
+            if answers.contains(where: { $0.open.contains(key) }) {
+                state.incidents[key]?.cleared = nil
+                state.incidents[key]?.seen = start
+            } else if cleared {
+                if incident.cleared != true { state.incidents[key]?.seen = start }
+                state.incidents[key]?.cleared = true
+            } else if mayBeOpen(incident), assigned?.isEmpty != true {
+                state.incidents[key]?.seen = start
+            }
+        }
+    }
+
+    /// Nobody knows whether the approval has cleared, and its lead may not know about it.
+    private func mayBeOpen(_ incident: Incident) -> Bool { !incident.reached && incident.cleared != true }
+
     /// Tells the person at this Mac about an open approval when the latest message about it failed or was not confirmed.
     /// T3's server takes no part in this. Nothing is sent to a thread again, and the request is left alone.
     /// Each approval is shown once for each lead, also across restarts. Its notification is withdrawn when the approval clears. That is
@@ -835,6 +874,9 @@ struct Steering {
                             _ = try t3.target(of: worker, after: start - 5)
                         } else {
                             guard let row = open[key] else { return complete ? .gone : .unknown }
+                            guard try t3.isLead(lead, of: row.id) else { return .gone }
+                            // The scan can be older than the last move. The next one names the lead that T3 shows now.
+                            guard row.parent == lead else { return .unknown }
                             _ = try t3.target(lead, for: row, approvalRule)
                         }
                         return isOpen ? .ready : .unknown
@@ -847,13 +889,15 @@ struct Steering {
                     }
                 }
                 for (key, incident) in known {
-                    // T3 can move a worker to another lead. Only an open approval in that lead's own answer proves it.
-                    let others = isRemote(key) ? answers.filter { $0.value.contains(key) }.map(\.key.lead).sorted() : []
+                    // T3 can move a worker to another lead. For a linked worker, only an open approval in that lead's own answer
+                    // proves it. For a worker here, T3's record of the thread does.
+                    let others = isRemote(key) ? answers.filter { $0.value.contains(key) }.map(\.key.lead).sorted() : [open[key]?.parent].compactMap(\.self)
                     let owner = ([incident.target] + others).lazy.map { (lead: $0, standing: standing(key, $0)) }
                         .first { $0.standing == .ready || $0.standing == .blocked }
                     let named = incident.notice.map { $0.lead ?? incident.target }
                     if let named, incident.notice?.id != nil, owner.map({ $0.lead != named }) ?? (standing(key, named) == .gone) {
                         next.incidents[key]?.notice?.id = nil
+                        if isRemote(key) { next.incidents[key]?.seen = start }
                         cleared = true
                     }
                     guard let owner, !incident.reached else { continue }
@@ -923,8 +967,6 @@ struct Steering {
                 }
                 for answer in answers ?? [] {
                     known[answer.worker] = answer.approvals.map { Set($0.keys.map { approvalKey($0, of: answer.worker) }) }
-                    // For as long as it is open, its record must outlast a gap between two assignments.
-                    for key in known[answer.worker] ?? [] { state.incidents[key]?.seen = start }
                 }
                 state.remote = checks
             }
@@ -1106,6 +1148,8 @@ struct Steering {
     /// worker keeps them. They are hashes, so that nothing a linked machine sends enters the history.
     private func remoteKey(_ worker: RemoteWorker) -> String { "remote:\(digest([worker.environment, worker.thread])):" }
     private func approvalKey(_ item: String, of worker: RemoteWorker) -> String { "\(remoteKey(worker))\(digest([item]))|approval" }
+    /// The part of a linked approval's key that stands for its machine and thread, as in `remoteKey`.
+    private func thread(of key: String) -> String { String(key.prefix(through: key.lastIndex(of: ":") ?? key.startIndex)) }
     private func isRemote(_ key: String) -> Bool { key.hasPrefix("remote:") && isApproval(key) }
     private func digest(_ parts: [String]) -> String {
         let text = parts.map { "\($0.utf8.count):\($0)" }.joined()

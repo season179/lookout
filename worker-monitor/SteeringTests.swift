@@ -183,6 +183,25 @@ final class World {
             """)
     }
 
+    /// T3 gives a worker on this Mac to another lead, or to none. The earlier lead's task ends.
+    func move(_ worker: String, to lead: String?) {
+        let lineage = lead.map { #"{"parentThreadId":"\#($0)","relationshipToParent":"subagent","rootThreadId":"\#($0)"}"# } ?? #"{"parentThreadId":null}"#
+        sql("""
+            UPDATE orchestration_v2_projection_subagents SET status='cancelled',completed_at='\(iso())' WHERE child_thread_id='\(worker)';
+            UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.lineage',json('\(lineage)')) WHERE thread_id='\(worker)'
+            """)
+        guard let lead else { return }
+        sql("INSERT INTO orchestration_v2_projection_subagents(thread_id,child_thread_id,status,started_at,updated_at) VALUES('\(lead)','\(worker)','running','\(iso())','\(iso())')")
+    }
+
+    /// Time passes while Lookout runs, without a sweep for each 15 seconds. A plain change of the clock is a long sleep.
+    func awake(_ seconds: Int) {
+        clock += seconds
+        var state = saved
+        state.last = clock - 15
+        try! JSONEncoder().encode(state).write(to: self.state)
+    }
+
     /// Messages about an approval. No other message holds this word.
     var alerts: [Sent] { sent.filter { $0.text.localizedCaseInsensitiveContains("approval") } }
 
@@ -245,6 +264,8 @@ struct SteeringTests {
         }
         if CommandLine.arguments.dropFirst().first == "owners" {
             await leadChanges()
+            await localMoves()
+            await longWaits()
             await ownerSequences()
             finish()
         }
@@ -276,6 +297,8 @@ struct SteeringTests {
         await outcomes()
         await notices()
         await leadChanges()
+        await localMoves()
+        await longWaits()
         await ownerSequences()
         await approvals()
         await approvalRecovery()
@@ -1493,7 +1516,8 @@ struct SteeringTests {
                 await w.pass(15) { [] }
                 expect(w.sent.count == count + 1 && w.text(count).contains("1 approval open"), "a new approval after \(answer)")
                 w.finish("task-r1")
-                w.clock += 100_000
+                await w.pass(15) { [] }
+                w.awake(100_000)
                 await w.scan([])
                 expect(w.saved.incidents.isEmpty, "the history forgets a closed assignment")
             }
