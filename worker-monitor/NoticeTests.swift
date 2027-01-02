@@ -775,6 +775,14 @@ extension SteeringTests {
                 }
             }
         }
+        // The scan saw the worker with the other lead, but it is back already. That proves nothing against its lead.
+        let back = twoLeads()
+        back.sql("DELETE FROM orchestration_v2_projection_subagents WHERE origin='app_owned'")
+        back.request("a1")
+        await back.scan([blocked(back)])
+        back.move("w1", to: "lead2"); back.clock += 5; back.move("w1", to: "lead")
+        for parent in ["lead2", "lead", "lead"] { await back.pass(15) { [blocked(back, age: 60, ["parent": parent])] } }
+        expect(back.mac.titles == ["Title of lead"] && back.mac.calls.count == 1 && back.alerts.count == 1, "back before the delivery: \(back.mac.titles)")
         // With messages left, the new lead gets the next one, within the same limit.
         for (answer, next, threads) in [("refused", "steered", ["lead", "lead2", "lead2"]), ("refused", "refused", ["lead", "lead2", "lead2"]), ("steered", "steered", ["lead", "lead2", "lead2"])] {
             let w = twoLeads(answer)
@@ -875,7 +883,32 @@ extension SteeringTests {
         w.linked["wsl/r1"] = ["a1": w.clock, "a2": w.clock]
         await w.pass(600) { [] }
         expect(sends == 2 && w.alerts.count == 2, "left out for days: \(w.alerts.count) sends")
-        // An empty answer for another lead proves nothing while the first lead still has its assignment.
+        // It cleared for a moment only. After that, the record counts as open again.
+        w = await started("uncertain")
+        w.linked["wsl/r1"] = [:]
+        await w.pass(15) { [] }
+        w.linked["wsl/r1"] = ["a1": w.clock]
+        await w.pass(15) { [] }
+        w.linked = [:]
+        for _ in 0..<3 { w.awake(50_000); await w.scan([]) }
+        w.finish("task-r1", "cancelled")
+        await gap(w, "r2")
+        expect(w.alerts.count == 1 && w.mac.banners.count == 1, "open again, then offline for days: \(w.alerts.count) sends")
+        // An empty answer for another lead proves nothing while the first lead still has its assignment. Here no notification
+        // is left to keep the record, because that assignment ended once.
+        w = twoLeads()
+        w.linkedFor = ["lead": ["a1": w.clock], "lead2": Optional<[String: Int]>.none]
+        await w.scan([])
+        w.linkedFor["lead"] = Optional<[String: Int]>.none
+        w.finish("task-r1")
+        await w.pass(15) { [] }
+        w.assign("r1", run: "r3", task: "task-r3", at: 0)
+        w.linkedFor["lead2"] = [:]
+        for _ in 0..<3 { w.awake(50_000); await w.scan([]) }
+        w.linkedFor = ["lead": ["a1": w.clock], "lead2": Optional<[String: Int]>.none]
+        await w.pass(300) { [] }
+        expect(w.alerts.count == 1 && w.mac.banners.count == 1, "an empty answer for the other lead for days: \(w.alerts.count) sends")
+        // Once the first lead's assignment has ended, that answer counts.
         for ended in [false, true] {
             w = twoLeads()
             w.linkedFor = ["lead": ["a1": w.clock], "lead2": Optional<[String: Int]>.none]
