@@ -1,5 +1,5 @@
 #!/bin/bash
-# Synthetic tests of the delivery policy. Sends nothing and reads no real T3 data. Usage: verify-steering.sh [SEED | approvals | leads]
+# Synthetic tests of the delivery policy. Sends nothing and reads no real T3 data. Usage: verify-steering.sh [SEED | approvals | leads | notices | owners]
 set -euo pipefail
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 swiftc -O -parse-as-library -warnings-as-errors Transport.swift Steering.swift -o "$tmp/lookout-steer" &
 build=$!
 result=0
-swiftc -parse-as-library -warnings-as-errors -D STEERING_TESTS Steering.swift SteeringTests.swift -o "$tmp/tests" &&
+swiftc -parse-as-library -warnings-as-errors -D STEERING_TESTS Steering.swift SteeringTests.swift NoticeTests.swift -o "$tmp/tests" &&
   TMPDIR=$tmp "$tmp/tests" "$@" || result=1
 wait "$build" || { echo 'FAIL: the helper does not build' >&2; exit 1; }
 code=0

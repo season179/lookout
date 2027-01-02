@@ -111,7 +111,7 @@ The disk job samples the Data volume every five minutes while the Mac is awake. 
 
 For example, a 500 GB volume warns below 50 GB and goes critical below 25 GB, while a 2 TB or larger volume stays capped at 200 GB and 100 GB.
 
-Lookout groups new disk alerts in one macOS notification per scan. Click it to open that alert's report in `Lookout.app`. Choose **Disk Alerts…** in the menu to browse saved alerts. Notifications need permission for Lookout in System Settings. The local history keeps the last 50 alerts even if delivery fails. Use `lookout alerts` for the reason behind each worker flag and the delivery status when guidance is enabled.
+Lookout groups new disk alerts in one macOS notification per scan. Click it to open that alert's report in `Lookout.app`. Choose **Disk Alerts…** in the menu to browse saved alerts. Notifications need permission for Lookout in System Settings. With T3 guidance enabled, the app also shows when [a lead may not know about a worker's approval](worker-monitor/README.md#when-the-lead-may-not-know). The local history keeps the last 50 alerts even if delivery fails. Use `lookout alerts` for the reason behind each worker flag and the delivery status when guidance is enabled.
 
 Amounts use decimal GB. Growth is a positive change between two successful measurements. Missing and inaccessible items have no baseline. An absent or sleeping service can miss short bursts. Small consecutive drops may only surface at the next inventory. The `lookout` command marks worker data stale after a minute and disk data after eleven minutes.
 
