@@ -56,8 +56,25 @@ test('the plan is the only source of commands', (t) => {
   refused(withCheck({ comand: 'x' }), /unknown field "comand"/);
   refused({ ...PLAN, checks: PLAN.checks.slice(0, 4) }, /only targeted checks/);
   refused({ ...PLAN, checks: PLAN.checks.slice(0, 2) }, /at least one final check/);
-  for (const flag of ['--gaps-of', '--diff-base', '--source', '--sample=3', '--no-mutants'])
-    refused(withCheck({ targeted: undefined, argv: ['pnpm', 'exec', 'oracle-gaps', flag, 'x', '--out', '{report}'] }), /judges only some faults/);
+  refused({ ...PLAN, checks: 'all' }, /checks must be a list/);
+  refused({ ...PLAN, retired: { dates: ['early'] } }, /needs a reason|must be an object/);
+  const gaps = (...argv) => withCheck({ argv });
+  const tool = ['oracle-gaps', '--package', '.'];
+  const out = ['--out', '{report}'];
+  for (const flag of [['--gaps-of', 'x'], ['--diff-base', '{base}'], ['--source', 'x'], ['--source=x'], ['--sample=3'], ['--only', 'a#b:c']])
+    refused(withCheck({ targeted: undefined, argv: ['pnpm', 'exec', ...tool, ...flag, ...out] }), /judges only some faults/);
+  // Each of these could hide a selection that the report does not show.
+  for (const argv of [['sh', 'gaps.sh', '{report}'], ['pnpm', 'run', 'gaps', ...out], ['pnpm', 'oracle-gaps', ...out], ['npx', ...tool, ...out], ['env', ...tool, ...out], ['scripts/oracle-gaps', ...out]])
+    refused({ ...PLAN, checks: [{ ...PLAN.checks.at(-1), argv }] }, /call oracle-gaps directly/);
+  refused(withCheck({ report: undefined, suite: undefined, argv: ['sh', '-c', 'oracle-gaps --package .'] }), /exits 0 even with gaps/);
+  refused(gaps('sh', '-c', 'oracle-gaps --package . --out "$1"', 'sh', '{report}'), /call oracle-gaps directly/);
+  for (const flag of ['--no-mutants', '--daemon', '--help', 'start', '--surprise']) refused(gaps(...tool, flag, ...out), /not a check that can count/);
+  refused(gaps(...tool, '--diff-base', 'main', ...out), /full commit SHA/);
+  refused(gaps(...tool, '--only', 'early', '--out', 'elsewhere', '{report}'), /write its report|not a check/);
+  refused(gaps(...tool, '--only', 'early', ...out, '--out', 'elsewhere'), /given twice/);
+  refused(gaps(...tool, ...out), /tries every fault/);
+  refused({ ...PLAN, checks: [{ ...PLAN.checks.at(-1), stage: 'focused' }, ...PLAN.checks.slice(3)].map((item, index) => ({ ...item, id: `c${index}` })) }, /tries every fault/);
+  refused(gaps(...tool, '--mutants', 'faults', '--only', 'authored:x', ...out), /final check would never try those faults/);
   appendFileSync(box.at('plan.json'), 'x');
   assert.match(box.cli('select').err, /damaged/);
 });

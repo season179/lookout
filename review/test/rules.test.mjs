@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { compareFaults, judge, readReport } from '../lib/jobs.mjs';
+import { compareFaults, judge, readReport, resultFrom, teaches } from '../lib/jobs.mjs';
 import { chainOf, choosePrior, decideScope, identity, recurringTopics } from '../lib/review.mjs';
 import { union } from '../lib/replay.mjs';
 import { validatePlan } from '../lib/plan.mjs';
@@ -41,7 +41,9 @@ test('a model has one known company, or is refused', () => {
   assert.equal(identity('antigravity:gemini-neon').company, 'google');
   assert.equal(identity('codex:astra-6.3').company, 'openai');
   assert.equal(identity('human:owner').company, 'human');
-  for (const bad of ['', 'google', 'google:', 'openai:claude-opus', 'pi:fireworks/auto', 'openrouter:mystery-1', 'google:auto', 'x:claude-or-gpt']) assert.throws(() => identity(bad), undefined, bad);
+  assert.equal(identity('openrouter:openai/o3').company, 'openai');
+  assert.equal(identity('google:gemini-automatic-9').company, 'google', 'only the whole word "auto" hides a model');
+  for (const bad of ['', 'google', 'google:', 'openai:claude-opus', 'pi:fireworks/auto', 'openrouter:mystery-1', 'google:auto', 'x:claude-or-gpt', 'google:openai/o3', 'google:gemini_auto', 'google:auto-gemini', 'google:grok-5', 'openai:qwen/max']) assert.throws(() => identity(bad), undefined, bad);
 });
 
 test('a review counts only if complete, independent reviews cover every step up to its revision', () => {
@@ -83,7 +85,7 @@ test('a review counts only if complete, independent reviews cover every step up 
 
 test('a smaller scope needs every piece of evidence, and any single doubt gives the full diff', () => {
   const change = (path) => ({ path, area: 'x', risks: [], references: [{ path: 'src/b', line: 1, expected: true, risks: [] }], unusual: null, shared: null, unsearchable: null });
-  const good = () => ({ prior: { id: 'h1' }, skipped: [], delta: [change('src/a'), change('src/c')], areas: [{ id: 'x', kind: 'code', proof: 'seen', missing: null }], coverage: [{ id: 'unit', area: 'x', ok: true, caught: 0, notRun: 0 }], open: 0, asked: [] });
+  const good = () => ({ prior: { id: 'h1' }, skipped: [], delta: [change('src/a'), change('src/c')], areas: [{ id: 'x', kind: 'code', proof: 'seen', missing: null }], coverage: [{ id: 'unit', paths: ['src/a', 'src/c'], ok: true, caught: 0, notRun: 0 }], open: 0, asked: [] });
   assert.equal(decideScope(good()).scope, 'delta');
   const doubts = {
     'no earlier review': (facts) => (facts.prior = null),
@@ -100,6 +102,8 @@ test('a smaller scope needs every piece of evidence, and any single doubt gives 
     'unclear callers': (facts) => (facts.delta[0].unsearchable = 'too general'),
     'no proof': (facts) => Object.assign(facts.areas[0], { proof: null, missing: 'none' }),
     'no check': (facts) => (facts.coverage = []),
+    'one file that no check reads': (facts) => (facts.coverage[0].paths = ['src/a']),
+    'one file without a known user': (facts) => (facts.delta[1].unproven = 'nothing uses it'),
     'check not green': (facts) => Object.assign(facts.coverage[0], { ok: false, why: 'failed' }),
     'known fault not tried': (facts) => (facts.coverage[0].notRun = 1),
     'the reviewer asked': (facts) => facts.asked.push({ id: 'h2', why: 'it changes a shared rule' }),
@@ -119,6 +123,14 @@ test('a smaller scope needs every piece of evidence, and any single doubt gives 
   assert.equal(decideScope(checks).scope, 'delta');
   checks.coverage[0].notRun = 1;
   assert.equal(decideScope(checks).scope, 'full');
+  cases(500, ({ next, pick }) => {
+    const facts = good();
+    const paths = ['src/a', 'src/c'];
+    facts.coverage = Array.from({ length: 3 }, (_, index) => ({ id: `c${index}`, paths: paths.filter(() => next() < 0.6), ok: next() < 0.9, why: 'failed', caught: 0, notRun: pick([0, 0, 0, 0, 2]) }));
+    const used = facts.coverage.filter((item) => item.paths.length);
+    const expected = paths.every((path) => used.some((item) => item.paths.includes(path))) && used.every((item) => item.ok && !item.notRun);
+    assert.equal(decideScope(facts).scope, expected ? 'delta' : 'full', JSON.stringify(facts.coverage));
+  });
 });
 
 test('faults are compared one by one', () => {
@@ -133,6 +145,7 @@ test('faults are compared one by one', () => {
       const gone = before[name] === 'killed' && now[name] !== 'killed' && (now[name] !== undefined || full);
       assert.equal(result.lost.includes(name), gone && !retired[name], name);
       assert.equal(result.gaps.includes(name), ['survived', 'timeout'].includes(now[name]), name);
+      assert.equal(compareFaults({ [name]: 'killed' }, {}, { full: false, retired }).notRun, retired[name] ? 0 : 1);
       assert.equal(result.repaired.includes(name), now[name] === 'killed' && ['survived', 'timeout'].includes(before[name]), name);
     }
   });
@@ -142,9 +155,9 @@ test('a gap report is complete only when it says so itself', (t) => {
   const folder = mkdtempSync(join(tmpdir(), 'lookout-report-'));
   t.after(() => rmSync(folder, { recursive: true }));
   const good = { options: { sources: ['a.ts'] }, provisional: false, baseline: [{ failed: 0 }], nondeterministic: [], results: [{ key: 'a#f:x', outcome: 'killed' }, { key: 'a#g:x', outcome: 'uncovered' }, { key: 'p', outcome: 'survived', probeGuard: true }] };
-  const read = (value) => {
+  const read = (value, names) => {
     writeFileSync(join(folder, 'results.json'), JSON.stringify(value));
-    return readReport('oracle-gaps', folder);
+    return readReport('oracle-gaps', folder, names);
   };
   const state = (value, check = {}) => {
     const report = read(value);
@@ -152,16 +165,31 @@ test('a gap report is complete only when it says so itself', (t) => {
   };
   assert.deepEqual(state(good), { ok: true, state: 'passed', why: null });
   for (const [name, change] of Object.entries({
-    refused: { results: undefined, status: 'refused' }, provisional: { provisional: true }, 'failed baseline': { baseline: [{ failed: 1 }] }, unstable: { nondeterministic: ['t'] },
+    refused: { results: undefined, status: 'refused' }, aborted: { status: 'aborted' }, 'no baseline': { baseline: [] }, 'a lost baseline': { baseline: undefined }, 'an outcome that is no text': { results: [{ key: 'a', outcome: ['killed'] }] }, provisional: { provisional: true }, 'failed baseline': { baseline: [{ failed: 1 }] }, unstable: { nondeterministic: ['t'] },
     'no options': { options: undefined }, 'no mutants': { options: { noMutants: true } }, only: { options: { only: ['a'] } }, sample: { options: { sample: 3 } }, diff: { options: { diffBase: { rev: 'x' } } },
     empty: { results: [] }, 'same fault twice': { results: [good.results[0], good.results[0]] }, 'only uncovered': { results: [good.results[1]] }, survivor: { results: [...good.results, { key: 'z', outcome: 'survived' }] },
   })) assert.equal(state({ ...good, ...change }).ok, false, name);
-  assert.equal(state({ ...good, options: { only: ['a'] } }, { targeted: true }).ok, true, 'a declared targeted check can pass');
+  assert.deepEqual([read({ ...good, options: { only: [] } }).partial, state({ ...good, options: { only: [] } }).ok], [false, true], 'an empty selection is no selection');
+  const rows = [{ id: 'a.ts:M1', key: 'a#f:x', outcome: 'killed' }, { id: 'authored:y', key: 'a#authored:y', outcome: 'killed' }];
+  const chosen = (only, names = only) => state({ ...good, results: rows, options: { only } }, { targeted: true, names });
+  assert.equal(chosen(['a#f:x', 'authored:y', 'a.ts:M1']).ok, true, 'a declared targeted check can pass');
+  assert.match(chosen(['a#f:x', 'a.ts:M99', 'late']).why, /no result for a\.ts:M99, late/, 'a name that the tool only notes');
+  assert.match(read({ ...good, options: { only: ['a#f:x'] } }, ['a#f:x', 'a#g:x']).why, /another selection/);
+  assert.match(state({ ...good, baseline: [], results: [], options: { only: ['late'] } }, { targeted: true }).why, /no result for late\. Use the key/, 'the reason names the wrong name, not only its effect');
   const saved = { state: 'finished', exitCode: 0, report: { ...read(good), gaps: [] } };
   assert.match(judge({ report: 'oracle-gaps' }, saved, { known: { later: 'killed' } }).why, /lost coverage of later/, 'a saved pass does not hide a fault that a later run caught');
   assert.equal(judge({ report: 'oracle-gaps' }, saved, { known: { later: 'killed' }, retired: { later: 'removed' } }).ok, true);
   rmSync(join(folder, 'results.json'));
   assert.equal(readReport('oracle-gaps', folder).complete, false);
+
+  const answer = (changes) => resultFrom({ id: 'x', report: 'oracle-gaps', suite: 's' }, { check: 'x', token: 't', head: 'h', tree: 'e', complete: true, exitCode: 0, host: 'w', evidence: 'e', partial: false, ...changes }, { claim: { token: 't', task: 'k' }, turn: 1, tree: 'e', head: 'h', history: () => [] });
+  for (const broken of [['killed'], undefined, null, 'killed', { a: 1 }, { a: '' }, { a: ['killed'] }]) {
+    assert.throws(() => answer({ cases: broken }), /one outcome for each fault/, JSON.stringify(broken));
+    writeFileSync(join(folder, 'cases.json'), JSON.stringify({ complete: true, partial: false, cases: broken }));
+    assert.equal(readReport('cases', join(folder, 'cases.json')).complete, false, JSON.stringify(broken));
+  }
+  assert.equal(teaches(answer({ cases: { a: 'killed' } })), true);
+  for (const silent of [{ exitCode: 1, cases: { a: 'killed' } }, { cases: {} }]) assert.equal(teaches(answer(silent)), false, 'a failed or empty run teaches nothing about the faults');
 });
 
 test('parallel time counts once', () => {

@@ -1,9 +1,16 @@
 import { matches, plural, refuse, short } from './util.mjs';
 
 const FAMILIES = [
-  ['anthropic', /claude|opus|sonnet|haiku|fable/i],
-  ['openai', /gpt|codex|astra|chatgpt|^o\d/i],
-  ['google', /gemini|gemma/i],
+  ['anthropic', /anthropic|claude|opus|sonnet|haiku|fable/i],
+  ['openai', /openai|gpt|codex|astra|(?<![a-z0-9])o\d/i],
+  ['google', /google|gemini|gemma/i],
+  ['xai', /grok|(?<![a-z0-9])xai/i],
+  ['meta', /llama/i],
+  ['mistral', /mistral/i],
+  ['deepseek', /deepseek/i],
+  ['alibaba', /alibaba|qwen/i],
+  ['moonshot', /moonshot|kimi/i],
+  ['zhipu', /zhipu|(?<![a-z0-9])glm/i],
 ];
 const COMPANIES = ['anthropic', 'openai', 'google', 'xai', 'meta', 'mistral', 'deepseek', 'alibaba', 'moonshot', 'zhipu', 'human'];
 
@@ -11,10 +18,11 @@ const COMPANIES = ['anthropic', 'openai', 'google', 'xai', 'meta', 'mistral', 'd
 export function identity(text) {
   const [name, ...rest] = String(text ?? '').split(':');
   const model = rest.join(':').trim();
+  if (name.trim().toLowerCase() === 'human' && model) return { company: 'human', model, text: `human:${model}` };
   const family = FAMILIES.filter(([, pattern]) => pattern.test(model)).map(([company]) => company);
   const claimed = name.trim().toLowerCase();
   if (!model || family.length > 1) return refuse(`Write a model as company:model, for example google:gemini-neon. Got ${JSON.stringify(text ?? '')}.`);
-  if (/\bauto\b/i.test(model)) return refuse(`${text} does not name the model that did the work, so its company is unknown. Look up the executed model.`);
+  if (/(?<![a-z0-9])auto(?![a-z0-9])/i.test(model)) return refuse(`${text} does not name the model that did the work, so its company is unknown. Look up the executed model.`);
   const company = family[0] ?? claimed;
   if (!COMPANIES.includes(company)) return refuse(`The company behind ${text} is unknown.`);
   if (family[0] && COMPANIES.includes(claimed) && claimed !== family[0]) return refuse(`${text} names ${claimed}, but that model is from ${family[0]}.`);
@@ -25,8 +33,11 @@ const one = (value, name, allowed) => (allowed.includes(value) ? value : refuse(
 const text = (value, name) => (typeof value === 'string' && value.trim() ? value.trim() : refuse(`The verdict needs text in ${name}.`));
 const list = (value, name) => (Array.isArray(value) ? value : refuse(`The verdict needs a list in ${name}.`));
 
-/** Reads the one structured block of a reply. Prose such as "looks good" never counts. */
-export function parseVerdict(reply) {
+/**
+ * Reads the one structured block of a reply. Prose such as "looks good" never counts.
+ * `isOptional` says if a saved finding is optional. An unknown one counts as blocking.
+ */
+export function parseVerdict(reply, isOptional = () => false) {
   const blocks = [...reply.matchAll(/^(`{3,}|~{3,})lookout-verdict[ \t]*\r?\n([\s\S]*?)^\1[ \t]*$/gm)].map((match) => match[2]);
   const source = blocks.length ? blocks : reply.trim().startsWith('{') ? [reply] : [];
   if (source.length === 0) refuse('The reply has no lookout-verdict block. Ask the same reviewer to return it. Do not read a verdict from the text.');
@@ -56,8 +67,10 @@ export function parseVerdict(reply) {
     status: one(item.status, `status of ${item.id}`, ['fixed', 'withdrawn', 'open']),
     evidence: text(item.evidence, `evidence of ${item.id}`),
   }));
+  const twice = resolved.find((item, index) => resolved.findIndex((other) => other.id === item.id) !== index);
+  if (twice) refuse(`The verdict answers ${twice.id} more than once, so its state is unclear.`);
   const verdict = one(value.verdict, 'verdict', ['approve', 'changes']);
-  const blocking = findings.some((item) => item.severity === 'blocking') || resolved.some((item) => item.status === 'open');
+  const blocking = findings.some((item) => item.severity === 'blocking') || resolved.some((item) => item.status === 'open' && !isOptional(item.id));
   if (verdict === 'approve' && findings.some((item) => item.severity === 'blocking')) refuse('The verdict approves and also has a blocking finding.');
   if (verdict === 'approve' && blocking) refuse('The verdict approves and also leaves a finding open.');
   const needsFull = value.needsFull === undefined || value.needsFull === null ? null : text(value.needsFull, 'needsFull');
@@ -119,7 +132,7 @@ const doubt = (item, base, facts, first) => {
 /**
  * Follows a review back to the full review that it builds on. A review of a change counts only
  * with every link behind it, so one doubt breaks the chain. `facts` adds what Git says about a link:
- * { reachable, distance, patchOk, independent }.
+ * { reachable, inHistory, distance, patchOk, independent }. The same content in another history is reachable.
  */
 export function chainOf(handoffs, last, base, facts) {
   const links = [];
@@ -139,7 +152,9 @@ export function choosePrior(handoffs, base, facts) {
   const skipped = [];
   const usable = [];
   for (const item of handoffs) {
-    const { links, broken } = chainOf(handoffs, item, base, facts);
+    const chain = chainOf(handoffs, item, base, facts);
+    const { links } = chain;
+    const broken = chain.broken ?? (facts(item).inHistory === false ? 'its revision is not in the history of this candidate' : null);
     if (broken) skipped.push({ id: item.id, head: item.head, why: broken });
     else usable.push({ item, links, distance: facts(item).distance });
   }
@@ -164,6 +179,7 @@ export const callersOf = (delta) => {
 /**
  * Decides what the next verdict must cover. `delta` means the change since the earlier review, the open
  * findings and the callers. It needs positive evidence for every changed path. Any doubt gives `full`.
+ * `coverage` names, for each check, the changed `paths` that are in its known inputs.
  */
 export function decideScope({ prior, skipped = [], delta, areas, coverage, open = 0, asked = [] }) {
   if (!prior) {
@@ -180,6 +196,8 @@ export function decideScope({ prior, skipped = [], delta, areas, coverage, open 
     const strangers = change.references.filter((item) => !item.expected);
     if (strangers.length) reasons.push(`${change.path} is used outside its area, for example in ${strangers[0].path}:${strangers[0].line}.`);
     if (change.unsearchable) reasons.push(`The callers of ${change.path} are unclear: ${change.unsearchable}.`);
+    if (change.unproven) reasons.push(`${change.path} has no confirmed impact evidence: ${change.unproven}.`);
+    if (!coverage.some((check) => check.paths.includes(change.path))) reasons.push(`No check is known to read ${change.path}.`);
     // A check cannot change how the product behaves, so only its coverage matters.
     if (area?.kind === 'checks') continue;
     if (change.risks.length) reasons.push(`${change.path} touches ${change.risks.join(', ')}.`);
@@ -192,13 +210,11 @@ export function decideScope({ prior, skipped = [], delta, areas, coverage, open 
   for (const area of areas.filter((item) => delta.some((change) => change.area === item.id))) {
     if (area.proof) evidence.push(`${area.id}: ${area.proof}`);
     else reasons.push(`Area ${area.id} has no confirmed impact evidence: ${area.missing}.`);
-    const checks = coverage.filter((item) => item.area === area.id);
-    if (!checks.length) reasons.push(`No check covers area ${area.id}.`);
-    for (const check of checks) {
-      if (!check.ok) reasons.push(`Check ${check.id} of area ${area.id} has not passed: ${check.why}.`);
-      else if (check.notRun) reasons.push(`Check ${check.id} of area ${area.id} did not try ${plural(check.notRun, 'fault')} that an earlier run caught.`);
-      else evidence.push(`${area.id}: check ${check.id} passed on this content${check.caught ? `, ${plural(check.caught, 'fault')} caught, none lost` : ''}.`);
-    }
+  }
+  for (const check of coverage.filter((item) => item.paths.length)) {
+    if (!check.ok) reasons.push(`Check ${check.id} has not passed: ${check.why}.`);
+    else if (check.notRun) reasons.push(`Check ${check.id} did not try ${plural(check.notRun, 'fault')} that an earlier run caught.`);
+    else evidence.push(`Check ${check.id} reads ${check.paths.length === 1 ? check.paths[0] : plural(check.paths.length, 'changed file')} and passed on this content${check.caught ? `, ${plural(check.caught, 'fault')} caught, none lost` : ''}.`);
   }
   return { scope: reasons.length ? 'full' : 'delta', reasons, evidence };
 }
@@ -231,12 +247,14 @@ export function readinessOf({ candidate, ledger, chain, focused, finals, unclean
   const mine = reviewsOf(ledger, candidate);
   const last = mine.at(-1);
   const waiting = mine.filter((item) => !item.review);
-  const approved = last?.review?.status === 'complete' && last.review.verdict.verdict === 'approve' && chain?.broken === null;
+  const counts = last?.review?.status === 'complete' && last.review.verdict.verdict === 'approve' && chain?.broken === null;
+  // A later review of other content can leave a finding open. Going back to approved content does not close it.
+  const approved = counts && !ledger.open.length;
   if (!last) blockers.push(`No review of ${short(candidate.head)} was requested.`);
   else if (!last.review) blockers.push(`Review ${last.id} has no result yet.`);
   else if (last.review.status !== 'complete') blockers.push(`Review ${last.id} was ${last.review.status}: ${last.review.reason}.`);
   else if (last.review.verdict.verdict !== 'approve') blockers.push(`Review ${last.id} asks for changes.`);
-  else if (!approved) blockers.push(`Review ${last.id} does not count: ${chain?.broken ?? 'its chain was not checked'}.`);
+  else if (!counts) blockers.push(`Review ${last.id} does not count: ${chain?.broken ?? 'its chain was not checked'}.`);
   for (const item of waiting.filter((handoff) => handoff !== last)) blockers.push(`Review ${item.id} of the same revision has no result yet.`);
   for (const item of ledger.open) blockers.push(`Finding ${item.id} is open: ${item.title}`);
   for (const item of focused.filter((check) => !check.ok)) blockers.push(`Focused check ${item.id}: ${item.state}${item.why ? `, ${item.why}` : ''}.`);

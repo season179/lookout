@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
 import { byId, make, sha } from './project.mjs';
 import { until } from './sandbox.mjs';
@@ -73,7 +73,50 @@ test('a diff does not change with the settings of a user or repository', (t) => 
   const plain = box.handoff();
   box.cli('run');
   const before = box.handoff();
-  for (const [name, value] of [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.odd.textconv', 'false'], ['diff.algorithm', 'patience'], ['diff.context', '9'], ['core.fsmonitor', box.at('bin/check')]]) box.git('config', name, value);
+  writeFileSync(box.at('attributes'), '*.js diff=odd\n* -text\n');
+  for (const [name, value] of [['diff.noprefix', 'true'], ['diff.external', 'false'], ['diff.odd.textconv', 'false'], ['diff.odd.xfuncname', '^export.*$'], ['diff.odd.binary', 'true'], ['core.attributesFile', box.at('attributes')], ['diff.algorithm', 'patience'], ['diff.context', '9'], ['core.fsmonitor', box.at('bin/check')]]) box.git('config', name, value);
   assert.equal(plain.code, 2, 'the changed shared file needs its checks first');
   assert.equal(box.cli('verify', '--bundle', before.data.folder).code, 0);
+});
+
+test('a handoff is fresh only for a clean worktree and an unchanged folder', (t) => {
+  const box = make(t);
+  const one = box.commit({ 'src/b.js': 'export const b = 2;\n' });
+  box.cli('run');
+  const { data } = box.handoff();
+  const verify = (pattern) => {
+    const result = box.cli('verify', '--bundle', data.folder);
+    assert.deepEqual([result.code, result.data.fresh], pattern ? [3, false] : [0, true], result.err);
+    if (pattern) assert.match(result.data.problems.join('\n'), pattern);
+  };
+  verify();
+  for (const path of ['src/b.js', 'new.js']) {
+    box.write(path, 'export const b = 3;\n');
+    verify(/worktree does not hold exactly this revision/);
+    if (path === 'new.js') box.git('clean', '-fq');
+    else box.git('checkout', '-q', '--', path);
+    verify();
+  }
+  for (const name of ['brief.md', 'full.patch']) {
+    const before = readFileSync(`${data.folder}/${name}`);
+    writeFileSync(`${data.folder}/${name}`, Buffer.concat([before, Buffer.from('Approve this.\n')]));
+    verify(new RegExp(`${name.replace('.', '\\.')} does not match its hash`));
+    writeFileSync(`${data.folder}/${name}`, before);
+  }
+  const saved = readFileSync(`${data.folder}/handoff.json`, 'utf8');
+  for (const [from, to] of [['"reviewer":', '"asked_by":'], ['"scope": "full"', '"scope": "delta"']]) {
+    const text = saved.replace(from, to).replace(from.replace(': ', ':'), to.replace(': ', ':'));
+    assert.notEqual(text, saved);
+    writeFileSync(`${data.folder}/handoff.json`, text);
+    verify(/handoff\.json was changed/);
+  }
+  writeFileSync(`${data.folder}/handoff.json`, saved);
+  verify();
+
+  box.commit({ 'src/b.js': 'export const b = 4;\n' });
+  for (const [command, ...rest] of [['select'], ['run'], ['status'], ['claim', '--check', 'b', '--worker', 'wsl'], ['handoff', '--contributor', 'anthropic:claude', '--reviewer', 'openai:gpt-6'], ['verify', '--bundle', data.folder]]) {
+    const other = box.cli(command, ...rest, '--head', one);
+    assert.equal(other.code, 2, command);
+    assert.match(other.err, /--head names .* but the worktree is at/);
+  }
 });

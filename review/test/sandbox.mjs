@@ -1,5 +1,5 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,17 +8,25 @@ export const CLI = fileURLToPath(new URL('../lookout-review.mjs', import.meta.ur
 export const AUTHOR = 'anthropic:claude-opus';
 export const REVIEWER = 'google:gemini-neon';
 
-// A stand-in with the report format and exit code of @tanstack/oracles 0.0.11. It exits 0 even with gaps.
+// A stand-in with the options, the report format and the exit code of @tanstack/oracles 0.0.11. It exits 0 with gaps and
+// with unknown names, and its report does not show --source. An id is a position, so it can move to another fault.
 const GAPS = `#!/usr/bin/env node
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
-const value = (name) => args[args.indexOf(name) + 1];
+const values = (name) => args.flatMap((arg, index) => (arg === name ? [args[index + 1]] : []));
+const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
 appendFileSync(process.env.RUNS, 'gaps\\n');
-const faults = JSON.parse(readFileSync('oracles/faults.json', 'utf8'));
-const only = args.includes('--only') ? value('--only').split(',') : undefined;
-const results = Object.entries(faults).filter(([key]) => !only || only.includes(key)).map(([key, outcome]) => ({ key, outcome }));
-writeFileSync(value('--out') + '/results.json', JSON.stringify({ options: { only }, provisional: false, baseline: [{ failed: 0 }], nondeterministic: [], results }));
+const [out, source, mutants, gapsOf] = ['--out', '--source', '--mutants', '--gaps-of'].map((name) => values(name)[0]);
+const rows = Object.entries(read('oracles/faults.json')).map(([key, outcome], index) => ({ id: 'dates.js:M' + (index + 1), key, outcome }));
+if (mutants) for (const name of readdirSync(mutants).sort()) for (const { id, outcome } of read(mutants + '/' + name)) rows.push({ id: 'authored:' + id, key: 'src/dates.js#authored:' + id, outcome });
+const gaps = gapsOf && read(gapsOf + '/results.json').results.filter((row) => !['killed', 'uncovered'].includes(row.outcome)).map((row) => row.key);
+const names = values('--only').flatMap((value) => (value.includes('#') ? [value] : value.split(',')));
+const only = names.length || gaps ? [...new Set([...names, ...(gaps ?? [])])] : undefined;
+const results = rows.filter((row) => (!only || only.includes(row.id) || only.includes(row.key)) && (!source || row.key.startsWith(source)));
+writeFileSync(out + '/results.json', JSON.stringify({ options: { sources: ['src/dates.js'], only, gapsOf: gaps && { dir: gapsOf, count: gaps.length } }, provisional: false, baseline: [{ failed: 0 }], nondeterministic: [], results }));
+if (process.env.CRASH) process.exit(1);
 `;
+const TOOL = 'node_modules/@tanstack/oracles/oracle-gaps/index.mjs';
 // Records each real run. The names tell a test how the command must behave.
 const CHECK = `#!/usr/bin/env node
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -36,10 +44,12 @@ export function sandbox(t, { files, plan }) {
   const at = (name) => join(root, name);
   const repo = at('repo');
   for (const folder of ['repo', 'bin', 'home']) mkdirSync(at(folder));
-  for (const [name, text] of [['oracle-gaps', GAPS], ['check', CHECK]]) {
-    writeFileSync(at(`bin/${name}`), text);
-    chmodSync(at(`bin/${name}`), 0o755);
+  mkdirSync(dirname(at(TOOL)), { recursive: true });
+  for (const [name, text] of [[TOOL, GAPS], ['bin/check', CHECK]]) {
+    writeFileSync(at(name), text);
+    chmodSync(at(name), 0o755);
   }
+  symlinkSync(at(TOOL), at('bin/oracle-gaps'));
   writeFileSync(at('bin/package.json'), '{"type":"module"}');
   writeFileSync(at('runs'), '');
   const env = { PATH: `${at('bin')}:${process.env.PATH}`, HOME: at('home'), TMPDIR: tmpdir(), RUNS: at('runs'), GIT_CONFIG_GLOBAL: '/dev/null' };

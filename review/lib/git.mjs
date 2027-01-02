@@ -10,6 +10,8 @@ const DIFF = [
   '-c', 'diff.noprefix=false', '-c', 'diff.mnemonicPrefix=false', '-c', 'diff.algorithm=myers',
   '-c', 'diff.indentHeuristic=true', '-c', 'diff.context=3', '-c', 'diff.interHunkContext=0',
   '-c', 'diff.suppressBlankEmpty=false', '-c', 'diff.submodule=short',
+  // An empty tree instead of .gitattributes, so a local diff driver cannot change the header of a hunk (Git 2.43 or newer).
+  '-c', 'attr.tree=4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-c', 'core.attributesFile=/dev/null',
   'diff', '-O/dev/null', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color',
   '--src-prefix=a/', '--dst-prefix=b/', '--ignore-submodules=none',
 ];
@@ -138,11 +140,25 @@ export function requireClean(repo, head, tree) {
   if (tree !== git(repo.top, ['rev-parse', `${head}^{tree}`])) refuse('The worktree has an edit that git status does not show.');
 }
 
+/** The content of several blobs, in the same order. */
+export function blobsOf(run, ids) {
+  if (!ids.length) return [];
+  const out = run(['cat-file', '--batch'], { input: `${ids.join('\n')}\n`, raw: true });
+  let at = 0;
+  return ids.map((id) => {
+    const end = out.indexOf(10, at);
+    const [, type, size] = out.subarray(at, end).toString().split(' ');
+    if (type !== 'blob') refuse(`Git cannot read ${id}.`);
+    at = end + 2 + Number(size);
+    return out.subarray(end + 1, end + 1 + Number(size));
+  });
+}
+
 /** Lines that contain one of `words`, from a commit or from a snapshot. */
-export function search(run, words, { at, regex = false, paths = [] } = {}) {
+export function search(run, words, { at, paths = [] } = {}) {
   if (words.length === 0) return [];
   const out = run(
-    ['grep', '-nIz', '--full-name', regex ? '-E' : '-F', ...words.flatMap((word) => ['-e', word]),
+    ['grep', '-nIzi', '--full-name', '-F', ...words.flatMap((word) => ['-e', word]),
       ...(at ? [at] : ['--cached']), '--', ...(paths.length ? paths : ['.'])],
     { codes: [0, 1] },
   );

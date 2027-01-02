@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { finding, sandbox } from './sandbox.mjs';
 
-export const environment = { commands: [['node', '--version']], env: ['RUNS'] };
+export const environment = { commands: [['node', '--version']], env: ['RUNS', 'CRASH'] };
 export const hold = { ...environment, env: ['RUNS', 'HOLD', 'TOUCH'] };
 export const PLAN = {
   schema: 1,

@@ -34,6 +34,9 @@ test('dashboard case: one topic returns in five of six reviews', () => {
   assert.equal(result.decisions.every((item) => item.scope === 'full' && !item.deltaAfter), true);
   assert.deepEqual(result.decisions.filter((item) => item.steered).map((item) => item.at), ['204-205', '373-374']);
   assert.deepEqual(result.topics.map(({ topic, reviews, of, findings }) => [topic, reviews, of, findings]), [['failure recovery', 5, 6, 8], ['narrow layout', 4, 6, 7]]);
+  const needed = Object.fromEntries(result.repeats.map((item) => [`${item.check} ${item.revision}`, item.needed]));
+  for (const name of ['focused tests r10', 'lint r10']) assert.match(needed[name], /covered only a part/, 'a partial run says nothing about a duplicate');
+  assert.equal(needed['typecheck r10'], null);
   assert.equal(result.recommendation.id, 'cover-the-whole-topic');
   assert.match(result.recommendation.action, /"failure recovery"/);
   assert.deepEqual(result.time.ready, [], 'unknown readiness stays empty');
@@ -91,20 +94,109 @@ test('the decisions change with the facts', () => {
   assert.throws(() => change((copy, event) => (event('186-187').revision = 'r9')), /unknown revision/);
 });
 
+const change = (path, more = {}) => ({ path, area: 'text', risks: [], references: [], ...more });
+/** Three revisions of one text: a full review, then two reviews that cover only the change. */
+const small = (edit = () => {}) => {
+  const at = (name) => value.events.find((event) => event.at === name);
+  const passed = (...names) => names.map((check) => ({ check, result: 'passed' }));
+  const value = {
+    schema: 1, name: 'small', clock: 'test', base: 'base', contributors: ['anthropic:claude'], finals: ['all'],
+    areas: [{ id: 'text', kind: 'code', proof: 'Only the page shows it.', missing: null, checks: ['page'] }],
+    revisions: [{ id: 'a', parent: 'base', delta: [] }, { id: 'b', parent: 'a', delta: [change('one')] }, { id: 'c', parent: 'b', delta: [change('one')] }],
+    events: [
+      { at: '1', kind: 'author', from: 0, to: 60, delivers: 'a', runs: passed('page') },
+      { at: '2', kind: 'review', from: 60, to: 120, revision: 'a', reviewer: 'google:gemini', outcome: 'changes', scope: 'full', findings: [{ id: 'F1', severity: 'blocking', topic: 't' }] },
+      { at: '3', kind: 'author', from: 120, to: 180, delivers: 'b', runs: passed('page') },
+      { at: '4', kind: 'review', from: 180, to: 240, revision: 'b', reviewer: 'google:gemini', outcome: 'changes', scope: 'delta', prior: '2', findings: [{ id: 'F1', severity: 'blocking', topic: 'u' }] },
+      { at: '5', kind: 'author', from: 240, to: 300, delivers: 'c', runs: passed('page') },
+      { at: '6', kind: 'review', from: 300, to: 360, revision: 'c', reviewer: 'google:gemini', outcome: 'approve', scope: 'delta', prior: '4' },
+      { at: '7', kind: 'check', from: 300, to: 420, revision: 'c', runs: passed('all') },
+    ],
+  };
+  edit(value, at);
+  return replay(value);
+};
+
+test('a recorded revision is ready only with a valid last approval and complete final checks', () => {
+  const ready = (edit) => small(edit).time.ready;
+  assert.deepEqual(ready(), [{ revision: 'c', minutes: 7 }]);
+  assert.deepEqual(small().decisions.map((item) => [item.scope, item.prior]), [['full', null], ['delta', '2'], ['delta', '4']], 'a chain of small reviews holds');
+  for (const [why, edit] of Object.entries({
+    'the reviewer shares a company': (value, at) => (at('6').reviewer = 'anthropic:claude-opus'),
+    'a review in the chain shares a company': (value, at) => (at('4').reviewer = 'anthropic:claude-opus'),
+    'the first review was partial': (value, at) => (at('2').outcome = 'partial'),
+    'the first review was itself small': (value, at) => Object.assign(at('2'), { scope: 'delta', prior: '0' }, value.events.push({ at: '0', kind: 'review', from: 0, to: 1, revision: 'a', reviewer: 'google:gemini', outcome: 'cancelled' })),
+    'a later review rejects it': (value) => value.events.push({ at: '8', kind: 'review', from: 420, to: 480, revision: 'c', reviewer: 'google:gemini', outcome: 'changes', scope: 'full', findings: [] }),
+    'a later review ends at the same time': (value) => value.events.push({ at: '8', kind: 'review', from: 300, to: 360, revision: 'c', reviewer: 'google:gemini', outcome: 'changes', scope: 'full', findings: [] }),
+    'the final check fails later': (value) => value.events.push({ at: '8', kind: 'check', from: 420, to: 480, revision: 'c', runs: [{ check: 'all', result: 'failed' }] }),
+    'the time of the final check is unknown': (value, at) => Object.assign(at('7'), { from: null, to: null }),
+    'the final check covered a part': (value, at) => (at('7').runs[0].partial = 'one file'),
+    'the final check ran on another revision': (value, at) => (at('7').revision = 'b'),
+  })) assert.deepEqual(ready(edit), [], why);
+});
+
+test('a replay keeps every doubt about a file and never fills in a missing time', () => {
+  const last = (edit) => small((value, at) => {
+    at('4').outcome = 'cancelled';
+    at('6').prior = '2';
+    edit?.(value, at);
+  }).decisions.at(-1);
+  assert.deepEqual([last().scope, last().prior, last().files], ['delta', '2', ['one']]);
+  for (const [index, more, reason] of [
+    [1, { risks: ['timing'] }, /touches timing/], [2, { risks: ['timing'] }, /touches timing/],
+    [1, { area: null }, /in no area/], [2, { area: null }, /in no area/],
+    [1, { shared: 'settings' }, /is shared/], [1, { unsearchable: 'a short name' }, /callers .* unclear/], [1, { unproven: 'no user' }, /no confirmed impact evidence/], [1, { unusual: 'its mode changed' }, /its mode changed/],
+    [1, { references: [{ path: 'x', line: 1, expected: false }] }, /used outside its area/],
+  ]) {
+    const decision = last((value) => (value.revisions[index].delta = [change('one', more)]));
+    assert.equal(decision.scope, 'full', JSON.stringify(more));
+    assert.match(decision.reasons.join(), reason);
+  }
+
+  // No end is known for this run, so no decision can use it, and no order is claimed.
+  const unknown = last((value, at) => {
+    at('5').runs = [];
+    value.events.push({ at: '9', kind: 'check', from: null, to: null, revision: 'c', runs: [{ check: 'page', result: 'passed' }] });
+  });
+  assert.match(unknown.reasons.join(), /page has not passed: no result is recorded/);
+  // It ended before the review started, so it cannot explain why the review was cancelled.
+  const gap = (endedBefore) => small((value, at) => {
+    Object.assign(at('4'), { outcome: 'cancelled', findings: [] });
+    at('6').prior = '2';
+    value.events.push({ at: '9', kind: 'check', from: null, to: null, ...(endedBefore === null ? {} : { endedBefore }), revision: 'b', runs: [{ check: 'faults', result: 'failed', faults: { x: 'survived' } }] });
+  }).early;
+  assert.deepEqual([gap(170).length, gap(180).length, gap(null).length, gap(200).length], [0, 0, 0, 1]);
+
+  assert.throws(() => small((value) => value.events.forEach((event) => Object.assign(event, { from: null, to: null }))), /at least one event with a start and an end/);
+  assert.throws(() => small((value, at) => (at('3').endedBefore = 170)), /unclear end/);
+  assert.throws(() => small((value, at) => delete at('6').prior), /Name the review that it builds on/);
+  assert.throws(() => small((value, at) => (at('6').prior = '6')), /which ended before it/);
+
+  // Events with equal times give the same answer in every order.
+  const mixed = Array.from({ length: 30 }, (unused, seed) => JSON.stringify(small((value) => {
+    const next = random(seed);
+    for (const [name, result] of [['8', 'passed'], ['9', 'failed'], ['10', 'passed']]) value.events.push({ at: name, kind: 'check', from: 300, to: 420, revision: 'c', runs: [{ check: 'all', result }] });
+    value.events = value.events.map((event) => [next(), event]).sort((a, b) => a[0] - b[0]).map(([, event]) => event);
+  })));
+  assert.equal(new Set(mixed).size, 1);
+  assert.deepEqual(JSON.parse(mixed[0]).time.ready, [], 'with equal times, the failure counts as the later result');
+});
+
 test('schedule case as a real Git history through the public commands', (t) => {
   const environment = { commands: [['node', '--version']], env: ['RUNS'] };
   const faults = (early) => JSON.stringify({ 'earlier-1': 'killed', 'earlier-2': 'killed', ...(early ? { 'early-trigger': early } : {}) });
+  const plan = (names) => ({
+    schema: 1,
+    areas: [{ id: 'list-oracle', kind: 'checks', paths: ['oracles/**'], witness: { file: 'vitest.config.js', contains: "include: ['oracles/**/*.oracle.js']" }, evidence: 'Only the test runner finds these files.' }],
+    checks: [
+      { id: 'focused-faults', stage: 'focused', suite: 'list', targeted: true, report: 'oracle-gaps', argv: ['oracle-gaps', '--package', '.', '--only', names, '--out', '{report}'], inputs: ['oracles/**', 'src/slot.js'], environment },
+      { id: 'scan', stage: 'focused', argv: ['check', 'scan', 'src/scan.js'], inputs: ['src/scan.js'], environment },
+      { id: 'full-faults', stage: 'final', suite: 'list', report: 'oracle-gaps', argv: ['oracle-gaps', '--package', '.', '--out', '{report}'], environment },
+    ],
+  });
   const box = sandbox(t, {
     files: { 'src/slot.js': 'export const slot = 1;\n', 'src/scan.js': "import { slot } from './slot.js';\nexport const scan = slot;\n", 'oracles/faults.json': faults(), 'oracles/list.oracle.js': 'export const law = 1;\n', 'oracles/list.md': 'Law.\n', 'vitest.config.js': "export default { include: ['oracles/**/*.oracle.js'] };\n" },
-    plan: {
-      schema: 1,
-      areas: [{ id: 'list-oracle', kind: 'checks', paths: ['oracles/**'], witness: { file: 'vitest.config.js', contains: "include: ['oracles/**/*.oracle.js']" }, evidence: 'Only the test runner finds these files.' }],
-      checks: [
-        { id: 'focused-faults', stage: 'focused', suite: 'list', targeted: true, report: 'oracle-gaps', argv: ['oracle-gaps', '--package', '.', '--only', 'earlier-1,earlier-2,early-trigger', '--out', '{report}'], inputs: ['oracles/**', 'src/slot.js'], environment },
-        { id: 'scan', stage: 'focused', argv: ['check', 'scan', 'src/scan.js'], inputs: ['src/scan.js'], environment },
-        { id: 'full-faults', stage: 'final', suite: 'list', report: 'oracle-gaps', argv: ['oracle-gaps', '--package', '.', '--out', '{report}'], environment },
-      ],
-    },
+    plan: plan('earlier-1,earlier-2'),
   });
   const shape = Object.fromEntries(load('schedule').revisions.map((item) => [item.id, item.delta.map((change) => change.path)]));
   assert.deepEqual(shape.r3, ['oracles/list.oracle.ts', 'oracles/list.md'], 'this history has the shape of the real one');
@@ -116,6 +208,7 @@ test('schedule case as a real Git history through the public commands', (t) => {
   box.record(first, { verdict: 'changes', findings: [finding('F1', { topic: 'declared test states' }), finding('F2', { topic: 'stated limits' })] });
 
   // r2 has a fault that nothing catches, so its review cannot start. In the real case it did, and was cancelled.
+  box.savePlan(plan('earlier-1,earlier-2,early-trigger'));
   box.commit({ 'oracles/list.oracle.js': 'export const law = 3;\n', 'oracles/list.md': 'Law and limits.\n', 'oracles/faults.json': faults('survived') });
   assert.equal(box.cli('run').code, 3);
   assert.match(box.handoff().err, /not caught: early-trigger/);

@@ -3,14 +3,17 @@ import { randomBytes } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { arch, homedir, hostname, platform } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
-import { createExclusive, readJson, realPath, refuse, sha256 } from './util.mjs';
+import { gapsTool } from './gaps.mjs';
+import { Refusal, createExclusive, readJson, realPath, refuse, sha256 } from './util.mjs';
 
-// A check gets these variables and the ones its plan names. Others stay out, so they cannot change a result unseen.
-const BASE_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TERM', 'NVM_DIR', 'PNPM_HOME'];
-const SHOWN_ENV = ['LANG', 'LC_ALL', 'TZ'];
+// A check gets these variables and the ones its plan names. Each one is part of its environment, because
+// PATH or HOME can select another tool. Others stay out, so they cannot change a result unseen.
+const BASE_ENV = ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'NVM_DIR', 'PNPM_HOME'];
 
-const childEnv = (names = []) =>
-  Object.fromEntries([...BASE_ENV, ...names].filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]]));
+const childEnv = (names = []) => ({
+  TERM: 'dumb',
+  ...Object.fromEntries([...BASE_ENV, ...names].filter((name) => process.env[name] !== undefined).map((name) => [name, process.env[name]])),
+});
 
 function programOf(name, cwd) {
   const places = name.includes('/') ? [resolve(cwd, name)] : (process.env.PATH ?? '').split(delimiter).map((folder) => join(folder, name));
@@ -27,6 +30,7 @@ function programOf(name, cwd) {
 export function environmentOf(check, top) {
   const cwd = resolve(top, check.cwd ?? '.');
   const parts = { host: hostname(), system: `${platform()} ${arch()}`, program: programOf(check.argv[0], cwd) };
+  if (check.gaps) parts['oracle-gaps'] = gapsTool(check.argv, cwd, top, programOf);
   for (const command of check.environment?.commands ?? []) {
     const run = spawnSync(command[0], command.slice(1), { cwd, env: childEnv(check.environment.env), encoding: 'utf8', timeout: 30_000 });
     if (run.error || run.status !== 0) refuse(`Check ${check.id}: cannot read its environment with ${command.join(' ')}.`);
@@ -37,9 +41,18 @@ export function environmentOf(check, top) {
     if (!existsSync(path) || !statSync(path).isFile()) refuse(`Check ${check.id}: its environment file ${file} is missing. Install the dependencies first.`);
     parts[`file ${file}`] = sha256(readFileSync(path));
   }
-  for (const name of [...SHOWN_ENV, ...(check.environment?.env ?? [])])
+  for (const name of [...BASE_ENV, ...(check.environment?.env ?? [])])
     parts[`env ${name}`] = process.env[name] === undefined ? 'unset' : sha256(process.env[name]).slice(0, 16);
   return parts;
+}
+/** The environment now, or why it cannot be read. One missing file must not hide the state of other checks. */
+export function environmentNow(check, top) {
+  try {
+    return environmentOf(check, top);
+  } catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    return { unreadable: error.message };
+  }
 }
 export const environmentChange = (before, after) =>
   [...new Set([...Object.keys(before), ...Object.keys(after)])].find((name) => before[name] !== after[name]);
@@ -56,11 +69,11 @@ const signalable = (pid) => {
 };
 export function lifeOf(claim) {
   if (claim.worker) return 'reported elsewhere';
-  if (claim.host !== hostname()) return `unknown: started on ${claim.host}`;
+  // The name of a machine can change while a check runs, so the process counts first.
   const start = signalable(claim.pid) ? startOf(claim.pid) : null;
   if (start && start === claim.started) return 'alive';
   if (!start && signalable(-claim.pid)) return 'its process ended, but a child still runs';
-  return 'dead';
+  return claim.host === hostname() ? 'dead' : `unknown: started on ${claim.host}`;
 }
 
 /** One folder per run identity. Files are only added, so a number has one owner for ever. */
@@ -76,6 +89,16 @@ export function jobStore(folder) {
 const latest = (names) => Math.max(0, ...names.map((name) => Number(/^(\d+)\.claim\.json$/.exec(name)?.[1] ?? 0)));
 
 /**
+ * The last turn, in the same way as `acquire` reads it, or null if the work is free. A turn ends with one file.
+ * It holds the result or the release, so the two can never disagree.
+ */
+export function lastTurn(store) {
+  const turn = latest(store.list());
+  const result = turn ? store.read(`${turn}.result`) : null;
+  return !turn || result?.state === 'released' ? null : { turn, claim: store.read(`${turn}.claim`), result };
+}
+
+/**
  * Takes the right to run, or says why not. Each `yield` is one file operation,
  * so a test can try every order of several workers on this same code.
  */
@@ -88,15 +111,12 @@ export function* acquire(claim, reuse) {
       let result = yield ['read', `${turn}.result`];
       if (!result) {
         const owner = yield ['read', `${turn}.claim`];
-        const released = yield ['read', `${turn}.released`];
-        if (!released) {
-          const life = yield ['alive', owner];
-          if (life !== 'dead') return { state: 'running', turn, owner, life };
-        }
+        const life = yield ['alive', owner];
         // The owner can finish between the two reads.
         result = yield ['read', `${turn}.result`];
+        if (!result && life !== 'dead') return { state: 'running', turn, owner, life };
       }
-      if (result) {
+      if (result && result.state !== 'released') {
         const use = reuse(result, turn === seen);
         if (use.state !== 'rerun') return { ...use, turn, result };
       }
@@ -110,30 +130,52 @@ export function drive(steps, store) {
   return step.value;
 }
 
-/** Turns a tool report into one outcome per fault. An exit code alone never decides. */
-export function readReport(kind, path) {
+const casesOf = (value) =>
+  value && typeof value === 'object' && !Array.isArray(value) && Object.values(value).every((item) => typeof item === 'string' && item) ? value : null;
+const listed = (names) => names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '');
+const noResult = (names) => `the report has no result for ${listed(names)}. Use the key of a fault, or authored:ID with --mutants`;
+/** Turns a tool report into one outcome per fault. An exit code alone never decides. `names` are the faults that the command asked for. */
+export function readReport(kind, path, names = []) {
   const report = readJson(kind === 'oracle-gaps' ? join(path, 'results.json') : path);
   const incomplete = (why) => ({ complete: false, why, cases: {} });
   if (!report) return incomplete('the command wrote no report');
   if (kind === 'cases') {
-    const cases = report.cases;
-    if (!cases || typeof cases !== 'object' || Object.values(cases).some((item) => typeof item !== 'string')) return incomplete('the report has no cases');
+    const cases = casesOf(report.cases);
+    if (!cases) return incomplete('the report has no list of faults with their outcomes');
     return { complete: report.complete === true, why: report.complete === true ? null : 'the report is not marked complete', partial: report.partial !== false, cases };
   }
-  if (!Array.isArray(report.results)) return incomplete(`the gap check ended as ${report.status ?? 'unknown'}`);
+  if (!Array.isArray(report.results) || (report.status && report.status !== 'completed')) return incomplete(`the gap check ended as ${report.status ?? 'unknown'}`);
   const { only, sample, diffBase, gapsOf, noMutants } = report.options ?? {};
   const cases = {};
+  const ids = {};
   for (const item of report.results) {
     if (item.probeGuard) continue;
-    if (!item.key || cases[item.key] !== undefined) return incomplete('the report names a fault twice or not at all');
+    if (!item.key || cases[item.key] !== undefined || typeof item.outcome !== 'string') return incomplete('the report names a fault twice or not at all');
     cases[item.key] = item.outcome;
+    if (item.id) ids[item.id] = item.key;
   }
-  const failing = (report.baseline ?? []).some((file) => file.failed > 0);
+  const chosen = Array.isArray(only) ? only : [];
+  // The tool only writes a note about a name that it does not know, and still exits 0.
+  const missing = [...new Set([...names, ...chosen])].filter((name) => cases[name] === undefined && ids[name] === undefined);
+  const baseline = Array.isArray(report.baseline) ? report.baseline : [];
+  const failing = baseline.some((file) => file.failed !== 0);
   const why = !report.options ? 'the report does not say what it selected'
     : noMutants ? 'no fault was tried'
-      : report.provisional || failing ? 'its baseline failed'
-        : report.nondeterministic?.length ? 'its baseline is not deterministic' : null;
-  return { complete: !why, why, partial: Boolean(only || sample || diffBase || gapsOf), cases };
+      : !baseline.length ? (missing.length ? noResult(missing) : 'it ran no test without a fault first')
+        : report.provisional || failing ? 'its baseline failed'
+          : report.nondeterministic?.length ? 'its baseline is not deterministic'
+            : names.some((name) => !chosen.includes(name)) ? 'the report is for another selection of faults' : null;
+  return { complete: !why, why, partial: Boolean(chosen.length || sample || diffBase || gapsOf), cases, ids, missing };
+}
+/** True if the faults of a result say something about the tests. A failed or broken run says nothing. */
+export const teaches = (result) => result.state === 'finished' && result.exitCode === 0 && result.report?.complete === true;
+/** Adds what the earlier runs of the suite say about a report. `entries` are their saved faults. */
+function withHistory(check, report, entries) {
+  const { cases, ids = {} } = report;
+  // An id such as price.ts:M3 is a position. After an edit, it can name another fault, and hide the one that it named before.
+  const moved = (check.gaps?.names ?? []).filter((name) => ids[name]).flatMap((id) =>
+    [...new Set(entries.map((entry) => entry.ids?.[id]))].filter((was) => was && was !== ids[id] && cases[was] === undefined).map((was) => ({ id, was, now: ids[id] })));
+  return { ...report, ...compareFaults(knownFaults(entries), cases, { full: !check.targeted && !report.partial }), moved };
 }
 
 const GAP = (outcome) => outcome !== 'killed' && outcome !== 'uncovered';
@@ -146,7 +188,7 @@ export function compareFaults(before, now, { full, retired = {} }) {
     retired: gone.filter((name) => retired[name]).sort(),
     gaps: Object.keys(now).filter((name) => GAP(now[name])).sort(),
     repaired: Object.keys(now).filter((name) => now[name] === 'killed' && before[name] !== undefined && GAP(before[name])).sort(),
-    notRun: caught.filter((name) => now[name] === undefined && !full).length,
+    notRun: caught.filter((name) => now[name] === undefined && !full && !retired[name]).length,
   };
 }
 /** Every fault that some earlier complete run of the suite caught, and the latest outcome of the others. */
@@ -166,21 +208,28 @@ export function judge(check, result, { retired = {}, known = {} } = {}) {
   if (!report?.complete) return { ok: false, state: 'incomplete', why: report?.why ?? 'there is no report' };
   if (report.partial && !check.targeted) return { ok: false, state: 'incomplete', why: 'the report covers only some faults' };
   const { lost } = compareFaults(known, report.cases, { full: !check.targeted && !report.partial, retired });
-  const list = (names) => names.slice(0, 3).join(', ') + (names.length > 3 ? ` and ${names.length - 3} more` : '');
-  if (lost.length) return { ok: false, state: 'failed', why: `lost coverage of ${list(lost)}` };
-  if (report.gaps.length) return { ok: false, state: 'failed', why: `not caught: ${list(report.gaps)}` };
+  if (lost.length) return { ok: false, state: 'failed', why: `lost coverage of ${listed(lost)}` };
+  const missing = (report.missing ?? []).filter((name) => !retired[name]);
+  if (missing.length) return { ok: false, state: 'incomplete', why: noResult(missing) };
+  const moved = (report.moved ?? []).find((item) => !retired[item.was]);
+  if (moved) return { ok: false, state: 'incomplete', why: `${moved.id} now names another fault, ${moved.now}. Before, it was ${moved.was}. Use the key of a fault, because an id can move` };
+  if (report.gaps.length) return { ok: false, state: 'failed', why: `not caught: ${listed(report.gaps)}` };
   if (!Object.values(report.cases).includes('killed')) return { ok: false, state: 'incomplete', why: 'the report shows no caught fault' };
   return { ok: true, state: 'passed', why: null };
 }
 
-/** Whether a saved result still counts for the current environment and time. */
-export function stillValid(check, result, { environment, now, maxAgeHours, retired, known }) {
+/** Whether a saved result still counts for the current environment, content and time. */
+export function stillValid(check, result, { environment, tree, now, maxAgeHours, retired, known }) {
   const verdict = judge(check, result, { retired, known });
   if (!verdict.ok) return verdict;
   const age = now - result.finishedAt;
   if (age < 0) return { ok: false, state: 'stale', why: 'its time is in the future. Check the clock' };
   if (age > maxAgeHours * 3_600_000) return { ok: false, state: 'stale', why: `it is older than ${maxAgeHours} hours` };
-  if (!result.worker) {
+  if (result.worker) {
+    // Nobody here can see what changed on the other machine, so its answer is only for the exact content that it ran on.
+    if (result.tree !== tree) return { ok: false, state: 'stale', why: `${result.worker} reported it for other content, and its environment cannot be checked here` };
+  } else if (environment.unreadable) return { ok: false, state: 'stale', why: environment.unreadable };
+  else {
     const change = environmentChange(result.environment, environment);
     if (change) return { ok: false, state: 'stale', why: `its environment changed: ${change}` };
   }
@@ -215,11 +264,11 @@ export function startWorker(script, job) {
  * Runs inside the worker: claim, run, check that the content stayed the same, save.
  * `look` returns the identity of the check for the content that is there now.
  */
-export async function work({ check, look, folder, reuse, base, head, task, retry, before, onSaved, tell }) {
+export async function work({ check, look, folder, reuse, base, head, task, retry, history, onSaved, tell }) {
   const first = look();
   const store = jobStore(folder(first.key));
   const claim = { check: check.id, task, host: hostname(), pid: process.pid, started: startOf(process.pid), at: Date.now(), token: randomBytes(8).toString('hex'), retry };
-  const got = drive(acquire(claim, (result, same) => reuse(result, same, first.environment)), store);
+  const got = drive(acquire(claim, (result, same) => reuse(result, same, first)), store);
   tell({ ...got, key: first.key });
   if (got.state !== 'claimed') return;
   const report = store.path(`${got.turn}.report`);
@@ -258,16 +307,15 @@ export async function work({ check, look, folder, reuse, base, head, task, retry
   if (change) ended ??= { state: 'void', why: `its environment changed during the run: ${change}` };
   const result = { state: 'finished', why: null, ...ended, check: check.id, task, turn: got.turn, exitCode: exit.code ?? null, startedAt: at, finishedAt: Date.now(), seconds, environment: first.environment, tree: first.tree, log, logSha256: sha256(readFileSync(log)) };
   if (check.report && result.state === 'finished') {
-    const read = readReport(check.report, report);
-    result.report = { ...read, ...compareFaults(before(), read.cases, { full: !check.targeted && !read.partial }) };
+    result.report = withHistory(check, readReport(check.report, report, check.gaps?.names), history());
   }
-  store.create(`${got.turn}.result`, result);
-  onSaved(result, first.key);
+  // Someone can have released this turn from another machine. Then the result does not count.
+  if (store.create(`${got.turn}.result`, result)) onSaved(result, first.key);
   tell({ state: 'done', result });
 }
 
 /** Saves the structured answer of a job that an agent or another machine ran. */
-export function resultFrom(check, answer, { claim, turn, tree, head, before }) {
+export function resultFrom(check, answer, { claim, turn, tree, head, history }) {
   const expect = { token: claim.token, check: check.id, head, tree };
   for (const [name, value] of Object.entries(expect)) if (answer?.[name] !== value) refuse(`The answer has ${name} ${JSON.stringify(answer?.[name])}, but this job is for ${JSON.stringify(value)}.`);
   if (answer.complete !== true) refuse('The answer is not marked "complete": true. Release the job if its worker stopped.');
@@ -275,9 +323,10 @@ export function resultFrom(check, answer, { claim, turn, tree, head, before }) {
   if (typeof answer.host !== 'string' || !answer.host.trim() || typeof answer.evidence !== 'string' || !answer.evidence.trim()) refuse('The answer needs "host" and "evidence".');
   const result = { state: 'finished', why: null, check: check.id, task: claim.task, turn, worker: claim.worker, host: answer.host, evidence: answer.evidence, exitCode: answer.exitCode, startedAt: claim.at, finishedAt: Date.now(), seconds: null, environment: { host: answer.host }, tree };
   if (check.report) {
-    const cases = answer.cases && typeof answer.cases === 'object' ? answer.cases : {};
-    const partial = answer.partial !== false;
-    result.report = { complete: Object.keys(cases).length > 0, why: Object.keys(cases).length ? null : 'the answer lists no faults', partial, cases, ...compareFaults(before(), cases, { full: !check.targeted && !partial }) };
+    const cases = casesOf(answer.cases) ?? refuse('The answer needs "cases", an object with one outcome for each fault.');
+    const keys = Object.keys(cases);
+    const missing = (check.gaps?.names ?? []).filter((name) => cases[name] === undefined && !keys.some((key) => key.endsWith(`#${name}`)));
+    result.report = withHistory(check, { complete: keys.length > 0, why: keys.length ? null : 'the answer lists no faults', partial: answer.partial !== false, cases, missing }, history());
   }
   return result;
 }

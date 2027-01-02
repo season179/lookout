@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import test from 'node:test';
-import { FILES, byId, make } from './project.mjs';
+import { FILES, PLAN, byId, make } from './project.mjs';
 import { until } from './sandbox.mjs';
 
 test('equal work has one owner, and needed repeats still run', async (t) => {
@@ -61,8 +61,30 @@ test('work on another machine has one reservation and needs a structured answer'
   assert.match(readFileSync(handoff.data.brief, 'utf8'), /Reported by wsl, not run on this machine/);
   assert.equal(box.runs('gaps'), 0);
 
-  box.commit({ 'oracles/dates.md': 'y\n' });
+  // The same inputs in another commit: nobody here can see what changed on the other machine.
+  box.commit({ 'src/b.js': 'export const b = 9;\n' });
+  const moved = byId(box.cli('status').data.focused, 'faults');
+  assert.deepEqual([moved.state, moved.ok], ['stale', false]);
+  assert.match(moved.why, /reported it for other content/);
+
   const lost = box.cli('claim', '--check', 'faults', '--worker', 'wsl');
+  assert.equal(lost.code, 0, lost.err);
   assert.equal(box.cli('release', '--job', lost.data.job, '--reason', 'the worker disappeared').code, 0);
+  assert.equal(byId(box.cli('status').data.focused, 'faults').state, 'not run');
+  writeFileSync(box.at('late.json'), JSON.stringify({ ...good, ...lost.data.answer, host: 'wsl', evidence: 'late', cases: good.cases }));
+  assert.match(box.cli('finish', '--job', lost.data.job, '--result', box.at('late.json')).err, /was released/, 'an answer after the release does not count');
+  assert.match(box.cli('release', '--job', lost.data.job, '--reason', 'again').err, /was released/);
   assert.equal(box.cli('run').data.results.find((item) => item.id === 'faults').action, 'ran');
+});
+
+test('a claim looks at the environment of now, not at the one of the saved result', (t) => {
+  const box = make(t, { ...PLAN, checks: [{ ...PLAN.checks[1], environment: { ...PLAN.checks[1].environment, env: ['RUNS', 'MODE'] } }, ...PLAN.checks.slice(3)] });
+  box.env.MODE = 'v1';
+  box.commit({ 'src/b.js': 'export const b = 2;\n' });
+  assert.equal(box.cli('run').code, 0);
+  assert.equal(box.cli('claim', '--check', 'b', '--worker', 'wsl').data.state, 'reused');
+  box.env.MODE = 'v2';
+  assert.equal(byId(box.cli('status').data.focused, 'b').state, 'stale');
+  const claimed = box.cli('claim', '--check', 'b', '--worker', 'wsl');
+  assert.deepEqual([claimed.code, claimed.data.state], [0, 'claimed']);
 });

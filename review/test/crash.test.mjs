@@ -20,6 +20,9 @@ test('a killed worker blocks a repeat while its child runs, and then frees the w
   await until(() => box.runs('a') >= before && execSync(`ps -ax -o pgid=`, { encoding: 'utf8' }).split('\n').filter((line) => Number(line) === pid).length > 1, 'the check to start');
   process.kill(pid, 'SIGKILL');
   await until(() => byId(box.cli('status').data.focused, 'a').why.includes('child still runs'), 'the worker to end');
+  const orphan = box.cli('release', '--job', started.job, '--reason', 'the worker is gone');
+  assert.deepEqual([orphan.code, /a child still runs/.test(orphan.err)], [2, true], orphan.err);
+  assert.doesNotThrow(() => process.kill(-pid, 0), 'a refused release stops nothing');
   assert.equal(run().action, 'already running', 'the check itself still runs, so nothing repeats it');
   process.kill(-pid, 'SIGKILL');
   await until(() => byId(box.cli('status').data.focused, 'a').state === 'crashed', 'the child to end');
@@ -29,6 +32,10 @@ test('a killed worker blocks a repeat while its child runs, and then frees the w
   writeFileSync(box.at('hold'), '');
   box.write('src/a.js', FILES['src/a.js'] + '// stop\n');
   const live = box.cli('run', '--only', 'a', '--background').data.results[0];
-  assert.equal(box.cli('release', '--job', live.job, '--reason', 'wrong branch').code, 0);
+  const refused = box.cli('release', '--job', live.job, '--reason', 'wrong branch');
+  assert.equal(refused.code, 2);
+  const owner = Number(/kill (\d+)/.exec(refused.err)[1]);
+  assert.equal(byId(box.cli('status').data.focused, 'a').state, 'running', 'a release never stops work');
+  process.kill(owner, 'SIGTERM');
   await until(() => byId(box.cli('status').data.focused, 'a').state === 'cancelled', 'the job to stop');
 });
