@@ -354,6 +354,8 @@ struct SteeringTests {
             group.addTask { await stallClocks() }
             group.addTask { await stallOldCommands() }
             group.addTask { await stallClockAfterMessage() }
+            group.addTask { await stallLeads() }
+            group.addTask { await stallsBesideApprovals() }
             for seed in seeds { group.addTask { await stallSplits(seed) } }
             for seed in seeds { group.addTask { await stallSequence(seed) } }
         }
@@ -3264,6 +3266,65 @@ extension SteeringTests {
             await w.scan([])
             await w.pass(3600) { [] }
             expect(w.stalls.count == 1 && (300...600).contains(w.stalls(since: start)[0]), "a late first look: \(w.stalls(since: start))")
+        }
+    }
+
+    /// T3 moves a stuck worker to another lead, in the same run or in a new one. Each lead hears once about a wait.
+    static func stallLeads() async {
+        for next in ["r1", "r2"] {
+            for (note, enter) in stuck.map({ ("\($0.signal)", $0.enter) }) where next == "r1" || ["silent", "command"].contains(note) {
+                let w = World(), r = Remote(w)
+                w.thread("lead2")
+                enter(r)
+                await w.scan([])
+                await w.pass(900) { [] }
+                expect(w.stalls.map(\.thread) == ["lead"], "\(note), the first lead: \(w.sent)")
+                w.finish("task-x1")
+                w.assign("x1", to: "lead2", run: next, task: "task-b")
+                if next == "r2" { r.turn("r2"); r.step("u2", .direction) }
+                let moved = w.clock
+                await w.pass(1800) { [] }
+                expect(w.stalls.map(\.thread) == ["lead", "lead2"] && w.stalls[1].time - moved <= 315, "\(note), then \(next) for another lead: \(w.stalls.map { ($0.thread, $0.time - moved) })")
+                // It goes back to the first lead, which knows about it.
+                w.finish("task-b")
+                w.assign("x1", run: next, task: "task-c")
+                await w.pass(1800) { [] }
+                let again = note == "silent" && next == "r2"
+                expect(w.stalls.count == (again ? 3 : 2) || note == "command" && next == "r2", "\(note), \(next), back again: \(w.stalls.map(\.thread))")
+            }
+        }
+        // Two leads with an open assignment for the same worker.
+        let w = World(), r = Remote(w)
+        w.thread("lead2")
+        w.assign("x1", to: "lead2", task: "task-b")
+        r.step("c1", .command, "running")
+        await w.scan([])
+        await w.pass(3600) { [] }
+        expect(w.stalls.map(\.thread).sorted() == ["lead", "lead2"], "two leads of one worker: \(w.stalls.map(\.thread))")
+    }
+
+    /// A stuck worker and one that waits for an approval, both of one lead. The notifications on this Mac are for approvals.
+    static func stallsBesideApprovals() async {
+        for answer in ["denied", "unavailable", "uncertain"] {
+            let w = World(), r = Remote(w)
+            r.step("c1", .command, "running")
+            w.assign("y1")
+            w.linked["wsl/y1"] = ["a1": w.clock]
+            w.answer = answer
+            let start = w.clock
+            await w.scan([])
+            await w.pass(3600) { [] }
+            let tries = answer == "uncertain" ? 1 : 3
+            expect(w.stalls.count == tries && w.stalls(since: start)[0] == 300 && w.alerts.count == tries, "\(answer): \(w.sent.map { ($0.time - start, $0.text.prefix(60)) })")
+            expect(w.mac.banners.count == 1 && w.mac.banners[0].time == start && w.mac.banners[0].notice.text.contains("approval request"), "\(answer), on this Mac: \(w.mac.banners)")
+            expect(w.saved.incidents.allSatisfy { $0.key.hasSuffix("|approval") == ($0.value.notice != nil) } && w.saved.incidents.count == 2, "\(answer), the history: \(w.saved.incidents)")
+            // The approval clears, and its record goes a day later. The command is still stuck, so that record stays.
+            w.linked["wsl/y1"] = [:]
+            w.answer = "steered"
+            await w.pass(15) { [] }
+            expect(w.mac.screen.isEmpty, "\(answer), cleared: \(w.mac.screen)")
+            for _ in 1...1100 { w.clock += 90; await w.scan([]) }
+            expect(w.saved.incidents.keys.map { $0.hasSuffix("|stall") } == [true] && w.sent.count == tries * 2, "\(answer), a day later: \(w.saved.incidents.keys) \(w.sent.count)")
         }
     }
 

@@ -1480,7 +1480,7 @@ struct Steering {
             // A later turn that is silent while the command is still open waits for it too. If no look reaches the command any
             // more, that is only sure until the worker's next step.
             let told = state.incidents.contains { key, incident in
-                key.hasPrefix(prefix) && isStall(key) && !keys.contains(key) && !incident.notSent
+                key.hasPrefix(prefix) && isStall(key) && incident.target == worker.lead && !keys.contains(key) && !incident.notSent
                     && (incident.event == watch.work || signal == .silent && !hidden.contains(key) && watch.commands.contains { id, command in
                         stallKey(id, of: worker) == key && (command.lost != true || incident.revision == watch.step)
                     })
@@ -1684,7 +1684,8 @@ struct Steering {
     /// The part of a linked approval's key that stands for its machine and thread, as in `remoteKey`.
     private func thread(of key: String) -> String { String(key.prefix(through: key.lastIndex(of: ":") ?? key.startIndex)) }
     private func isRemote(_ key: String) -> Bool { key.hasPrefix("remote:") && isApproval(key) }
-    private func stallKey(_ subject: String, of worker: RemoteWorker) -> String { "\(remoteKey(worker))\(subject)|stall" }
+    /// T3 can move a worker to another lead, and that one does not know what the first one heard. So each has its own record.
+    private func stallKey(_ subject: String, of worker: RemoteWorker) -> String { "\(remoteKey(worker))\(digest([worker.lead, subject]))|stall" }
     private func isStall(_ key: String) -> Bool { key.hasPrefix("remote:") && key.hasSuffix("|stall") }
     private func digest(_ parts: [String]) -> String {
         let text = parts.map { "\($0.utf8.count):\($0)" }.joined()
