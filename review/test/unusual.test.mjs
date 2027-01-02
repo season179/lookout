@@ -1,0 +1,37 @@
+import assert from 'node:assert/strict';
+import { execSync } from 'node:child_process';
+import { chmodSync, mkdirSync, symlinkSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { make } from './project.mjs';
+
+test('unusual Git changes stay exact, and never get a small review', (t) => {
+  const box = make(t);
+  box.commit({ 'src/b.js': 'export const b = 2;\n' });
+  box.cli('run');
+  box.record(box.handoff().data);
+
+  box.write('oracles/empty.txt', '');
+  box.write('oracles/latin.txt', Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]));
+  box.write('oracles/picture.bin', Buffer.from([0, 1, 2, 0, 255]));
+  box.write('oracles/a "quoted"\tname.txt', 'x\n');
+  chmodSync(join(box.repo, 'oracles/dates.md'), 0o755);
+  symlinkSync('dates.md', join(box.repo, 'oracles/link'));
+  box.git('add', '-A');
+  mkdirSync(join(box.repo, 'oracles/module'));
+  box.git('update-index', '--add', '--cacheinfo', `160000,${box.base},oracles/module`);
+  box.git('rm', '-q', '--cached', 'src/c.js');
+  box.git('commit', '-qm', 'unusual');
+  box.git('clean', '-qf');
+
+  box.cli('run');
+  const next = box.handoff();
+  assert.equal(next.code, 0, next.err);
+  const { data } = next;
+  assert.equal(data.scope, 'full');
+  const reasons = data.reasons.join('\n');
+  for (const [path, why] of [['latin.txt', 'not UTF-8'], ['picture.bin', 'binary'], ['name.txt', 'control character'], ['dates.md', 'mode changed'], ['link', 'a link'], ['module', 'a submodule'], ['src/c.js', 'deleted']])
+    assert.ok(reasons.split('\n').some((line) => line.includes(path) && line.includes(why)), `${path}: ${why}\n${reasons}`);
+  execSync(`git clone -q '${box.repo}' '${box.at('clone')}' && cd '${box.at('clone')}' && git checkout -q ${box.base} && git apply --index --binary '${data.patch}'`, { env: box.env });
+  assert.equal(execSync(`git -C '${box.at('clone')}' write-tree`, { env: box.env, encoding: 'utf8' }).trim(), data.tree);
+});
