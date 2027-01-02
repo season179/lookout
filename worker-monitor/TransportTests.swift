@@ -777,6 +777,11 @@ struct TransportTests {
             check("app: hangs", !MacAlert.show([notice], keep: many, app: try app("trap '' TERM; exec sleep 30"), limit: 0.5))
         }
         check("app: time limit", took < .seconds(5), took)
+        // A program that outlives the app can hold its input open, unread. That must not extend the time limit.
+        let held = try clock.measure {
+            check("app: held input", !MacAlert.show([notice], keep: many, app: try app("exec 3<&0; sleep 6 <&3 & exec sleep 30"), limit: 0.5))
+        }
+        check("app: time limit with a held input", held < .seconds(4), held)
 
         // The incident of 2 January 2027, from T3's database to the app. T3 rejected the message to the lead, because that
         // thread has more access than Lookout's login. The worker's approval stayed open and nobody heard about it.

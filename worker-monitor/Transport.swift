@@ -469,19 +469,24 @@ enum MacAlert {
     static func show(_ notices: [MacNotice], keep: [String], app: URL, limit: TimeInterval = 5) -> Bool {
         struct Wanted: Encodable { let show: [MacNotice], keep: [String] }
         guard let wanted = try? JSONEncoder().encode(Wanted(show: notices, keep: keep)) else { return false }
-        let process = Process(), stdin = Pipe(), input = stdin.fileHandleForWriting
+        let process = Process(), stdin = Pipe(), input = stdin.fileHandleForWriting, ended = DispatchSemaphore(value: 0)
         process.executableURL = app
         process.arguments = ["--worker-notices"]
         process.standardInput = stdin
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in ended.signal() }
         // An app that ends without reading must not end this process too.
         _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
         guard (try? process.run()) != nil else { return false }
-        DispatchQueue.global().asyncAfter(deadline: .now() + limit) { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
-        try? input.write(contentsOf: wanted)
-        try? input.close()
-        process.waitUntilExit()
+        // An app that does not read can block the write, so the time limit must not depend on it.
+        DispatchQueue.global().async { try? input.write(contentsOf: wanted); try? input.close() }
+        guard ended.wait(timeout: .now() + limit) == .success else {
+            // This thread waits for the app and also stops it, so no signal can follow after the app has ended.
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            _ = ended.wait(timeout: .now() + 1)
+            return false
+        }
         return process.terminationReason == .exit && process.terminationStatus == 0
     }
 }

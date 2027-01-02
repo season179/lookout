@@ -258,6 +258,8 @@ struct State: Codable {
     var resumed = 0
     /// When this history began. Lookout cannot know about a pause before that. Absent in the history of an older version.
     var since: Int?
+    /// The last try to withdraw notifications on this Mac, or 0 before the first one. Nil when none has to go.
+    var withdrawing: Int?
     var incidents: [String: Incident] = [:]
     /// Absent in the history of a version that did not watch linked machines.
     var remote: [String: RemoteCheck]?
@@ -792,30 +794,34 @@ struct Steering {
 
     /// Tells the person at this Mac about an open approval when the latest message about it failed or was not confirmed.
     /// T3's server takes no part in this. Nothing is sent to a thread again, and the request is left alone.
-    /// Each approval is shown once, also across restarts. Its notification is withdrawn when the approval clears.
+    /// Each approval is shown once, also across restarts. Its notification is withdrawn when the approval clears. That is
+    /// tried until the app confirms it, even if the history has forgotten the approval by then.
     private func tellUser(_ rows: [Row?], _ t3: T3?, _ remote: [RemoteWorker]?, _ start: Int, _ state: inout State) async {
         let time = now(), known = state.incidents.filter { isApproval($0.key) && (!$0.value.reached || $0.value.notice?.id != nil) }
-        guard let t3, !known.isEmpty else { return }
         // For each lead, what is due: the history key and its worker.
-        var due: [String: [(key: String, worker: String)]] = [:], titles: [String: String] = [:], next = state
+        var due: [String: [(key: String, worker: String)]] = [:], titles: [String: String] = [:], next = state, cleared = false
         do {
-            try t3.snapshot {
+            if let t3, !known.isEmpty { try t3.snapshot {
                 // Read again, because an approval can clear while the message about it is sent.
                 var open: [String: Row] = [:], complete = true
                 for case let row? in rows where !row.parent.isEmpty {
                     guard let found = try? t3.approvals(row) else { complete = false; continue }
                     for id in found.keys { open[approvalKey(id)] = row }
                 }
+                // T3 can add a run or a follow-up to an assignment at any time. The machine and the thread stay the same.
+                let current = try? t3.remoteWorkers()
                 for (key, incident) in known {
-                    let worker = remote?.first { key.hasPrefix(remoteKey($0)) }, row = open[key]
+                    let same = current?.filter { key.hasPrefix(remoteKey($0)) } ?? [], row = open[key]
+                    let worker = same.first { $0.lead == incident.target } ?? same.first
                     do {
                         if isRemote(key) {
-                            guard remote != nil else { continue }
+                            guard current != nil else { continue }
                             guard let worker else { throw Hold.taskClosed }
                             _ = try t3.target(of: worker, after: start - 5)
                             if incident.seen < start {
-                                // Without an answer in this sweep, nobody knows whether the approval is still open.
-                                guard let read = next.remote?[remoteKey(worker)]?.read, read >= start else { continue }
+                                // Without an answer in this sweep, nobody knows whether the approval is still open. An
+                                // answer is about the runs that were known then, so it proves nothing about newer ones.
+                                guard let read = next.remote?[remoteKey(worker)]?.read, read >= start, remote?.contains(worker) == true else { continue }
                                 throw Hold.resolved
                             }
                         } else {
@@ -826,7 +832,9 @@ struct Steering {
                         switch reason {
                         case .request, .notReady: break // The lead cannot take a message now, so a person is the only one left.
                         case .closed, .newerRun, .ended, .interrupted, .taskClosed, .resolved:
+                            guard incident.notice?.id != nil else { continue }
                             next.incidents[key]?.notice?.id = nil
+                            cleared = true
                             continue
                         default: continue
                         }
@@ -839,8 +847,8 @@ struct Steering {
                     due[incident.target, default: []].append((key, row?.id ?? worker.map(remoteKey) ?? key))
                     titles[incident.target] = try? t3.title(of: incident.target)
                 }
-            }
-        } catch { return }
+            } }
+        } catch { (due, next, cleared) = ([:], state, false) }
 
         var notices: [MacNotice] = [], told: [String] = []
         for (lead, found) in due.sorted(by: { $0.key < $1.key }) {
@@ -853,11 +861,16 @@ struct Steering {
             told += keys
         }
         func shown(_ state: State) -> Set<String> { Set(state.incidents.values.compactMap(\.notice?.id)) }
-        guard !notices.isEmpty || shown(next) != shown(state) else { return }
-        // Without a record, every sweep would show it again.
+        if !shown(next).isSuperset(of: shown(state)) { next.withdrawing = 0 }
+        let calls = !notices.isEmpty || next.withdrawing.map { !(0..<Limit.cooldown).contains(time - $0) } ?? false
+        if calls, next.withdrawing != nil { next.withdrawing = time }
+        // Approvals can share a notification. One that cleared is recorded at once, because its machine can go offline next.
+        guard calls || cleared else { return }
+        // Without a record, every sweep would show it again, and a failed withdrawal would leave it on screen.
         do { try save(next) } catch { return }
         state = next
-        guard await notify(notices, shown(state).sorted()) else { return }
+        guard calls, await notify(notices, shown(state).sorted()) else { return }
+        state.withdrawing = nil
         for key in told { state.incidents[key]?.notice?.shown = true }
         try? save(state)
     }
