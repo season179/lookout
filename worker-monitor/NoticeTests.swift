@@ -55,6 +55,8 @@ extension SteeringTests {
         await noticeEnds()
         await noticeWithdrawals()
         await assignmentChanges()
+        await leadsOfOneThread()
+        await leadSequences()
         await noticeGroups()
         await noticeTexts()
         await noticeSequences()
@@ -384,6 +386,179 @@ extension SteeringTests {
         expect(lead == "lead" && w.mac.screen.count == 1 && w.mac.calls.count == 1, "another lead of the same thread: \(w.mac.screen)")
     }
 
+    /// Two leads have work in the same thread of a linked machine. The message about its approval was for the first one.
+    private static func twoLeads(_ answer: String = "uncertain") -> World {
+        let w = World()
+        w.thread("lead2")
+        w.sql("UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.title','Title of '||thread_id)")
+        w.answer = answer
+        w.assign("r1"); w.assign("r1", to: "lead2", task: "task-r2")
+        w.linked["wsl/r1"] = ["a1": w.clock]
+        return w
+    }
+
+    /// What one lead has or knows says nothing about the other one.
+    static func leadsOfOneThread() async {
+        let archive = { (w: World) in w.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='lead'") }
+        for (note, end) in [("cancelled", { $0.finish("task-r1", "cancelled") }), ("completed", { $0.finish("task-r1") }), ("archived", archive)] as [(String, (World) -> Void)] {
+            var w = twoLeads()
+            await w.scan([])
+            expect(w.mac.banners.map(\.notice.thread) == ["Title of lead"], "\(note): \(w.mac.banners)")
+            end(w)
+            await w.pass(15) { [] }
+            expect(w.mac.screen.isEmpty, "\(note) after it was shown")
+            await w.pass(600) { [] }
+            expect(w.mac.banners.count == 1 && w.alerts.map(\.thread) == ["lead"], "\(note), later: \(w.mac.banners) \(w.alerts.map(\.thread))")
+            w = twoLeads()
+            w.duringSend = { [unowned w] in end(w) }
+            await w.scan([])
+            await w.pass(600) { [] }
+            expect(w.mac.banners.isEmpty && w.alerts.map(\.thread) == ["lead"], "\(note) during the send: \(w.mac.banners)")
+        }
+
+        // T3 has no answer for the first lead, or cannot be asked. The other lead's empty answer does not count for it.
+        let damage = { (w: World) in w.sql("UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json,'$.remoteChild.runId',5) WHERE subagent_id='task-r1'") }
+        for (note, change) in [("no answer", { $0.linkedFor["lead"] = .some(nil) }), ("a damaged run", damage)] as [(String, (World) -> Void)] {
+            let w = twoLeads()
+            await w.scan([])
+            change(w)
+            w.linkedFor["lead2"] = [:]
+            await w.pass(600) { [] }
+            expect(w.mac.screen.count == 1 && w.mac.calls.count == 1 && w.alerts.count == 1, "\(note): \(w.mac.screen)")
+            w.linkedFor["lead"] = [:]
+            w.sql("UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json,'$.remoteChild.runId','r1') WHERE subagent_id='task-r1'")
+            await w.pass(15) { [] }
+            expect(w.mac.screen.isEmpty, "\(note), and then an answer")
+        }
+        // The other way round, its open approval does not count either.
+        var w = twoLeads()
+        await w.scan([])
+        (w.linkedFor["lead"], w.linkedFor["lead2"]) = ([:], ["a1": w.clock])
+        await w.pass(600) { [] }
+        expect(w.mac.screen.isEmpty && w.alerts.count == 1, "open for the other lead only: \(w.mac.screen) \(w.alerts.count)")
+
+        // An answer about an earlier run is worth nothing, and it is worth nothing in the next sweep either.
+        for gap in [0, 15, -5, -60] {
+            w = twoLeads()
+            await w.scan([])
+            w.linked["wsl/r1"] = [:]
+            w.duringAsk = { [unowned w] in
+                w.duringAsk = {}
+                w.sql("UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json,'$.remoteChild.runId','r9') WHERE subagent_id='task-r1'")
+            }
+            w.clock += 15
+            await w.scan([])
+            w.linked = [:]
+            w.clock += gap
+            await w.scan([])
+            expect(w.mac.screen.count == 1, "offline \(gap) seconds after an answer about an earlier run")
+        }
+
+        // A later reminder goes to the other lead. The notification about the first one does not fit any more.
+        for (answer, titles) in [("refused", ["Title of lead", "Title of lead2"]), ("uncertain", ["Title of lead", "Title of lead2"]), ("steered", ["Title of lead"])] {
+            for mode in [Mac.Mode.works, .silent] {
+                w = twoLeads("refused")
+                await w.scan([])
+                w.finish("task-r1", "cancelled")
+                (w.answer, w.mac.mode) = (answer, mode)
+                w.clock += 130
+                await w.scan([])
+                w.mac.mode = .works
+                await w.pass(900) { [] }
+                expect(w.mac.banners.map(\.notice.thread) == titles && w.mac.screen.count == titles.count - 1, "then \(answer): \(w.mac.banners.map(\.notice.thread)) \(w.mac.screen)")
+                expect(Set(w.alerts.dropFirst().map(\.thread)) == ["lead2"] && w.alerts.count == ["refused": 3, "uncertain": 2, "steered": 9][answer], "then \(answer): \(w.alerts.map(\.thread))")
+            }
+        }
+    }
+
+    /// Two leads of one thread again, in all combinations of answers, changes and times, and in random orders of four sweeps.
+    /// The notification about the first lead has to stay until that lead's assignment ends, or an answer for that lead, about
+    /// the assignment as it still is, lacks the approval.
+    static func leadSequences() async {
+        enum Answer: CaseIterable { case open, empty, none }
+        enum Change: CaseIterable { case nothing, run, damage, cancel, archive, otherRun, otherCancel }
+        struct Step { var first = Answer.open, second = Answer.open, change = Change.nothing, late = false, gap = 15 }
+        struct Path { var duringSend = Change.nothing, steps: [Step] }
+        var every: [Step] = []
+        for first in Answer.allCases { for second in Answer.allCases { for change in Change.allCases { for late in [false, true] where change != .nothing || !late {
+            for gap in [0, 15, -5] { every.append(Step(first: first, second: second, change: change, late: late, gap: gap)) }
+        } } } }
+        let ends = [Step(first: .none, second: .none, gap: 0), Step(), Step(first: .empty, second: .none), Step(first: .none, second: .empty, gap: -5)]
+        var paths = every.flatMap { step in ends.map { Path(steps: [step, $0]) } }
+        for change in Change.allCases { paths += every.filter { $0.gap == 15 }.map { Path(duringSend: change, steps: [$0]) } }
+        for seed in seeds {
+            var random = Random(state: seed)
+            for _ in 0..<40 { paths.append(Path(duringSend: Change.allCases.randomElement(using: &random)!, steps: (0..<4).map { _ in every.randomElement(using: &random)! })) }
+        }
+        let shards = 8, all = paths
+        let wrong = await withTaskGroup(of: [String].self) { group in
+            for shard in 0..<shards {
+                group.addTask {
+                    let w = twoLeads()
+                    var wrong: [String] = []
+                    for index in stride(from: shard, to: all.count, by: shards) {
+                        if let problem = await play(all[index], w) {
+                            let steps = all[index].steps.map { "\($0.first)/\($0.second) \($0.change)\($0.late ? " late" : "") \($0.gap)" }
+                            wrong.append("\(problem): \(all[index].duringSend) during the send, \(steps)")
+                        }
+                    }
+                    return wrong
+                }
+            }
+            return await group.reduce(into: []) { $0 += $1 }
+        }
+        for note in wrong.sorted().prefix(3) { print("  \(note)") }
+        expect(wrong.isEmpty, "\(wrong.count) of \(all.count) wrong sequences with two leads")
+
+        @Sendable func play(_ path: Path, _ w: World) async -> String? {
+            try? FileManager.default.removeItem(at: w.state)
+            w.sent = []; w.mac.calls = []; w.mac.banners = []; w.mac.screen = []
+            w.sql("DELETE FROM orchestration_v2_projection_subagents WHERE origin='app_owned'; UPDATE orchestration_v2_projection_threads SET archived_at=NULL")
+            w.clock += 1000
+            w.assign("r1"); w.assign("r1", to: "lead2", task: "task-r2")
+            // The first lead's assignment: whether it is open, whether its run can be read, and how often that run changed.
+            var open = true, readable = true, runs = 0
+            func apply(_ change: Change) {
+                let run = { (task: String, value: String) in
+                    w.sql("UPDATE orchestration_v2_projection_subagents SET payload_json=json_set(payload_json,'$.remoteChild.runId',\(value)) WHERE subagent_id='\(task)'")
+                }
+                switch change {
+                case .nothing: break
+                case .run: runs += 1; readable = true; run("task-r1", "'n\(runs)'")
+                case .damage: readable = false; run("task-r1", "5")
+                case .cancel: open = false; w.finish("task-r1", "cancelled")
+                case .archive: open = false; w.sql("UPDATE orchestration_v2_projection_threads SET archived_at='x' WHERE thread_id='lead'")
+                case .otherRun: run("task-r2", "'m\(w.clock)'")
+                case .otherCancel: w.finish("task-r2", "cancelled")
+                }
+            }
+            func answer(_ step: Answer) -> [String: Int]? { step == .none ? nil : step == .open ? ["a1": w.clock] : [:] }
+            w.linkedFor = ["lead": ["a1": w.clock], "lead2": ["a1": w.clock]]
+            w.duringSend = { apply(path.duringSend) }
+            await w.scan([])
+            w.duringSend = {}
+            var stays = open
+            let banners = stays ? 1 : 0
+            for (index, step) in ([nil] + path.steps.map(Optional.some)).enumerated() {
+                if let step {
+                    w.clock += step.gap
+                    if !step.late { apply(step.change) }
+                    w.linkedFor = ["lead": answer(step.first), "lead2": answer(step.second)]
+                    let asked = (open, readable, runs)
+                    w.duringAsk = { [unowned w] in w.duringAsk = {}; if step.late { apply(step.change) } }
+                    await w.scan([])
+                    w.duringAsk = {}
+                    if !open || asked == (true, true, runs) && readable && step.first == .empty { stays = false }
+                }
+                if w.mac.screen.count != (stays ? 1 : 0) { return "sweep \(index): \(w.mac.screen.count) on screen" }
+                if w.mac.banners.count != banners { return "sweep \(index): \(w.mac.banners.count) banners" }
+                // An unconfirmed message is never sent again, and not to the other lead either.
+                if w.sent.map(\.thread) != ["lead"] { return "sweep \(index): sent to \(w.sent.map(\.thread))" }
+            }
+            return nil
+        }
+    }
+
     static func noticeGroups() async {
         // One message about two workers has one notification. It stays until both approvals cleared.
         var w = World(), start = w.clock
@@ -496,7 +671,15 @@ extension SteeringTests {
                 for _ in 0..<20 { paths.append((place, (0..<8).map { _ in steps.randomElement(using: &random)! })) }
             }
         }
-        let shards = 8, all = paths
+        // The history has hashes for linked approvals. One that is alone shows which one is its own.
+        var names: [String: String] = [:]
+        for id in ["a1", "a2"] {
+            let w = World()
+            w.assign("r1"); w.linked["wsl/r1"] = [id: w.clock]
+            await w.scan([])
+            for key in w.saved.incidents.keys { names[key] = id }
+        }
+        let shards = 8, all = paths, ids = names
         let wrong = await withTaskGroup(of: [String].self) { group in
             for shard in 0..<shards {
                 group.addTask {
@@ -579,16 +762,17 @@ extension SteeringTests {
             let state = w.saved.incidents
             if open.isEmpty, unseen.isEmpty, !w.mac.screen.isEmpty { problems.append("a notification outlived its approval") }
             // Every open approval that its lead may not know about is on screen in the end.
-            let unsure = state.filter { known[$0.key] == false && $0.value.seen >= w.clock - 400 }
+            let unsure = state.filter { known[$0.key] == false }
             let hidden = unsure.filter { key, incident in
-                isOpen(key, incident) && !(incident.notice?.id.map(w.mac.screen.contains) ?? false)
+                isOpen(key) && !(incident.notice?.id.map(w.mac.screen.contains) ?? false)
             }
             if !hidden.isEmpty { problems.append("hidden: \(hidden.keys)") }
             return problems
 
-            /// In this history, an approval is open if T3 still shows it. For a linked machine, the last sweep saw it.
-            func isOpen(_ key: String, _ incident: Incident) -> Bool {
-                key.hasPrefix("remote:") ? incident.seen >= w.clock - 60 : open[String(key.dropLast("|approval".count))] != nil
+            /// Nobody can know that about a machine that is offline to the end.
+            func isOpen(_ key: String) -> Bool {
+                guard let id = ids[key] else { return open[String(key.dropLast("|approval".count))] != nil }
+                return open[id] != nil && path.last != .closeOffline
             }
         }
     }

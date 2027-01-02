@@ -748,8 +748,8 @@ struct Steering {
             let open = Set(remote.map(remoteKey))
             state.remote = state.remote?.filter { open.contains($0.key) }
         }
-        let (approvals, woken) = await deliverApprovals(rows, t3, remote?.filter(\.watched) ?? [], &state)
-        await tellUser(rows, t3, remote, start, &state)
+        let (approvals, woken, answers) = await deliverApprovals(rows, t3, remote?.filter(\.watched) ?? [], &state)
+        await tellUser(rows, t3, answers, start, &state)
         // An old record can have waited only for its notification to go.
         state.incidents = state.incidents.filter(applies)
         // Approvals have their own messages. The general one is for a worker's question only, and counts from its start.
@@ -796,7 +796,8 @@ struct Steering {
     /// T3's server takes no part in this. Nothing is sent to a thread again, and the request is left alone.
     /// Each approval is shown once, also across restarts. Its notification is withdrawn when the approval clears. That is
     /// tried until the app confirms it, even if the history has forgotten the approval by then.
-    private func tellUser(_ rows: [Row?], _ t3: T3?, _ remote: [RemoteWorker]?, _ start: Int, _ state: inout State) async {
+    /// `answers` holds what linked machines said in this sweep: the open approvals of each worker that got an answer.
+    private func tellUser(_ rows: [Row?], _ t3: T3?, _ answers: [RemoteWorker: Set<String>], _ start: Int, _ state: inout State) async {
         let time = now(), known = state.incidents.filter { isApproval($0.key) && (!$0.value.reached || $0.value.notice?.id != nil) }
         // For each lead, what is due: the history key and its worker.
         var due: [String: [(key: String, worker: String)]] = [:], titles: [String: String] = [:], next = state, cleared = false
@@ -808,20 +809,20 @@ struct Steering {
                     guard let found = try? t3.approvals(row) else { complete = false; continue }
                     for id in found.keys { open[approvalKey(id)] = row }
                 }
-                // T3 can add a run or a follow-up to an assignment at any time. The machine and the thread stay the same.
+                // T3 can add a run or a follow-up to an assignment at any time. The machine, the thread and the lead stay
+                // the same. Another lead can have work in the same thread, but this message was not for that one.
                 let current = try? t3.remoteWorkers()
                 for (key, incident) in known {
-                    let same = current?.filter { key.hasPrefix(remoteKey($0)) } ?? [], row = open[key]
-                    let worker = same.first { $0.lead == incident.target } ?? same.first
+                    let worker = current?.first { $0.lead == incident.target && key.hasPrefix(remoteKey($0)) }, row = open[key]
                     do {
                         if isRemote(key) {
                             guard current != nil else { continue }
                             guard let worker else { throw Hold.taskClosed }
                             _ = try t3.target(of: worker, after: start - 5)
-                            if incident.seen < start {
-                                // Without an answer in this sweep, nobody knows whether the approval is still open. An
-                                // answer is about the runs that were known then, so it proves nothing about newer ones.
-                                guard let read = next.remote?[remoteKey(worker)]?.read, read >= start, remote?.contains(worker) == true else { continue }
+                            if !answers.contains(where: { $0.key.lead == incident.target && $0.value.contains(key) }) {
+                                // Without an answer in this sweep, nobody knows whether the approval is still open. An answer
+                                // is about one lead and the runs that were known then, so it proves nothing about others.
+                                guard answers[worker] != nil else { continue }
                                 throw Hold.resolved
                             }
                         } else {
@@ -877,11 +878,12 @@ struct Steering {
 
     /// Sends each lead one message about all approvals that are due now. Each approval keeps its own clock and history.
     /// Ordinary messages neither delay these nor wait for them, or a long approval could silence every other signal.
-    /// Also returns the idle leads that it tried to wake. T3 may not show their new run yet.
+    /// Also returns the idle leads that it tried to wake, because T3 may not show their new run yet, and the answers about
+    /// linked workers, as history keys of their open approvals.
     /// Linked machines are asked meanwhile. Only a lead with a worker there waits for them, so that it gets one message.
     private func deliverApprovals(_ rows: [Row?], _ t3: T3?, _ remote: [RemoteWorker],
-                                  _ state: inout State) async -> (found: [Int: Approvals], woken: Set<String>) {
-        var found: [Int: Approvals] = [:], woken: Set<String> = [], leads: [String] = []
+                                  _ state: inout State) async -> (found: [Int: Approvals], woken: Set<String>, answers: [RemoteWorker: Set<String>]) {
+        var found: [Int: Approvals] = [:], woken: Set<String> = [], leads: [String] = [], known: [RemoteWorker: Set<String>] = [:]
         for case let row? in rows where !row.parent.isEmpty && !leads.contains(row.parent) { leads.append(row.parent) }
         var checks = state.remote ?? [:]
         let linked = Set(remote.map(\.lead)), past = checks, start = now()
@@ -893,6 +895,9 @@ struct Steering {
                 for answer in answers ?? [] {
                     let key = remoteKey(answer.worker)
                     checks[key] = RemoteCheck(tried: start, read: answer.approvals == nil ? checks[key]?.read : start)
+                }
+                for answer in answers ?? [] {
+                    known[answer.worker] = answer.approvals.map { Set($0.keys.map { approvalKey($0, of: answer.worker) }) }
                 }
                 state.remote = checks
             }
@@ -925,7 +930,6 @@ struct Steering {
                     for answer in answers ?? [] where answer.worker.lead == lead {
                         let open = (answer.approvals ?? [:]).map { (approvalKey($0.key, of: answer.worker), $0.value) }
                         var due = Dictionary(uniqueKeysWithValues: open).filter { isDue(state.incidents[$0.key], time) }
-                        for (key, _) in open { state.incidents[key]?.seen = start }
                         guard !due.isEmpty, (0...Limit.scanAge).contains(now() - start) else { continue }
                         do { run = try t3.target(of: answer.worker, after: start - 5) } catch { continue }
                         for key in due.keys where state.incidents[key] == nil {
@@ -953,7 +957,7 @@ struct Steering {
                 for case let index? in ready.map(\.index) { found[index]?.hold = .unreadable }
             }
         }
-        return (found, woken)
+        return (found, woken, known)
     }
 
     /// Asks linked machines about their workers, within `remoteTime`. The workers that waited longest go first, so a
@@ -1036,9 +1040,12 @@ struct Steering {
         var reserved = state
         for (key, stage, event, revision) in issues {
             let earlier = state.incidents[key].flatMap { $0.stage == stage && !$0.reached ? $0.attempts : nil } ?? 0
+            // A notification names the lead that may not know. It has to go when another lead gets the message.
+            let past = state.incidents[key], notice = past?.target == target ? past?.notice : nil
+            if past?.notice?.id != notice?.id { reserved.withdrawing = 0 }
             reserved.incidents[key] = Incident(
                 stage: stage, target: target, outcome: "reserved", sent: time, since: time, seen: time,
-                event: event, revision: revision, attempts: earlier + 1, request: request, notice: state.incidents[key]?.notice)
+                event: event, revision: revision, attempts: earlier + 1, request: request, notice: notice)
         }
         // No record, no message. The reservation then must not reach a later save, or it would count as a send.
         do { try save(reserved) } catch { return false }

@@ -25,6 +25,8 @@ final class World {
     var onClock: () -> Void = {}
     /// The open approvals that linked machines report, by "machine/thread". A missing entry is a machine that cannot be read.
     var linked: [String: [String: Int]] = [:]
+    /// What T3 answers when it is asked for one of these leads, instead of `linked`.
+    var linkedFor: [String: [String: Int]?] = [:]
     /// Linked workers whose machine never answers.
     var silent: Set<String> = []
     /// Runs while a linked machine is asked, after T3's assignments were read.
@@ -166,6 +168,7 @@ final class World {
             return silent.contains(key)
         }
         defer { lock.withLock { asking -= 1 } }
+        if let answer = linkedFor[worker.lead] { return answer }
         if waits { try? await Task.sleep(for: .seconds(60)); return nil }
         return lock.withLock { linked[key] }
     }
