@@ -1,0 +1,539 @@
+{
+ "schema": 1,
+ "name": "Schedule change with test-only repairs, then a new trigger",
+ "clock": "Times run from the dispatch on the Mac to the saved result from WSL. They are elapsed times, not computing time.",
+ "selection": "Paths, checks, findings and revisions are selected, renamed and incomplete. They show what the rules need, not everything that happened.",
+ "startKnown": false,
+ "base": "base",
+ "contributors": [
+  "anthropic:claude"
+ ],
+ "finals": [
+  "full tests",
+  "format and build",
+  "full faults"
+ ],
+ "areas": [
+  {
+   "id": "list-oracle",
+   "kind": "checks",
+   "proof": "The test settings find oracle files by a pattern, and no other tracked file names these two files.",
+   "missing": null,
+   "checks": [
+    "focused faults"
+   ]
+  }
+ ],
+ "revisions": [
+  {
+   "id": "r1",
+   "parent": "base",
+   "files": 19,
+   "delta": []
+  },
+  {
+   "id": "r2",
+   "parent": "r1",
+   "delta": [
+    {
+     "path": "oracles/list.oracle.ts",
+     "area": "list-oracle",
+     "risks": [
+      "timing"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "oracles/list.md",
+     "area": "list-oracle",
+     "risks": [
+      "timing"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r3",
+   "parent": "r2",
+   "delta": [
+    {
+     "path": "oracles/list.oracle.ts",
+     "area": "list-oracle",
+     "risks": [
+      "timing"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "oracles/list.md",
+     "area": "list-oracle",
+     "risks": [
+      "timing"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r4",
+   "parent": "r3",
+   "delta": [
+    {
+     "path": "src/jobs/scan-start.ts",
+     "area": null,
+     "risks": [
+      "timing",
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/jobs/scheduled.ts",
+     "area": null,
+     "risks": [
+      "timing",
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/lists/refresh.ts",
+     "area": null,
+     "risks": [
+      "timing",
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "oracles/list.oracle.ts",
+     "area": "list-oracle",
+     "risks": [
+      "timing"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  },
+  {
+   "id": "r5",
+   "parent": "r4",
+   "delta": [
+    {
+     "path": "src/jobs/scan-start.ts",
+     "area": null,
+     "risks": [
+      "timing",
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "src/lists/refresh.test.ts",
+     "area": null,
+     "risks": [
+      "timing",
+      "recovery"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    },
+    {
+     "path": "GUIDE.md",
+     "area": null,
+     "risks": [
+      "timing"
+     ],
+     "references": [],
+     "unusual": null,
+     "shared": null,
+     "unsearchable": null
+    }
+   ]
+  }
+ ],
+ "events": [
+  {
+   "at": "179-180",
+   "from": 0,
+   "to": 748,
+   "kind": "author",
+   "delivers": "r1",
+   "cause": "planned",
+   "runs": [
+    {
+     "check": "focused faults",
+     "result": "passed",
+     "targeted": true,
+     "faults": {
+      "earlier-1": "killed",
+      "earlier-2": "killed",
+      "earlier-3": "killed",
+      "earlier-4": "killed",
+      "earlier-5": "killed",
+      "earlier-6": "killed",
+      "earlier-7": "killed",
+      "earlier-8": "killed",
+      "earlier-9": "killed"
+     }
+    }
+   ]
+  },
+  {
+   "at": "186-187",
+   "from": 773,
+   "to": 1861,
+   "kind": "review",
+   "revision": "r1",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "declared test states"
+    },
+    {
+     "id": "F2",
+     "severity": "blocking",
+     "topic": "stated limits"
+    }
+   ],
+   "runs": [
+    {
+     "check": "typecheck",
+     "result": "passed"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "201-202",
+   "from": 1889,
+   "to": 2120,
+   "kind": "author",
+   "delivers": "r2",
+   "cause": "repair"
+  },
+  {
+   "at": "219+231",
+   "from": null,
+   "to": null,
+   "endedBefore": 2284,
+   "kind": "check",
+   "revision": "r2",
+   "runs": [
+    {
+     "check": "focused faults",
+     "result": "failed",
+     "targeted": true,
+     "faults": {
+      "earlier-1": "killed",
+      "earlier-2": "killed",
+      "earlier-3": "killed",
+      "earlier-4": "killed",
+      "earlier-5": "killed",
+      "earlier-6": "killed",
+      "earlier-7": "killed",
+      "earlier-8": "killed",
+      "earlier-9": "killed",
+      "early-trigger": "survived"
+     }
+    }
+   ]
+  },
+  {
+   "at": "209-210",
+   "from": 2143,
+   "to": 2732,
+   "kind": "review",
+   "revision": "r2",
+   "reviewer": "google:gemini",
+   "outcome": "cancelled"
+  },
+  {
+   "at": "218-219",
+   "from": 2446,
+   "to": 2720,
+   "kind": "author",
+   "delivers": "r3",
+   "cause": "repair",
+   "runs": [
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "focused faults",
+     "result": "passed",
+     "targeted": true,
+     "faults": {
+      "early-trigger": "killed",
+      "early-midnight": "killed",
+      "early-last-minute": "killed",
+      "early-last-millisecond": "killed"
+     }
+    }
+   ]
+  },
+  {
+   "at": "228-229",
+   "from": 2749,
+   "to": 4162,
+   "kind": "review",
+   "revision": "r3",
+   "reviewer": "google:gemini",
+   "outcome": "approve",
+   "findings": [],
+   "runs": [
+    {
+     "check": "typecheck",
+     "result": "passed"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "230-231",
+   "from": 2757,
+   "to": 2952,
+   "kind": "check",
+   "revision": "r3",
+   "runs": [
+    {
+     "check": "focused faults",
+     "result": "passed",
+     "targeted": true,
+     "reason": "the run before it tried only four faults",
+     "faults": {
+      "earlier-1": "killed",
+      "earlier-2": "killed",
+      "earlier-3": "killed",
+      "earlier-4": "killed",
+      "earlier-5": "killed",
+      "earlier-6": "killed",
+      "earlier-7": "killed",
+      "earlier-8": "killed",
+      "earlier-9": "killed",
+      "early-trigger": "killed",
+      "early-midnight": "killed",
+      "early-last-minute": "killed",
+      "early-last-millisecond": "killed"
+     }
+    }
+   ]
+  },
+  {
+   "at": "253-254",
+   "from": 4197,
+   "to": 4477,
+   "kind": "check",
+   "revision": "r3",
+   "runs": [
+    {
+     "check": "full faults",
+     "result": "crashed"
+    }
+   ]
+  },
+  {
+   "at": "255-256",
+   "from": 4207,
+   "to": 4304,
+   "kind": "check",
+   "revision": "r3",
+   "runs": [
+    {
+     "check": "full tests",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "257-258",
+   "from": 4216,
+   "to": 4411,
+   "kind": "check",
+   "revision": "r3",
+   "runs": [
+    {
+     "check": "format and build",
+     "result": "cancelled"
+    }
+   ]
+  },
+  {
+   "at": "282-283",
+   "from": 4423,
+   "to": 4450,
+   "kind": "check",
+   "revision": "r3",
+   "runs": [
+    {
+     "check": "format and build",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "299-300",
+   "from": 4507,
+   "to": 6689,
+   "kind": "check",
+   "revision": "r3",
+   "runs": [
+    {
+     "check": "full faults",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "401-402",
+   "from": 6888,
+   "to": 8071,
+   "kind": "author",
+   "delivers": "r4",
+   "cause": "new scope",
+   "runs": [
+    {
+     "check": "typecheck",
+     "result": "passed"
+    },
+    {
+     "check": "focused faults",
+     "result": "passed",
+     "targeted": true,
+     "faults": {
+      "earlier-1": "killed",
+      "earlier-2": "killed",
+      "earlier-3": "killed",
+      "earlier-4": "killed",
+      "earlier-5": "killed",
+      "earlier-6": "killed",
+      "earlier-7": "killed",
+      "earlier-8": "killed",
+      "earlier-9": "killed",
+      "early-trigger": "killed",
+      "early-midnight": "killed",
+      "early-last-minute": "killed",
+      "early-last-millisecond": "killed"
+     }
+    }
+   ]
+  },
+  {
+   "at": "451-452",
+   "from": 8091,
+   "to": 8315,
+   "kind": "author",
+   "delivers": "r5",
+   "cause": "unknown",
+   "runs": [
+    {
+     "check": "typecheck",
+     "result": "passed"
+    }
+   ]
+  },
+  {
+   "at": "485-486",
+   "from": 8346,
+   "to": 9223,
+   "kind": "check",
+   "revision": "r5",
+   "runs": [
+    {
+     "check": "focused faults",
+     "result": "incomplete",
+     "targeted": true
+    }
+   ]
+  },
+  {
+   "at": "488-489",
+   "from": 8358,
+   "to": 9235,
+   "kind": "review",
+   "revision": "r5",
+   "reviewer": "google:gemini",
+   "outcome": "changes",
+   "findings": [
+    {
+     "id": "F1",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    },
+    {
+     "id": "F2",
+     "severity": "blocking",
+     "topic": "failure recovery"
+    },
+    {
+     "id": "F3",
+     "severity": "blocking",
+     "topic": "declared test states"
+    }
+   ],
+   "runs": [
+    {
+     "check": "typecheck",
+     "result": "passed"
+    }
+   ],
+   "scope": "full"
+  },
+  {
+   "at": "539-540",
+   "from": 9235,
+   "to": 9390,
+   "kind": "check",
+   "revision": "r5",
+   "runs": [
+    {
+     "check": "focused faults",
+     "result": "passed",
+     "targeted": true
+    }
+   ]
+  }
+ ],
+ "unknown": [
+  "The companies of authors and reviewers come from the work assignments. The case does not show which model ran. A live task needs that model in --executed.",
+  "The work before the first recorded message is missing, so the time to the first revision is a lower limit.",
+  "The start of the focused fault check of r2 is not recorded. Its author had not started it 23 seconds before the review of r2 started, and its result existed at most 141 seconds after that start. Which one started first is unknown.",
+  "The saved excerpt of 485-486 does not show its complete result.",
+  "The reason for r5 is not recorded.",
+  "The focused fault check in 218-219 ran just before the commit of r3. Only text in a guide changed after it."
+ ]
+}

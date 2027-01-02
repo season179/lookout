@@ -22,6 +22,8 @@ final class World {
     var sent: [Sent] = []
     var answer = "steered"
     var duringSend: () -> Void = {}
+    /// Shows notifications about approvals that a lead may not know about.
+    let mac = Mac()
     /// Runs each time that a delivery reads the clock.
     var onClock: () -> Void = {}
     /// The open approvals that linked machines report, by "machine/thread". A missing entry is a machine that cannot be read.
@@ -32,6 +34,8 @@ final class World {
     var deeper: [String: RemoteActivity] = [:]
     /// Linked workers whose machine answers the first look, but not the second one.
     var deaf: Set<String> = []
+    /// What T3 answers when it is asked for one of these leads, instead of `linked`.
+    var linkedFor: [String: [String: Int]?] = [:]
     /// Linked workers whose machine never answers.
     var silent: Set<String> = []
     /// Runs while a linked machine is asked, after T3's assignments were read.
@@ -176,6 +180,7 @@ final class World {
             return silent.contains(key)
         }
         defer { lock.withLock { asking -= 1 } }
+        if let answer = linkedFor[worker.lead] { return answer.map { RemoteReading(approvals: $0) } }
         if waits { try? await Task.sleep(for: .seconds(60)); return nil }
         return lock.withLock {
             if again { return deaf.contains(key) ? nil : doing[key].map { RemoteReading(activity: deeper[key] ?? $0) } }
@@ -191,6 +196,25 @@ final class World {
             UPDATE orchestration_v2_projection_turn_items SET status='\(status == "resolved" ? "completed" : status)',updated_at='\(iso())'
               WHERE turn_item_id='item-\(id)';
             """)
+    }
+
+    /// T3 gives a worker on this Mac to another lead, or to none. The earlier lead's task ends.
+    func move(_ worker: String, to lead: String?) {
+        let lineage = lead.map { #"{"parentThreadId":"\#($0)","relationshipToParent":"subagent","rootThreadId":"\#($0)"}"# } ?? #"{"parentThreadId":null}"#
+        sql("""
+            UPDATE orchestration_v2_projection_subagents SET status='cancelled',completed_at='\(iso())' WHERE child_thread_id='\(worker)';
+            UPDATE orchestration_v2_projection_threads SET payload_json=json_set(payload_json,'$.lineage',json('\(lineage)')) WHERE thread_id='\(worker)'
+            """)
+        guard let lead else { return }
+        sql("INSERT INTO orchestration_v2_projection_subagents(thread_id,child_thread_id,status,started_at,updated_at) VALUES('\(lead)','\(worker)','running','\(iso())','\(iso())')")
+    }
+
+    /// Time passes while Lookout runs, without a sweep for each 15 seconds. A plain change of the clock is a long sleep.
+    func awake(_ seconds: Int) {
+        clock += seconds
+        var state = saved
+        state.last = clock - 15
+        try! JSONEncoder().encode(state).write(to: self.state)
     }
 
     /// Messages about an approval. No other message holds this word.
@@ -231,7 +255,7 @@ final class World {
             self.sent.append(Sent(thread: thread, run: run, after: after?.run, workers: after?.workers ?? false, text: text, request: request, time: self.clock))
             self.duringSend()
             return self.answer
-        }, look: { await self.ask($0, again: $1) }, remoteTime: remoteTime, confirmTime: confirmTime).deliver()
+        }, look: { await self.ask($0, again: $1) }, remoteTime: remoteTime, confirmTime: confirmTime, notify: { self.mac.show($0, $1, at: self.clock) }).deliver()
     }
 
     /// Repeats a scan every 15 seconds.
@@ -249,6 +273,17 @@ let workerFirst = ["enough", "scope", "overbuild", "repeat", "investigate", "che
 struct SteeringTests {
     static func main() async {
         setvbuf(stdout, nil, _IOLBF, 0)
+        if CommandLine.arguments.dropFirst().first == "notices" {
+            await notices()
+            finish()
+        }
+        if CommandLine.arguments.dropFirst().first == "owners" {
+            await leadChanges()
+            await localMoves()
+            await longWaits()
+            await ownerSequences()
+            finish()
+        }
         if CommandLine.arguments.dropFirst().first == "leads" {
             await idleLeads()
             await idleLeadSequences()
@@ -279,6 +314,11 @@ struct SteeringTests {
         await vetoes()
         await leads()
         await outcomes()
+        await notices()
+        await leadChanges()
+        await localMoves()
+        await longWaits()
+        await ownerSequences()
         await approvals()
         await approvalRecovery()
         await approvalSequences()
@@ -1518,7 +1558,8 @@ struct SteeringTests {
                 await w.pass(15) { [] }
                 expect(w.sent.count == count + 1 && w.text(count).contains("1 approval open"), "a new approval after \(answer)")
                 w.finish("task-r1")
-                w.clock += 100_000
+                await w.pass(15) { [] }
+                w.awake(100_000)
                 await w.scan([])
                 expect(w.saved.incidents.isEmpty, "the history forgets a closed assignment")
             }

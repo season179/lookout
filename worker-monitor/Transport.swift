@@ -16,8 +16,8 @@ struct SteeringTransport {
     /// - uncertain: possibly sent. Repeating the call with the same `requestID` cannot deliver it twice.
     static func send(thread: String, run: String?, after: Follow?, message: String, requestID: String) async -> String {
         guard let origin = LocalT3.origin(), let token = LocalT3.token(for: origin) else { return "unavailable" }
-        return await MCPClient(origin: origin, token: token)
-            .deliver(thread: thread, run: run, after: after, message: message, requestID: requestID)
+        let client = MCPClient(origin: origin, token: token)
+        return client.explained(await client.deliver(thread: thread, run: run, after: after, message: message, requestID: requestID))
     }
 
     /// The open approvals of a worker on a linked machine, as item ID and start time, and what it does now. With `again`,
@@ -178,6 +178,8 @@ final class MCPClient {
 
     private let origin: String, token: String
     private var session: String?, version: String?, lastID = 0
+    /// T3's code for the latest tool call, if that failed.
+    private var code: String?
 
     init(origin: String, token: String) {
         self.origin = origin
@@ -586,7 +588,22 @@ final class MCPClient {
                                        id: lastID, timeout: timeout)
         if let error = reply?["error"] as? [String: Any] { throw Failure.rpc(error["code"] as? Int ?? 0) }
         guard let result = reply?["result"] as? [String: Any] else { throw Failure.invalidReply }
+        code = errorCode(result)
         return result
+    }
+
+    /// Adds T3's own code to an unconfirmed outcome, as in "uncertain:orchestration_error". It explains and decides nothing.
+    func explained(_ outcome: String) -> String {
+        outcome == "uncertain" ? code.map { "\(outcome):\($0)" } ?? outcome : outcome
+    }
+
+    /// T3 0.1.17 puts the code of a failed call in the structured content, and T3 0.1.18 in a JSON text.
+    private func errorCode(_ result: [String: Any]) -> String? {
+        guard result["isError"] as? Bool == true else { return nil }
+        if let code = (result["structuredContent"] as? [String: Any])?["code"] as? String { return code }
+        guard let text = (result["content"] as? [[String: Any]])?.first?["text"] as? String,
+              let error = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return nil }
+        return error["code"] as? String
     }
 
     /// One HTTP exchange. With `id`, returns the JSON-RPC answer to it as soon as it arrives, from a JSON or an SSE body.
@@ -630,6 +647,37 @@ final class MCPClient {
         }
         guard let message = answer(text) else { throw Failure.invalidReply }
         return message
+    }
+}
+
+// MARK: - Notifications on this Mac
+
+/// Lookout.app has the permission to show notifications and runs without T3. This opens no window and takes no focus.
+enum MacAlert {
+    /// True when the app confirmed that all of `notices` are on screen. An app that is missing, too old or not allowed to
+    /// show notifications gives false, and so does one that is still busy after `limit` seconds.
+    static func show(_ notices: [MacNotice], keep: [String], app: URL, limit: TimeInterval = 5) -> Bool {
+        struct Wanted: Encodable { let show: [MacNotice], keep: [String] }
+        guard let wanted = try? JSONEncoder().encode(Wanted(show: notices, keep: keep)) else { return false }
+        let process = Process(), stdin = Pipe(), input = stdin.fileHandleForWriting, ended = DispatchSemaphore(value: 0)
+        process.executableURL = app
+        process.arguments = ["--worker-notices"]
+        process.standardInput = stdin
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.terminationHandler = { _ in ended.signal() }
+        // An app that ends without reading must not end this process too.
+        _ = fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1)
+        guard (try? process.run()) != nil else { return false }
+        // An app that does not read can block the write, so the time limit must not depend on it.
+        DispatchQueue.global().async { try? input.write(contentsOf: wanted); try? input.close() }
+        guard ended.wait(timeout: .now() + limit) == .success else {
+            // This thread waits for the app and also stops it, so no signal can follow after the app has ended.
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            _ = ended.wait(timeout: .now() + 1)
+            return false
+        }
+        return process.terminationReason == .exit && process.terminationStatus == 0
     }
 }
 

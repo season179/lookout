@@ -1,4 +1,5 @@
-// Lookout.app: shows saved disk alerts and waiting worktree cleanups, and posts their notifications.
+// Lookout.app: shows saved disk alerts and waiting worktree cleanups, and posts their notifications. It also posts those of
+// the worker monitor.
 import AppKit
 import UserNotifications
 
@@ -33,6 +34,30 @@ private func notify(_ id: String) async -> Never {
     exit(0)
 }
 
+/// Shows and withdraws notifications about worker approvals. Like the one above, it never asks for permission.
+private func showWorkerNotices() async -> Never {
+    guard let data = try? FileHandle.standardInput.read(upToCount: WorkerNotices.limit + 1), let wanted = WorkerNotices.parse(data) else {
+        fail("The list of notifications is not valid.")
+    }
+    let center = UNUserNotificationCenter.current()
+    do {
+        try await wanted.apply(present: await center.deliveredNotifications().map(\.request.identifier), withdraw: { old in
+            center.removeDeliveredNotifications(withIdentifiers: old)
+            // Removal is asynchronous. Wait for a reply before this short-lived program ends.
+            _ = await center.deliveredNotifications()
+        }, post: { notice in
+            let status = await center.notificationSettings().authorizationStatus
+            guard status == .authorized || status == .provisional else { fail("Notifications are off for Lookout. Open Lookout to allow them.") }
+            let content = UNMutableNotificationContent()
+            content.title = "Lookout · Worker waiting"
+            content.subtitle = notice.thread
+            content.body = notice.text
+            try await center.add(UNNotificationRequest(identifier: notice.id, content: content, trigger: nil))
+        })
+    } catch { fail("macOS refused the notification: \(error.localizedDescription)") }
+    exit(0)
+}
+
 @MainActor
 final class Lookout: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNotificationCenterDelegate {
     private let setup: Bool
@@ -45,6 +70,8 @@ final class Lookout: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNo
         return window
     }()
     private var opened = false
+    /// A click led to T3 Code, so this app has nothing to show.
+    private var passedOn = false
 
     init(setup: Bool) { self.setup = setup }
 
@@ -58,20 +85,20 @@ final class Lookout: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNo
         } else if opened {
             // A link from the menu arrives before launch ends.
         } else if setup {
-            askPermission { [weak self] in self?.endSetup() }
+            askPermission { [weak self] in self?.quitUnopened() }
             // Without an answer, the window can still ask later.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in self?.endSetup() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in self?.quitUnopened() }
         } else if launch[NSApplication.launchIsDefaultUserInfoKey] as? Bool == false {
             // Something else started the app, perhaps a click that has not arrived. Do not flash the wrong alert.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-                if let self, !self.opened { self.openLatest() }
+                if let self, !self.opened, !self.passedOn { self.openLatest() }
             }
         } else {
             openLatest()
         }
     }
 
-    private func endSetup() { if !opened { NSApp.terminate(nil) } }
+    private func quitUnopened() { if !opened { NSApp.terminate(nil) } }
 
     // MARK: Opening reports
 
@@ -80,8 +107,18 @@ final class Lookout: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNo
         guard [UNNotificationDefaultActionIdentifier, viewReport].contains(action) else { return }
         // Disk alerts use a plain UUID, so the prefix cannot match one.
         guard !id.hasPrefix("cleanup-") else { return openCleanup(notice: id) }
+        guard !id.hasPrefix(WorkerNotices.prefix) else { return openT3() }
         reports.show(id: id)
         present(window)
+    }
+
+    /// The lead's thread is in T3 Code. T3 has no link to one thread, so this only brings the app forward.
+    private func openT3() {
+        passedOn = true
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.t3tools.t3code") else { return quitUnopened() }
+        NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.quitUnopened() } }
+        }
     }
 
     private func openCleanup(notice: String?) {
@@ -212,6 +249,12 @@ case "--notify":
     // Lookout stops this program after 5 seconds. End first, with a reason.
     DispatchQueue.global().asyncAfter(deadline: .now() + 4) { fail("macOS did not answer in time.") }
     Task.detached { await notify(arguments[1]) }
+    dispatchMain()
+case "--worker-notices":
+    guard arguments.count == 1 else { fail("Usage: --worker-notices", 64) }
+    // The worker monitor stops this program after 5 seconds. End first.
+    DispatchQueue.global().asyncAfter(deadline: .now() + 4) { fail("macOS did not answer in time.") }
+    Task.detached { await showWorkerNotices() }
     dispatchMain()
 case "--cleanup-scan":
     guard arguments.count == 1 else { fail("Usage: --cleanup-scan", 64) }

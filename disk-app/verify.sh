@@ -1,10 +1,10 @@
 #!/bin/bash
 # Test the disk report app without the real HOME, jobs, notifications or the network.
-# Usage: verify.sh [report|recent|cleanup|orbstack|bundle]. Without an argument, all parts run.
+# Usage: verify.sh [report|recent|cleanup|notices|orbstack|bundle]. Without an argument, all parts run.
 set -euo pipefail
 cd "$(dirname "$0")"
 part=${1:-all}
-case $part in all|report|recent|cleanup|orbstack|bundle) ;; *) echo 'use report, recent, cleanup, orbstack or bundle' >&2; exit 2 ;; esac
+case $part in all|report|recent|cleanup|notices|orbstack|bundle) ;; *) echo 'use report, recent, cleanup, notices, orbstack or bundle' >&2; exit 2 ;; esac
 realhome=$HOME
 tmp=$(cd "$(mktemp -d)" && pwd -P)
 server=
@@ -78,6 +78,10 @@ if [[ $part == all || $part == cleanup ]]; then
     tests/CleanupProbeTests.swift -o "$tmp/cleanup-probe"
   "$tmp/cleanup-probe"
 fi
+if [[ $part == all || $part == notices ]]; then
+  swiftc -parse-as-library -warnings-as-errors WorkerNotices.swift tests/WorkerNoticesTests.swift -o "$tmp/notices"
+  "$tmp/notices"
+fi
 app="$tmp/Lookout.app"
 if [[ $part == all || $part == orbstack ]]; then
   ./tests/orbstack.sh rules & rules=$!
@@ -128,7 +132,7 @@ search() { profile=read-only run --recent $((now - 300)) "$now" > "$tmp/groups";
 check 'recent: a read-only search succeeds' search
 check 'recent: the output has the shape that lookout accepts' jq -se 'length == 1 and (.[0] |
   (.partial|type=="boolean") and (.groups|type=="array") and all(.groups[]; (.name|type=="string") and (.bytes|type=="number")))' "$tmp/groups"
-for args in '--recent' '--recent x y' "--recent $now" '--notify' '--cleanup-scan extra' '--orbstack-check extra' '--unknown'; do
+for args in '--recent' '--recent x y' "--recent $now" '--notify' '--cleanup-scan extra' '--worker-notices extra' '--orbstack-check extra' '--unknown'; do
   # Word splitting builds the argument list.
   # shellcheck disable=SC2086
   check "arguments: '$args' is refused" declined run $args
@@ -138,6 +142,13 @@ check 'notify: a missing report is refused' declined run --notify "$id"
 mkdir -p "$HOME/.local/state/lookout"
 echo '{' > "$HOME/.local/state/lookout/latest.json"
 check 'notify: a damaged report is refused' declined run --notify "$id"
+
+# The sandbox has no notification center, so the app must never claim that it showed something.
+notices() { run --worker-notices <<< "$1"; }
+check 'worker notices: an empty list is refused' declined notices ''
+check 'worker notices: a damaged list is refused' declined notices '{"show":[{}],"keep":[]}'
+check 'worker notices: no success without a notification center' declined notices \
+  "{\"show\":[{\"id\":\"approval-$id\",\"thread\":\"\",\"text\":\"x\"}],\"keep\":[\"approval-$id\"]}"
 
 # The real worktree check, on a made-up clone. No case here is old enough to send a notification.
 cleanup="$HOME/.local/state/lookout/cleanup.json"

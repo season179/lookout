@@ -88,6 +88,12 @@ private func step(_ request: Request) -> String {
 private func arguments(_ request: Request) -> [String: Any] {
     (object(request.body)["params"] as? [String: Any])?["arguments"] as? [String: Any] ?? [:]
 }
+/// A failed tool call as T3 0.1.18 answers it: one JSON text, without structured content.
+private func failure(_ code: String, _ message: String) -> (Request) -> Reply? {
+    let tag = "OrchestratorMcpFailure", text = try! JSONSerialization.data(withJSONObject: ["_tag": tag, "code": code, "message": message])
+    return { result($0, ["_meta": ["website.effect/toolError": ["kind": "failure", "tag": tag]], "isError": true,
+                         "content": [["type": "text", "text": String(decoding: text, as: UTF8.self)]]]) }
+}
 private func receipt(_ delivery: String, run: String = "r1", thread: String = "t1") -> [String: Any] {
     ["threadId": thread, "messageId": "m1", "runId": run, "status": "running", "delivery": delivery]
 }
@@ -1207,6 +1213,120 @@ struct TransportTests {
         }
         let (foreign, asked, opened) = await login(foreign: true) { [back($0, "code=good%26code")] }
         check("foreign address", (try? foreign.get()) == nil && asked.count == 1 && opened.isEmpty, "\(asked.map(\.path)) \(opened)")
+
+        // T3's own code for an unconfirmed send. It explains the outcome and never changes it.
+        let receiptCodes: [(label: String, reply: (Request) -> Reply?, expected: String?)] = [
+            ("0.1.18", failure("orchestration_error", "x"), "uncertain:orchestration_error"),
+            ("0.1.17", { content($0, ["code": "orchestration_error", "message": ""], isError: true) }, "uncertain:orchestration_error"),
+            ("no code", { result($0, ["isError": true, "content": [["type": "text", "text": "orchestration_error"]]]) }, "uncertain"),
+            ("no content", { result($0, ["isError": true, "content": [Any]()]) }, "uncertain"),
+            ("lost reply", { _ in nil }, "uncertain"), ("server error", { _ in Reply(status: 500) }, "uncertain"),
+            ("another receipt", { content($0, receipt("steered", run: "r9")) }, "uncertain"),
+            ("success", { content($0, receipt("steered")) }, "steered"),
+        ]
+        for (label, reply, expected) in receiptCodes {
+            let server = fakeT3(on("t3_thread_send", reply)), client = MCPClient(origin: server.origin, token: "tok")
+            let outcome = client.explained(await client.deliver(thread: "t1", run: "r1", after: nil, message: "x", requestID: "q1"))
+            check("code: \(label)", outcome == expected, outcome)
+            server.stop()
+        }
+        let readFails = fakeT3(on("t3_thread_read", failure("orchestration_error", "x"))), reader = MCPClient(origin: readFails.origin, token: "tok")
+        let unread = reader.explained(await reader.deliver(thread: "t1", run: "r1", after: nil, message: "x", requestID: "q1"))
+        check("code: a certain failure has none", unread == "unavailable", unread)
+        readFails.stop()
+
+        // The program that stands in for Lookout.app. It keeps its arguments and input, and then does what `body` says.
+        let scratch = FileManager.default.temporaryDirectory.appending(path: "mac-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        func app(_ body: String) throws -> URL {
+            let file = scratch.appending(path: "app-\(UUID().uuidString)")
+            try "#!/bin/bash\n\(body)\n".write(to: file, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+            return file
+        }
+        let log = scratch.appending(path: "log").path, keeps = "echo \"$#:$*\" >> '\(log)'; cat >> '\(log)'; echo >> '\(log)'"
+        func logged() -> [String] {
+            defer { try? FileManager.default.removeItem(atPath: log) }
+            return ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+        }
+        let notice = MacNotice(id: "approval-1", thread: "检查 \"x\"", text: "y")
+        check("app: shown", MacAlert.show([notice], keep: ["approval-1", "approval-2"], app: try app(keeps)))
+        let lines = logged(), wanted = object(Data((lines.last ?? "").utf8))
+        check("app: arguments", lines.first == "1:--worker-notices" && lines.count == 2, lines)
+        check("app: input", wanted["show"] as? [[String: String]] == [["id": "approval-1", "thread": "检查 \"x\"", "text": "y"]]
+              && wanted["keep"] as? [String] == ["approval-1", "approval-2"], wanted)
+        // An app of an older version refuses the option at once. Its closed input must not end this process.
+        let many = (0..<20_000).map { "approval-\($0)" }
+        for (label, body) in [("refuses", "exit 64"), ("ends without reading", "exec <&-; exit 1"), ("crashes", "kill -9 $$")] {
+            check("app: \(label)", !MacAlert.show([notice], keep: many, app: try app(body)))
+        }
+        check("app: missing", !MacAlert.show([notice], keep: [], app: scratch.appending(path: "none")))
+        let clock = ContinuousClock(), took = try clock.measure {
+            check("app: hangs", !MacAlert.show([notice], keep: many, app: try app("trap '' TERM; exec sleep 30"), limit: 0.5))
+        }
+        check("app: time limit", took < .seconds(5), took)
+        // A program that outlives the app can hold its input open, unread. That must not extend the time limit.
+        let held = try clock.measure {
+            check("app: held input", !MacAlert.show([notice], keep: many, app: try app("exec 3<&0; sleep 6 <&3 & exec sleep 30"), limit: 0.5))
+        }
+        check("app: time limit with a held input", held < .seconds(4), held)
+
+        // The incident of 2 January 2027, from T3's database to the app. T3 rejected the message to the lead, because that
+        // thread has more access than Lookout's login. The worker's approval stayed open and nobody heard about it.
+        func replay(idle: Bool, sweeps: Int = 3, _ reply: @escaping (Request) -> Reply?) async throws -> (incident: Incident?, sends: Int, tools: Set<String>, shown: [String]) {
+            let folder = scratch.appending(path: UUID().uuidString), database = folder.appending(path: "t3.sqlite").path
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var db: OpaquePointer?, now = Int(Date().timeIntervalSince1970)
+            sqlite3_open(database, &db)
+            let made = sqlite3_exec(db, """
+                CREATE TABLE orchestration_v2_projection_threads(thread_id, archived_at, deleted_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_runs(run_id, thread_id, ordinal, status, completed_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id, thread_id, last_run_ordinal, updated_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_turn_items(thread_id, run_id, type, status, updated_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_messages(thread_id, role, created_at, payload_json);
+                CREATE TABLE orchestration_v2_projection_subagents(thread_id, child_thread_id, subagent_id, origin, status, started_at, completed_at, updated_at, completion_delivery_state, payload_json);
+                CREATE TABLE orchestration_v2_projection_runtime_requests(runtime_request_id, thread_id, status, created_at);
+                INSERT INTO orchestration_v2_projection_threads VALUES('t1',NULL,NULL,'{"title":"Slow thread"}'),
+                  ('w1',NULL,NULL,'{"lineage":{"parentThreadId":"t1","relationshipToParent":"subagent","rootThreadId":"t1"}}');
+                INSERT INTO orchestration_v2_projection_runs VALUES('r1','t1',1,'\(idle ? "completed" : "running")',NULL,'{}'),('w1-r1','w1',1,'waiting',NULL,'{}');
+                INSERT INTO orchestration_v2_projection_subagents VALUES('t1','w1','s1','provider_native','running','2027-01-02T08:14:42.405Z',NULL,'2027-01-02T08:14:42.405Z',NULL,'{}');
+                INSERT INTO orchestration_v2_projection_runtime_requests VALUES('a1','w1','pending','2027-01-02T08:15:56.957Z');
+                INSERT INTO orchestration_v2_projection_turn_items VALUES('w1','w1-r1','approval_request','waiting','2027-01-02T08:15:56.957Z','{"requestId":"a1"}');
+                """, nil, nil, nil)
+            sqlite3_close(db)
+            check("synthetic incident", made == SQLITE_OK)
+            let server = fakeT3(idle: idle, on("t3_thread_send", reply)), state = folder.appending(path: "steering.json"), program = try app(keeps)
+            defer { server.stop() }
+            for _ in 0..<sweeps {
+                try JSONSerialization.data(withJSONObject: [["id": "w1", "parent": "t1", "run": "w1-r1", "code": "waiting_input", "signal": "waiting_input", "advice": "x",
+                                                             "observed": now, "checked": now, "approval_age": 5] as [String: Any]]).write(to: folder.appending(path: "latest.json"))
+                let time = now
+                var steering = Steering(folder: folder, database: database, now: { time }, send: { thread, run, after, message, id in
+                    let client = MCPClient(origin: server.origin, token: "tok")
+                    return client.explained(await client.deliver(thread: thread, run: run, after: after, message: message, requestID: id))
+                }, look: { _, _ in nil })
+                steering.notify = { MacAlert.show($0, keep: $1, app: program) }
+                try await steering.deliver()
+                now += 15
+            }
+            let saved = try JSONDecoder().decode(State.self, from: Data(contentsOf: state)), steps = server.requests.map(step)
+            return (saved.incidents["a1|approval"], steps.count { $0 == "t3_thread_send" }, Set(steps.filter { $0.hasPrefix("t3_") }), logged().filter { $0.hasPrefix("{") })
+        }
+        let rejected = failure("runtime_mode_escalation_denied", "Thread \"t1\" runs in full-access/default, above this caller's auto/default limit. For linked calls, this limit is also capped by the link's approved access. This call does not create an approval request. Have the user act directly in the target thread through an authorized client.")
+        for idle in [false, true] {
+            let note = "incident, \(idle ? "idle" : "active") lead"
+            let (found, sends, tools, shown) = try await replay(idle: idle, rejected)
+            check("\(note): not delivered", found?.reached == false && sends == 1, found as Any)
+            check("\(note): T3's code", found?.outcome != "uncertain" || found?.reason == "runtime_mode_escalation_denied", found as Any)
+            check("\(note): only the read and the send", tools == ["t3_thread_read", "t3_thread_send"], tools)
+            let list = object(Data((shown.first ?? "").utf8))["show"] as? [[String: String]]
+            check("\(note): shown once", shown.count == 1 && list?.count == 1 && list?.first?["thread"] == "Slow thread" && found?.notice?.shown == true, shown)
+            let good = try await replay(idle: idle) { content($0, receipt(idle ? "started" : "steered")) }
+            check("\(note): an accepted message shows nothing", good.incident?.reached == true && good.sends == 1 && good.shown.isEmpty, good)
+            let lost = try await replay(idle: idle) { _ in nil }
+            check("\(note): a lost reply", lost.incident?.outcome == "uncertain" && lost.incident?.reason == nil && lost.sends == 1 && lost.shown.count == 1, lost)
+        }
 
         print("\(passed) passed, \(failures) failed")
         exit(failures == 0 ? 0 : 1)
